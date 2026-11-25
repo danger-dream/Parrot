@@ -242,7 +242,7 @@ const summary = computed(() => {
   const s = { total: accounts.value.length, ok: 0, quota: 0, user: 0, auth: 0, restricted: 0, cooling: 0, permanent: 0, quotaPaused: 0 }
   for (const a of accounts.value) {
     if (a.disabledReason === 'auth_error' || a.invalid) s.auth++
-    else if (a.disabledReason === 'quota') s.quota++
+    else if (a.disabledReason === 'quota' || a.disabledReason === 'account_paused') s.quota++
     else if (a.disabledReason && a.disabledReason !== 'user') s.restricted++
     else if (!a.enabled) s.user++
     else if (a.available) s.ok++

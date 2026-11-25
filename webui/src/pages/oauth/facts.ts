@@ -32,7 +32,7 @@ export interface Fact {
 export interface Alert {
   text: string
   tone: 'red' | 'orange' | 'blue'
-  kind?: 'restriction' | 'relogin' | 'quota'
+  kind?: 'restriction' | 'accountPause' | 'relogin' | 'quota'
 }
 
 function rec(v: unknown): Rec {
@@ -276,8 +276,16 @@ export function accountAlerts(
   if (tag === 'authFailed') out.push({ text: '认证失效，需要重新登录', tone: 'red', kind: 'relogin' })
   else if (tag === 'quotaDisabled') {
     out.push({ text: quotaDisabledText(a, sections, opts.now), tone: 'orange', kind: 'quota' })
-  } else if (tag === 'providerRestricted' || card?.cooldown.accountPaused) {
+  } else if (tag === 'providerRestricted' || card?.cooldown.accountRestricted) {
     out.push({ text: '供应商限制账户：全部模型暂停，请在官方客户端申诉', tone: 'red', kind: 'restriction' })
+  } else if (tag === 'accountPaused' || card?.cooldown.accountPaused) {
+    const rule = card?.cooldown.accountPauseRuleName
+    const until = card?.cooldown.accountPauseUntil || a.disabledUntil
+    const head = rule ? `账号暂停（${rule}）：全部模型暂停` : '账号暂停：全部模型暂停'
+    const rawCd = until ? countdown(until, opts.now).replace('后重置', '后') : ''
+    const cd = rawCd && rawCd !== '已到重置时间' ? `（${rawCd}）` : ''
+    const tail = until ? `，预计 ${dateTime(until)} 恢复${cd}` : ''
+    out.push({ text: `${head}${tail}`, tone: 'orange', kind: 'accountPause' })
   }
   const c = card?.cooldown
   if (c?.quotaPausedModels) out.push({ text: `额度暂停 ${c.quotaPausedModels} 个已启用模型（不是故障）`, tone: 'orange' })

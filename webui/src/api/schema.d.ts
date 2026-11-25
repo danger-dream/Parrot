@@ -8422,7 +8422,7 @@ export interface components {
             /** Displayorder */
             displayOrder?: number | null;
             /** Notscheduledreason */
-            notScheduledReason?: ("accountRestricted" | "containerDisabled" | "sourceDisabled" | "globalDisabled" | "unavailable") | null;
+            notScheduledReason?: ("accountRestricted" | "accountPaused" | "containerDisabled" | "sourceDisabled" | "globalDisabled" | "unavailable") | null;
             account?: components["schemas"]["OAuthSourceAccountData"] | null;
             /** Channel */
             channel?: {
@@ -8957,7 +8957,7 @@ export interface components {
         /** OAuthAccountCardData */
         OAuthAccountCardData: {
             /** Statustag */
-            statusTag?: ("userDisabled" | "quotaDisabled" | "authFailed" | "providerRestricted") | null;
+            statusTag?: ("userDisabled" | "quotaDisabled" | "authFailed" | "providerRestricted" | "accountPaused") | null;
             plan: components["schemas"]["OAuthPlanFactsData"];
             /** Usagesections */
             usageSections: components["schemas"]["OAuthUsageSectionData"][];
@@ -9085,6 +9085,17 @@ export interface components {
         OAuthCooldownSummaryData: {
             /** Accountpaused */
             accountPaused: boolean;
+            /**
+             * Accountrestricted
+             * @default false
+             */
+            accountRestricted: boolean;
+            /** Accountpauserulename */
+            accountPauseRuleName?: string | null;
+            /** Accountpauseuntil */
+            accountPauseUntil?: string | null;
+            /** Accountpausecategory */
+            accountPauseCategory?: string | null;
             /** Quotapausedmodels */
             quotaPausedModels: number;
             /** Permanentmodels */
@@ -9559,6 +9570,12 @@ export interface components {
             kind: string;
             /** Pool */
             pool?: ("cursor_models" | "other_models" | "unknown") | null;
+            /** Ruleid */
+            ruleId?: string | null;
+            /** Rulename */
+            ruleName?: string | null;
+            /** Category */
+            category?: string | null;
         };
         /** OAuthSettingsData */
         OAuthSettingsData: {

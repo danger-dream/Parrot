@@ -114,6 +114,8 @@ def not_scheduled_reason(view, item) -> str | None:
         return None
     if item.unavailable_reason == "account_restricted":
         return "accountRestricted"
+    if item.unavailable_reason == "account_paused":
+        return "accountPaused"
     if not item.container_enabled:
         return "containerDisabled"
     if not item.source_enabled:

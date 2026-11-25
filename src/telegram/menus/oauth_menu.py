@@ -43,7 +43,7 @@ from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
 from ... import model_names, quota_errors
-from ...cooldown import ACCOUNT_SCOPE
+from ...cooldown import ACCOUNT_SCOPE, describe_account_pause, is_account_restriction
 from ...oauth import openai as openai_provider
 from ...oauth.plan_labels import openai_plan_label, xai_plan_label
 from ...management_control.oauth import CchMode, OAuthUsageDisplayMode
@@ -884,12 +884,39 @@ def _fmt_time_full(iso_str: Optional[str]) -> str:
     return f"{time_str}（{remaining}）"
 
 
-def _account_restriction(acc: dict) -> dict | None:
-    if acc.get("provider") != "workbuddy":
+def _account_scope_entry(acc: dict) -> dict | None:
+    ak = _account_key(acc)
+    if not ak:
         return None
-    key = f"oauth:{_account_key(acc)}"
+    key = f"oauth:{ak}"
     return next((entry for entry in oauth_control.cooldown_entries_snapshot()
                  if entry.get("channel_key") == key and entry.get("model") == ACCOUNT_SCOPE), None)
+
+
+def _account_restriction(acc: dict) -> dict | None:
+    entry = _account_scope_entry(acc)
+    if entry is None:
+        return None
+    return entry if is_account_restriction(acc.get("provider"), entry) else None
+
+
+def _account_pause(acc: dict) -> dict | None:
+    entry = _account_scope_entry(acc)
+    if entry is None or is_account_restriction(acc.get("provider"), entry):
+        return None
+    return entry
+
+
+def _format_account_pause_label(acc: dict, entry: dict) -> str:
+    info = describe_account_pause(acc.get("provider"), entry) or {}
+    rule_name = info.get("rule_name")
+    return f"账号暂停（{rule_name}）" if rule_name else "账号暂停"
+
+
+def _format_ms_bjt(ms: int | None) -> str:
+    if not ms or ms == -1:
+        return ""
+    return datetime.fromtimestamp(ms / 1000, _BJT).strftime("%m-%d %H:%M:%S")
 
 
 def _status_icon(acc: dict) -> str:
@@ -905,6 +932,8 @@ def _status_icon(acc: dict) -> str:
         return "🔕"
     if _account_restriction(acc):
         return "⛔"
+    if _account_pause(acc):
+        return "⏸"
     if acc.get("provider") == "zhipu" and not zhipu_menu.model_route_available(acc):
         return "❔"
     return "✅"
@@ -1936,6 +1965,8 @@ def _format_account_block(acc: dict, *, month_snapshot: dict | None = None,
         tag = " [认证失败]"
     elif _account_restriction(acc):
         tag = " [供应商限制]"
+    elif _account_pause(acc):
+        tag = " [暂停中]"
 
     # 第一行：icon + email + provider
     prov_tag = " " + _provider_tag(prov) if prov else ""
@@ -2134,7 +2165,13 @@ def _format_account_block(acc: dict, *, month_snapshot: dict | None = None,
     ]
     account_pause = next((e for e in cds if e.get("model") == ACCOUNT_SCOPE), None)
     if account_pause:
-        lines.append("⛔ 供应商限制账户 · 暂停全部模型，请在官方客户端申诉")
+        if is_account_restriction(acc.get("provider"), account_pause):
+            lines.append("⛔ 供应商限制账户 · 暂停全部模型，请在官方客户端申诉")
+        else:
+            label = ui.escape_html(_format_account_pause_label(acc, account_pause))
+            until_str = _format_ms_bjt(account_pause.get("cooldown_until"))
+            suffix = f" · 预计 {until_str} 恢复" if until_str else ""
+            lines.append(f"⏸ {label} · 暂停全部模型{suffix}")
         cds = [e for e in cds if e.get("model") != ACCOUNT_SCOPE]
     cds, quota_groups = _split_cursor_quota_pauses(acc, cds)
     if quota_groups:
@@ -2548,7 +2585,8 @@ def _filter_account(acc: dict, filter_key: str) -> bool:
     if filter_key == _FILTER_AVAILABLE:
         if acc.get("provider") == "zhipu" and not zhipu_menu.model_route_available(acc):
             return False
-        return bool(acc.get("enabled", True)) and not acc.get("disabled_reason") and not _account_restriction(acc)
+        return (bool(acc.get("enabled", True)) and not acc.get("disabled_reason")
+                and not _account_restriction(acc) and not _account_pause(acc))
     if filter_key == _FILTER_QUOTA:
         return acc.get("disabled_reason") == "quota"
     if filter_key == _FILTER_INVALID:
@@ -2714,7 +2752,9 @@ def _list_text_and_kb(page: int = 1, filter_key: str = _FILTER_ALL, *,
     if account_keys:
         accounts_all = oauth_control.account_entries_snapshot()
     total_all = len(accounts_all)
-    normal = sum(1 for a in accounts_all if a.get("enabled", True) and not a.get("disabled_reason") and not _account_restriction(a))
+    normal = sum(1 for a in accounts_all
+                 if a.get("enabled", True) and not a.get("disabled_reason")
+                 and not _account_restriction(a) and not _account_pause(a))
     quota_disabled = sum(1 for a in accounts_all if a.get("disabled_reason") == "quota")
     user_disabled = sum(1 for a in accounts_all if a.get("disabled_reason") == "user")
     auth_err = sum(1 for a in accounts_all if a.get("disabled_reason") == "auth_error")
@@ -3562,7 +3602,9 @@ def _detail_text_and_kb(account_key: str, page: int = 1, filter_key: str = _FILT
         f"🔄 刷新: <code>{_format_bjt(acc.get('last_refresh'))}</code>\n"
     )
     restriction = _account_restriction(acc)
-    status_label = reason if acc.get("disabled_reason") or not acc.get("enabled", True) else "供应商限制" if restriction else "enabled"
+    acct_pause = None if restriction else _account_pause(acc)
+    status_label = (reason if acc.get("disabled_reason") or not acc.get("enabled", True)
+                    else "供应商限制" if restriction else "暂停中" if acct_pause else "enabled")
     text = (
         f"{icon} <b>{ui.escape_html(email)}</b> {prov_icon}\n\n"
         f"状态: <code>{ui.escape_html(status_label)}</code>\n"
@@ -3603,6 +3645,17 @@ def _detail_text_and_kb(account_key: str, page: int = 1, filter_key: str = _FILT
         text += (f"\n\n<b>⛔ 供应商限制账户（11140）</b>\n"
                  f"全部模型暂停，本地退避剩 {remaining}s（不是官方解封时间）。\n"
                  "请在官方客户端提交反馈申诉；确认解除后可点击下方按钮清除本地暂停。")
+        cd_models = [e for e in cd_models if e.get("model") != ACCOUNT_SCOPE]
+    elif acct_pause:
+        label = ui.escape_html(_format_account_pause_label(acc, acct_pause))
+        until_ms = acct_pause.get("cooldown_until")
+        until_str = _format_ms_bjt(until_ms)
+        remaining = max(0, (until_ms - int(time.time() * 1000)) // 1000) if until_ms and until_ms > 0 else 0
+        timing = f"预计 {until_str} 恢复（剩 {remaining}s）" if until_str else f"剩 {remaining}s"
+        text += f"\n\n<b>⏸ {label}</b>\n全部模型暂停，{timing}，到期后自动恢复。"
+        msg = str(acct_pause.get("last_error_message") or "").strip()
+        if msg:
+            text += f"\n原因：<code>{ui.escape_html(msg[:220])}</code>"
         cd_models = [e for e in cd_models if e.get("model") != ACCOUNT_SCOPE]
     cd_models, quota_groups = _split_cursor_quota_pauses(acc, cd_models)
     quota_block = _format_cursor_quota_pauses(quota_groups)
@@ -3647,7 +3700,7 @@ def _detail_text_and_kb(account_key: str, page: int = 1, filter_key: str = _FILT
     rows += [
         [ui.provider_button("管理模型", manage_models_cb, prov),
          ui.btn("🚦 并发上限", f"oa:emax:{payload}")],
-        [ui.btn("▶️ 限制已解除，清除暂停" if restriction else "🧹 清模型故障", f"oa:clear_errors:{payload}"),
+        [ui.btn("▶️ 限制已解除，清除暂停" if restriction else "▶️ 清除账号暂停" if acct_pause else "🧹 清模型故障", f"oa:clear_errors:{payload}"),
          ui.btn("🔗 清亲和绑定", f"oa:clear_affinity:{payload}")],
         [ui.btn(toggle_label, f"oa:toggle:{payload}"),
          ui.btn("🗑 删除账户", f"oa:delete_ask:{payload}")],
@@ -4655,9 +4708,16 @@ def on_clear_errors(chat_id: int, message_id: int, cb_id: str, short: str, page:
     if ak is None:
         ui.answer_cb(cb_id, "短码已失效")
         return
-    restricted = _account_restriction(oauth_control.account_snapshot(ak) or {})
+    acc_snap = oauth_control.account_snapshot(ak) or {}
+    restricted = _account_restriction(acc_snap)
+    paused = None if restricted else _account_pause(acc_snap)
     oauth_control.clear_errors(_management_context(chat_id), ak)
-    ui.answer_cb(cb_id, "已清除本地账户暂停，不代表供应商已解除限制" if restricted else "已清除该账号的所有模型冷却")
+    ui.answer_cb(
+        cb_id,
+        "已清除本地账户暂停，不代表供应商已解除限制" if restricted
+        else "已清除账号暂停与模型冷却" if paused
+        else "已清除该账号的所有模型冷却",
+    )
     _edit_cached_detail(chat_id, message_id, ak, page, filter_key)
 
 

@@ -144,6 +144,9 @@ def test_public_times_are_rfc3339_utc_and_permanent_cooldown_is_explicit(tmp_pat
             "errorCount": 0,
             "kind": "fault",
             "pool": None,
+            "ruleId": None,
+            "ruleName": None,
+            "category": None,
         }
         models = request(client, "GET", f"/oauth/accounts/{ACCOUNT_ID}/models", None, headers)
         permanent = next(item for item in models.json()["data"]["items"] if item["modelId"] == "gpt-beta")

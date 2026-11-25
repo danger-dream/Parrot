@@ -167,6 +167,8 @@ def _grouped(fields: dict[str, tuple[str, str, str]]) -> list[str]:
 def _not_scheduled_reason(view: ModelView, item) -> str:
     if item.unavailable_reason == "account_restricted":
         return "账户受限，全部模型暂停"
+    if item.unavailable_reason == "account_paused":
+        return "账号暂停中，全部模型暂不调度"
     if not item.container_enabled:
         return f"{menu._container_label(item.type)}已停用"
     if not item.source_enabled:
@@ -232,6 +234,8 @@ def chat_sources_section(chat_id: int, view: ModelView, order: list[str]) -> lis
                 body.append(_field_line("元数据", "未提供"))
             if item.unavailable_reason == "account_restricted":
                 body.append("⛔ 供应商限制账户（11140），全部模型暂停；请在账户详情确认解除后清除暂停。")
+            elif item.unavailable_reason == "account_paused":
+                body.append("⏸ 账号暂停中，全部模型暂不调度；到期自动恢复，也可在账户详情清除暂停。")
             blocks.append((brand if item.effective_routable else "🚫 " + brand, label, body))
             wires.append(item.outbound_model if item.provider != "qoder" else None)
             refs.append((item.type, item.id))

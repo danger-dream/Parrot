@@ -203,7 +203,12 @@ def test_oauth_runtime_error_kinds():
                {"channel_key": "oauth:c", "model": "m1", "last_error_message": "boom", "error_count": 3},
                {"channel_key": "oauth:other", "model": "x"}]
     facts = runtime_errors("claude", "c", {"models": ["m1"]}, entries, backend)
-    assert [(f["kind"], f["error_count"]) for f in facts] == [("accountRestriction", 2), ("fault", 3)]
+    assert [(f["kind"], f["error_count"]) for f in facts] == [("accountPause", 2), ("fault", 3)]
+    wb_facts = runtime_errors("workbuddy", "c", {"models": ["m1"]}, entries, backend)
+    assert [(f["kind"], f["error_count"]) for f in wb_facts] == [("accountRestriction", 2), ("fault", 3)]
+    wb_rule_entries = [{"channel_key": "oauth:c", "model": ACCOUNT_SCOPE, "error_count": 0, "rule_id": "rule-wb-quota"}]
+    wb_rule_facts = runtime_errors("workbuddy", "c", {"models": ["m1"]}, wb_rule_entries, backend)
+    assert wb_rule_facts[0]["kind"] == "accountPause"
     from src import quota_errors
     if quota_errors.is_cursor_pool_quota_message(pool):
         facts = runtime_errors("cursor", "c", {"models": ["m1"]},

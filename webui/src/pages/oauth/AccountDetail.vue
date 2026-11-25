@@ -130,6 +130,7 @@ const errs = computed(() => data.value?.runtimeErrors || [])
 const cooling = computed(() => errs.value.filter((e) => e.modelId && e.kind === 'fault'))
 const pauseGroups = computed(() => quotaPauseGroups(errs.value))
 const restrictionEntry = computed(() => errs.value.find((e) => e.kind === 'accountRestriction') || null)
+const accountPauseEntry = computed(() => errs.value.find((e) => e.kind === 'accountPause') || null)
 const stats = computed(() => data.value?.localStats || null)
 const periodLabel = computed(() => (stats.value?.since ? `自 ${dateTime(stats.value.since)} 起` : ''))
 /** This period against the same length of time right before it. */
@@ -471,7 +472,7 @@ function cooldownText(e: RuntimeErr): string {
 
       <!-- 2. what needs attention -->
       <div v-if="(acc.disabledReason && acc.disabledReason !== 'user') || alerts.length || needsLogin" class="banners">
-        <p v-if="acc.disabledReason && acc.disabledReason !== 'user' && acc.disabledReason !== '供应商限制'" class="banner" :class="acc.disabledReason === 'auth_error' ? 'red' : 'orange'">
+        <p v-if="acc.disabledReason && acc.disabledReason !== 'user' && acc.disabledReason !== '供应商限制' && acc.disabledReason !== 'account_paused'" class="banner" :class="acc.disabledReason === 'auth_error' ? 'red' : 'orange'">
           <TriangleAlert />
           <span v-if="acc.disabledReason === 'quota'">{{ quotaDisabledText(acc, sections, now, 'detail') }}</span>
           <span v-else>{{ reasonLabel(acc.disabledReason) }}<template v-if="acc.disabledUntil">，预计 {{ dateTime(acc.disabledUntil) }} 恢复</template></span>
@@ -482,8 +483,9 @@ function cooldownText(e: RuntimeErr): string {
           <TriangleAlert />
           <span>{{ al.text }}<template v-if="al.kind === 'restriction' && restrictionEntry?.cooldownUntil">（本地退避至 {{ dateTime(restrictionEntry.cooldownUntil) }}，不是官方解封时间）</template></span>
           <Btn v-if="al.kind === 'restriction'" size="sm" :loading="busy === 'errors'" @click="simple('/actions/clear-errors', 'errors', '已清除本地暂停（不代表供应商已解除限制）')">限制已解除，清除暂停</Btn>
+          <Btn v-else-if="al.kind === 'accountPause'" size="sm" :loading="busy === 'errors'" @click="simple('/actions/clear-errors', 'errors', '已清除账号暂停与模型冷却')">清除暂停</Btn>
         </p>
-        <p v-if="needsLogin && !(acc.disabledReason && acc.disabledReason !== 'user')" class="banner red">
+        <p v-if="needsLogin && !(acc.disabledReason && acc.disabledReason !== 'user' && acc.disabledReason !== '供应商限制' && acc.disabledReason !== 'account_paused')" class="banner red">
           <TriangleAlert /><span>需要重新登录才能继续使用</span>
           <Btn size="sm" variant="primary" @click="startRelogin()"><LogIn /> 重新登录</Btn>
         </p>
@@ -585,11 +587,26 @@ function cooldownText(e: RuntimeErr): string {
       <!-- 7. 模型 -->
       <AccountModels :account-id="id" :last-sync="data.lastModelSync" />
 
-      <!-- 8. 运行状态: quota pauses and model faults, cleared here -->
-      <DetailSection v-if="pauseGroups.length || cooling.length" title="运行状态" :note="cooling.length ? `${cooling.length} 个模型冷却中` : '额度暂停'">
-        <template v-if="cooling.length" #actions>
-          <Btn variant="ghost" size="sm" :loading="busy === 'errors'" @click="simple('/actions/clear-errors', 'errors', '已清除该账号的模型故障与冷却')"><Eraser /> 清除模型故障</Btn>
+      <!-- 8. 运行状态: account pauses, quota pauses and model faults, cleared here -->
+      <DetailSection
+        v-if="accountPauseEntry || pauseGroups.length || cooling.length"
+        title="运行状态"
+        :note="cooling.length ? `${cooling.length} 个模型冷却中` : accountPauseEntry ? (accountPauseEntry.ruleName || '账号暂停') : '额度暂停'"
+      >
+        <template v-if="cooling.length || accountPauseEntry" #actions>
+          <Btn variant="ghost" size="sm" :loading="busy === 'errors'" @click="simple('/actions/clear-errors', 'errors', accountPauseEntry ? '已清除账号暂停与模型冷却' : '已清除该账号的模型故障与冷却')">
+            <Eraser /> {{ accountPauseEntry && !cooling.length ? '清除暂停' : '清除模型故障' }}
+          </Btn>
         </template>
+        <SubBlock v-if="accountPauseEntry" :title="accountPauseEntry.ruleName ? `账号暂停 · ${accountPauseEntry.ruleName}` : '账号暂停'" note="全部模型暂不调度，到期自动恢复">
+          <div class="kv-rows">
+            <p class="kv-row">
+              <span>暂停范围 · <b>全部模型</b></span>
+              <span v-if="accountPauseEntry.cooldownUntil" class="faint">预计 {{ dateTime(accountPauseEntry.cooldownUntil) }} 恢复</span>
+            </p>
+          </div>
+          <p v-if="accountPauseEntry.message" class="msg">{{ accountPauseEntry.message }}</p>
+        </SubBlock>
         <SubBlock v-if="pauseGroups.length" title="额度暂停" note="不是模型故障">
           <div class="kv-rows">
             <p v-for="g in pauseGroups" :key="g.pool" class="kv-row">

@@ -887,9 +887,12 @@ def _workbuddy_account_pause_result(channel) -> AttemptResult | None:
     The state lock is held only by is_blocked(), never across build/transport I/O.
     Already-dispatched requests remain owned by their existing finalizers.
     """
-    if getattr(channel, "provider", None) != "workbuddy" or not cooldown.is_blocked(
-        channel_state.effect_key(channel), cooldown.ACCOUNT_SCOPE,
-    ):
+    if getattr(channel, "provider", None) != "workbuddy":
+        return None
+    key = channel_state.effect_key(channel)
+    if not cooldown.is_blocked(key, cooldown.ACCOUNT_SCOPE):
+        return None
+    if not cooldown.is_account_restriction("workbuddy", cooldown.get_state(key, cooldown.ACCOUNT_SCOPE)):
         return None
     from .providers.workbuddy_errors import ACCOUNT_RESTRICTED_CODE, ACCOUNT_RESTRICTED_MESSAGE
     result = AttemptResult(

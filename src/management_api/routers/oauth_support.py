@@ -267,6 +267,9 @@ def detail(value) -> OAuthAccountDetailData:
                 errorCount=getattr(item, "error_count", 0),
                 kind=getattr(item, "kind", "fault"),
                 pool=getattr(item, "pool", None),
+                ruleId=getattr(item, "rule_id", None),
+                ruleName=sanitize_text(item.rule_name) if getattr(item, "rule_name", None) else None,
+                category=getattr(item, "category", None),
             )
             for item in value.runtime_errors
         ],

@@ -45,7 +45,7 @@ function problemOf(c: Status, failures: Failure[], tone: string): { label: strin
   if (cool.length) {
     const permanent = cool.some((x) => x.state === 'permanent')
     const kind = permanent ? '永久冷却' : cool.every((x) => x.quota) ? '额度冷却' : '冷却中'
-    const names = cool.map((x) => x.model).filter(Boolean)
+    const names = cool.map((x) => (x.model === '__account__' ? '全部模型' : x.model)).filter(Boolean)
     return { label: `${kind} · ${names.slice(0, 2).join('、')}${names.length > 2 ? ` 等 ${names.length} 个` : ''}`, tone: permanent ? 'r' : 'o' }
   }
   if (failures.length) {

@@ -721,6 +721,8 @@ def _detail_render(
                 ])
                 if source_view.unavailable_reason == "account_restricted":
                     body.append("⛔ 供应商限制账户（11140），全部模型暂停；请在账户详情确认解除后清除暂停。")
+                elif source_view.unavailable_reason == "account_paused":
+                    body.append("⏸ 账号暂停中，全部模型暂不调度；到期自动恢复，也可在账户详情清除暂停。")
                 if view.identity.kind is ModelKind.IMAGE and (source_view.provider == 'xai' or source_view.outbound_model.startswith('grok-imagine-image')):
                     body.extend([
                         "xAI 当前图片适配不支持透明背景：实测返回 JPEG，无 alpha；请用 background=auto/opaque，或选择支持透明的图片来源。",

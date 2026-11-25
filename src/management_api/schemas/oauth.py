@@ -73,6 +73,10 @@ class OAuthWeeklyProjectionData(StrictSchema):
 
 class OAuthCooldownSummaryData(StrictSchema):
     accountPaused: bool
+    accountRestricted: bool = False
+    accountPauseRuleName: str | None = None
+    accountPauseUntil: datetime | None = None
+    accountPauseCategory: str | None = None
     quotaPausedModels: int
     permanentModels: int
     coolingModels: int
@@ -119,7 +123,7 @@ class OAuthPlanFactsData(StrictSchema):
 
 
 class OAuthAccountCardData(StrictSchema):
-    statusTag: Literal["userDisabled", "quotaDisabled", "authFailed", "providerRestricted"] | None = None
+    statusTag: Literal["userDisabled", "quotaDisabled", "authFailed", "providerRestricted", "accountPaused"] | None = None
     plan: OAuthPlanFactsData
     usageSections: list["OAuthUsageSectionData"]
     usageFetchedAt: datetime | None = None
@@ -203,8 +207,12 @@ class OAuthRuntimeErrorData(StrictSchema):
     errorCount: int = 0
     # fault | quotaPause (Cursor pool, not a failure) | quotaPauseHidden
     # (paused model hidden/disabled on the account) | accountRestriction (11140)
+    # | accountPause (error-rule / generic account pause)
     kind: str = "fault"
     pool: Literal["cursor_models", "other_models", "unknown"] | None = None
+    ruleId: str | None = None
+    ruleName: str | None = None
+    category: str | None = None
 
 
 class OAuthUsageItemData(StrictSchema):

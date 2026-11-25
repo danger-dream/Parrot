@@ -49,6 +49,21 @@ TOOL_HISTORY_CODE = "11148"
 TOOL_HISTORY_MESSAGE = "tool calls and tool results do not match, please start a new conversation and retry"
 
 
+def is_account_restriction_entry(provider: str | None, entry: object) -> bool:
+    """True only for WorkBuddy's built-in 11140 account restriction pause.
+
+    Error rules with ``scope="account"`` share ``ACCOUNT_SCOPE`` in cooldown
+    storage, always carrying ``rule_id``; they are ordinary account pauses, not
+    vendor 11140 restrictions.
+    """
+    if provider != "workbuddy" or not isinstance(entry, dict):
+        return False
+    model = entry.get("model")
+    if model is not None and model != "__account__":
+        return False
+    return not entry.get("rule_id")
+
+
 def unapproved_channel_error_info(payload: object) -> tuple[str, str] | None:
     """Recognize the exact rejection only in a caller-verified WorkBuddy context.
 

@@ -459,7 +459,7 @@ class StatusControl:
             if not channel or not channel["enabled"] or channel["disabledReason"]:
                 continue
             model = str(stat.get("model") or "")
-            if (key, model) in cooldown_pairs:
+            if (key, model) in cooldown_pairs or (key, "__account__") in cooldown_pairs:
                 continue
             requests = int(stat.get("recent_requests") or 0)
             successes = int(stat.get("recent_success_count") or 0)

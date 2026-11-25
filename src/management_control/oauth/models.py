@@ -118,6 +118,9 @@ class OAuthRuntimeError:
     kind: str = "fault"
     pool: str | None = None
     error_count: int = 0
+    rule_id: str | None = None
+    rule_name: str | None = None
+    category: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

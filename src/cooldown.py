@@ -362,12 +362,76 @@ def record_error(channel_key: str, model: str, message: str | None = None,
     return result
 
 
+def is_account_restriction(provider: str | None, entry: dict | None) -> bool:
+    """Whether an ``ACCOUNT_SCOPE`` cooldown entry is WorkBuddy's 11140 restriction."""
+    from .providers.workbuddy_errors import is_account_restriction_entry
+    return is_account_restriction_entry(provider, entry)
+
+
+def describe_account_pause(provider: str | None, entry: dict | None) -> dict | None:
+    """Classify an ``ACCOUNT_SCOPE`` entry as vendor restriction vs. generic/rule pause."""
+    if not isinstance(entry, dict):
+        return None
+    model = entry.get("model")
+    if model is not None and model != ACCOUNT_SCOPE:
+        return None
+    if is_account_restriction(provider, entry):
+        return {
+            "kind": "accountRestriction",
+            "rule_id": None,
+            "rule_name": None,
+            "category": None,
+        }
+    rule_id = entry.get("rule_id")
+    rule_name: str | None = None
+    category: str | None = None
+    if rule_id:
+        from . import error_rules
+        found = error_rules.find_rule(str(rule_id))
+        if found is not None:
+            rule_name = str(found.rule.get("name") or "") or None
+            category = str(found.category or "") or None
+    return {
+        "kind": "accountPause",
+        "rule_id": str(rule_id) if rule_id else None,
+        "rule_name": rule_name,
+        "category": category,
+    }
+
+
+def _channel_provider_for_key(channel_key: str) -> str | None:
+    if channel_key.startswith("oauth:"):
+        parts = channel_key.split(":", 2)
+        return parts[1] if len(parts) > 1 and parts[1] else None
+    return None
+
+
 def record_account_pause(channel_key: str, message: str, *, cooldown_until: int,
-                         rule_id: str | None = None) -> dict:
+                         rule_id: str | None = None, extend: bool = False) -> dict:
     with _lock:
+        resolved = channel_state.resolve(channel_key)
+        provider = _channel_provider_for_key(resolved)
         current = get_state(channel_key, ACCOUNT_SCOPE)
         if current and _was_actively_blocked(current, _now_ms()):
-            return current
+            cur_is_restriction = is_account_restriction(provider, current)
+            new_is_restriction = provider == "workbuddy" and not rule_id
+            # Never downgrade an active WorkBuddy 11140 vendor restriction to an error-rule pause.
+            if cur_is_restriction and not new_is_restriction:
+                return current
+            cur_until = current.get("cooldown_until")
+            # Upgrading a rule pause to a 11140 restriction keeps the longer deadline.
+            if new_is_restriction and not cur_is_restriction:
+                if cur_until == _INF:
+                    effective_until = cur_until
+                elif isinstance(cur_until, (int, float)) and cur_until > cooldown_until:
+                    effective_until = int(cur_until)
+                else:
+                    effective_until = cooldown_until
+                return record_quota_pause(channel_key, ACCOUNT_SCOPE, message,
+                                          cooldown_until=effective_until, rule_id=None)
+            if (not extend or cur_until == _INF
+                    or (isinstance(cur_until, (int, float)) and cur_until >= cooldown_until)):
+                return current
         return record_quota_pause(channel_key, ACCOUNT_SCOPE, message,
                                   cooldown_until=cooldown_until, rule_id=rule_id)
 

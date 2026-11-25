@@ -145,7 +145,7 @@ def run_steps(channel: Any, model: str, found: RuleMatch, obs: ErrorObservation,
             elif held is not None and held >= until:
                 until = held  # A longer pause (e.g. from a threshold) is already in force.
             elif step["scope"] == "account":
-                cooldown.record_account_pause(key, message, cooldown_until=until, rule_id=found.id)
+                cooldown.record_account_pause(key, message, cooldown_until=until, rule_id=found.id, extend=True)
             else:
                 cooldown.record_quota_pause(key, model, message, cooldown_until=until, rule_id=found.id)
             if until and (latest is None or until > latest):

@@ -233,7 +233,26 @@ const mcpText = computed(() => {
           <div class="row col">
             <div class="r-head">
               <span>模型拦截</span>
-              <button type="button" class="edit" @click="modal = 'blocks'"><Pencil /> {{ (k.modelBlocks || []).filter(r => r.enabled).length }} 条启用 / {{ (k.modelBlocks || []).length }} 条规则</button>
+              <button type="button" class="edit" @click="modal = 'blocks'">
+                <Pencil />
+                <template v-if="!(k.modelBlocks || []).length">未配置</template>
+                <template v-else-if="(k.modelBlocks || []).every((r) => r.enabled)">已启用 {{ (k.modelBlocks || []).length }} 个</template>
+                <template v-else-if="(k.modelBlocks || []).every((r) => !r.enabled)">已选 {{ (k.modelBlocks || []).length }} 个（全部未启用）</template>
+                <template v-else>{{ (k.modelBlocks || []).filter((r) => r.enabled).length }} 条启用 / {{ (k.modelBlocks || []).length }} 条规则</template>
+              </button>
+            </div>
+            <div v-if="(k.modelBlocks || []).length" class="chips">
+              <button
+                v-for="r in k.modelBlocks || []"
+                :key="r.model"
+                type="button"
+                class="chip mono"
+                :class="r.enabled ? 'block-on' : 'block-off'"
+                :title="r.enabled ? '已启用拦截' : '已停用，不会拦截'"
+                @click="openModel(r.model)"
+              >
+                {{ r.model }}<span v-if="!r.enabled" class="off-tag">未启用</span>
+              </button>
             </div>
           </div>
           <div class="row col">
@@ -501,6 +520,22 @@ const mcpText = computed(() => {
 .chip:hover,
 .m-name:hover {
   color: var(--accent);
+}
+.chip.block-on {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 8%, var(--surface));
+  box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--red) 35%, var(--border));
+}
+.chip.block-off {
+  opacity: 0.62;
+  border: 0.5px dashed var(--border);
+  box-shadow: none;
+}
+.off-tag {
+  margin-left: 5px;
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  color: var(--orange);
 }
 .models {
   list-style: none;

@@ -82,7 +82,7 @@ class ModelSourceData(StrictSchema):
     scheduleRank: int | None = None
     # TG order: scheduled sources in scheduling order, then the rest.
     displayOrder: int | None = None
-    notScheduledReason: Literal["accountRestricted", "containerDisabled", "sourceDisabled",
+    notScheduledReason: Literal["accountRestricted", "accountPaused", "containerDisabled", "sourceDisabled",
                                 "globalDisabled", "unavailable"] | None = None
     account: OAuthSourceAccountData | None = None
     channel: dict[str, Any] | None = None

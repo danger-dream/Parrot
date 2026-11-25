@@ -632,7 +632,13 @@ def _handle_frozen(chat_id: int, message_id: int, cb_id: str, action: _FrozenAct
             _answer_error(cb_id, exc)
             return
         restricted = source_view is not None and source_view.unavailable_reason == "account_restricted"
-        ui.answer_cb(cb_id, "模型故障已清除；账户仍受限，请到账户详情处理" if restricted else "模型故障已清除")
+        paused = source_view is not None and source_view.unavailable_reason == "account_paused"
+        ui.answer_cb(
+            cb_id,
+            "模型故障已清除；账户仍受限，请到账户详情处理" if restricted
+            else "模型故障已清除；账号仍暂停中，请到账户详情处理" if paused
+            else "模型故障已清除",
+        )
         text, kb = _detail_render(
             chat_id, data["detail_key"],
             back_callback=str(data.get("detail_back") or "mc:list"),

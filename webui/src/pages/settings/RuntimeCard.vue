@@ -132,7 +132,7 @@ function jobName(id: string): string {
       <div v-for="c in cooldowns" :key="c.channelId + c.model" class="tr">
         <span class="name"><EntityLink kind="channel" :id="c.channelId" /></span>
         <span class="mdl">
-          <EntityLink v-if="c.model" kind="model" :id="c.model" />
+          <EntityLink v-if="c.model && c.model !== '__account__'" kind="model" :id="c.model" />
           <span v-else class="muted">整个渠道</span>
         </span>
         <span><Badge :tone="c.state === 'permanent' ? 'red' : 'orange'" dot>{{ c.state === 'permanent' ? '永久冷却' : '冷却中' }}</Badge></span>

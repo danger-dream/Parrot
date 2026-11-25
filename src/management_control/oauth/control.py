@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable
 
 from src import model_names, model_state
-from src.cooldown import ACCOUNT_SCOPE
+from src.cooldown import ACCOUNT_SCOPE, is_account_restriction
 from src.model_pricing import TICKS_PER_USD
 from src.management_auth.policy import CapabilityDenied, authorize
 from src.management_auth.principal import AuthMethod, Capability
@@ -273,11 +273,14 @@ class OAuthControl(
         models = self.backend.account_model_selection(account).get("models") or []
         reason = account.get("disabled_reason")
         disabled_until = utc_datetime(account.get("disabled_until"))
-        if provider is OAuthProvider.WORKBUDDY and not reason:
+        if not reason:
             pause = self.backend.cooldown_state(f"oauth:{account_id}", ACCOUNT_SCOPE) or {}
             until = utc_datetime(pause.get("cooldown_until"))
             if until is not None and until > self._clock():
-                reason, disabled_until = "供应商限制", until
+                if is_account_restriction(provider.value, pause):
+                    reason, disabled_until = "供应商限制", until
+                else:
+                    reason, disabled_until = "account_paused", until
         return OAuthAccountSummary(
             account_id=account_id,
             provider=provider,

@@ -84,6 +84,7 @@ const REASON_LABEL: Record<string, string> = {
   user: '手动停用',
   quota: '额度用尽，自动暂停',
   auth_error: '认证失效，需要重新登录',
+  account_paused: '账号暂停中',
   ...BLOCKED_REASON,
 }
 
@@ -98,7 +99,10 @@ export function accountState(a: AccountSummary): { key: StateKey; label: string;
   if (a.quotaLimited) return { key: 'quota', label: '额度受限', tone: 'orange' }
   if (!a.enabled && a.disabledReason && BLOCKED_REASON[a.disabledReason]) return { key: 'disabled', label: '上游停用', tone: 'red' }
   if (!a.enabled) return { key: 'disabled', label: '已停用', tone: 'neutral' }
-  if (a.disabledReason) return { key: 'quota', label: a.disabledReason === '供应商限制' ? '供应商限制' : '受限', tone: 'orange' }
+  if (a.disabledReason) {
+    const label = a.disabledReason === '供应商限制' ? '供应商限制' : a.disabledReason === 'account_paused' ? '暂停中' : '受限'
+    return { key: 'quota', label, tone: 'orange' }
+  }
   if (!a.available) return { key: 'quota', label: '暂不可用', tone: 'orange' }
   return { key: 'available', label: '可用', tone: 'green' }
 }

@@ -20,7 +20,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from src import quota_errors
-from src.cooldown import ACCOUNT_SCOPE
+from src.cooldown import ACCOUNT_SCOPE, describe_account_pause
 from src.oauth.plan_labels import openai_plan_label, xai_plan_label
 
 from .usage_sections import _time, build_usage_sections
@@ -295,8 +295,13 @@ def runtime_errors(provider: str, account_id: str, account: dict, entries: list,
             continue
         message = entry.get("last_error_message")
         kind, pool = "fault", None
+        rule_id, rule_name, category = None, None, None
         if entry.get("model") == ACCOUNT_SCOPE:
-            kind = "accountRestriction"
+            info = describe_account_pause(provider, entry) or {}
+            kind = str(info.get("kind") or "accountPause")
+            rule_id = info.get("rule_id")
+            rule_name = info.get("rule_name")
+            category = info.get("category")
         elif provider == "cursor" and quota_errors.is_cursor_pool_quota_message(message):
             kind = "quotaPause"
             try:
@@ -307,7 +312,8 @@ def runtime_errors(provider: str, account_id: str, account: dict, entries: list,
             if entry.get("model") not in selected or entry.get("model") in disabled:
                 kind = "quotaPauseHidden"  # TG omits hidden/disabled models from the group
         out.append({"model": entry.get("model"), "kind": kind, "pool": pool,
-                    "error_count": int(entry.get("error_count") or 0)})
+                    "error_count": int(entry.get("error_count") or 0),
+                    "rule_id": rule_id, "rule_name": rule_name, "category": category})
     return out
 
 
@@ -546,7 +552,12 @@ class OAuthAccountCardMixin:
     def _cooldown_facts(self, provider: str, account_id: str, account: dict, cooldowns: list) -> dict:
         key = f"oauth:{account_id}"
         entries = [e for e in cooldowns if isinstance(e, dict) and e.get("channel_key") == key]
-        paused = any(e.get("model") == ACCOUNT_SCOPE for e in entries)
+        account_entry = next((e for e in entries if e.get("model") == ACCOUNT_SCOPE), None)
+        pause_info = describe_account_pause(provider, account_entry) if account_entry else None
+        paused = account_entry is not None
+        restricted = bool(pause_info and pause_info.get("kind") == "accountRestriction")
+        pause_until = (_time(account_entry.get("cooldown_until"))
+                       if account_entry and account_entry.get("cooldown_until") not in (None, -1) else None)
         entries = [e for e in entries if e.get("model") != ACCOUNT_SCOPE]
         quota_paused = 0
         if provider == "cursor":
@@ -561,8 +572,16 @@ class OAuthAccountCardMixin:
                 faults.append(entry)
             entries = faults
         permanent = sum(1 for e in entries if e.get("cooldown_until") == -1)
-        return {"account_paused": paused, "quota_paused_models": quota_paused,
-                "permanent_models": permanent, "cooling_models": len(entries) - permanent}
+        return {
+            "account_paused": paused,
+            "account_restricted": restricted,
+            "account_pause_rule_name": pause_info.get("rule_name") if pause_info and not restricted else None,
+            "account_pause_until": pause_until if paused else None,
+            "account_pause_category": pause_info.get("category") if pause_info and not restricted else None,
+            "quota_paused_models": quota_paused,
+            "permanent_models": permanent,
+            "cooling_models": len(entries) - permanent,
+        }
 
     def _account_card(self, account_id: str, provider: str, account: dict, cooldowns: list, *,
                       light: bool = False, blocking: bool = False) -> dict:
@@ -572,8 +591,10 @@ class OAuthAccountCardMixin:
         status = ("userDisabled" if reason == "user" else "quotaDisabled" if reason == "quota"
                   else "authFailed" if reason == "auth_error" else None)
         cooldown = self._cooldown_facts(provider, account_id, account, cooldowns)
-        if status is None and provider == "workbuddy" and cooldown["account_paused"]:
+        if status is None and cooldown["account_restricted"]:
             status = "providerRestricted"
+        elif status is None and cooldown["account_paused"]:
+            status = "accountPaused"
         snapshot = (self.backend.workbuddy_snapshot(account_id) if provider == "workbuddy"
                     else self.backend.qoder_snapshot(account_id) if provider == "qoder" else None)
         zhipu = self.backend.zhipu_snapshot(account_id) if provider == "zhipu" else None
@@ -634,8 +655,18 @@ class OAuthAccountCardMixin:
         stats = period.get("stats")
         facts = runtime_errors(detail.account.provider.value, detail.account.account_id, account,
                                list(self.backend.cooldown_entries()), self.backend)
-        errors = tuple(replace(error, kind=fact["kind"], pool=fact["pool"], error_count=fact["error_count"])
-                       for error, fact in zip(detail.runtime_errors, facts))
+        errors = tuple(
+            replace(
+                error,
+                kind=fact["kind"],
+                pool=fact["pool"],
+                error_count=fact["error_count"],
+                rule_id=fact.get("rule_id"),
+                rule_name=fact.get("rule_name"),
+                category=fact.get("category"),
+            )
+            for error, fact in zip(detail.runtime_errors, facts)
+        )
         local = detail.local_stats
         if stats:
             from src.model_pricing import TICKS_PER_USD

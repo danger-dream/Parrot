@@ -17,7 +17,7 @@ from typing import Any, Mapping
 
 from src import config, model_mapping, model_metadata, model_names, model_state
 from src.model_registry import runtime as model_registry
-from src.cooldown import ACCOUNT_SCOPE
+from src.cooldown import ACCOUNT_SCOPE, is_account_restriction
 from src.management_control.auxiliary.media import (
     AntigravityMediaControl,
     ImageControl,
@@ -341,8 +341,10 @@ class ModelCenterControl(DomainControl):
             # every catalog row visible, but use the same eligibility as routing.
             zhipu_effective = set(selection.get("effective_models") or ()) if provider == "zhipu" else None
             scope_key = oauth_channel_key_from_account_id(account_id)
-            pause = self._oauth.backend.cooldown_state(scope_key, ACCOUNT_SCOPE) if provider == "workbuddy" else None
-            account_restricted = bool(pause and (pause.get("cooldown_until") or 0) > self._oauth.backend.now_ms())
+            pause = self._oauth.backend.cooldown_state(scope_key, ACCOUNT_SCOPE)
+            pause_active = bool(pause and (pause.get("cooldown_until") or 0) > self._oauth.backend.now_ms())
+            account_restricted = pause_active and is_account_restriction(provider, pause)
+            account_paused = pause_active and not account_restricted
             for outbound in selection.get("models") or ():
                 outbound = str(outbound or "").strip()
                 if not outbound:
@@ -358,14 +360,17 @@ class ModelCenterControl(DomainControl):
                     outbound_model=outbound, source_enabled=source_enabled,
                     container_enabled=container_enabled,
                     effective_routable=global_enabled and source_enabled and container_enabled
-                        and not account_restricted and (zhipu_effective is None or outbound in zhipu_effective),
+                        and not account_restricted and not account_paused
+                        and (zhipu_effective is None or outbound in zhipu_effective),
                     enabled_override=model_state.has_source_enable_override(scope_key, model_id, cfg),
                     effective_metadata=metadata, value_source=value_source,
                     constrained_by=constrained,
                     unavailable_reason="account_restricted" if account_restricted else (
-                        "model_key_missing" if not (account.get("model_key") or account.get("project_key_id")) else
-                        "entitlement_" + str(account.get("entitlement") or "unknown")
-                    ) if zhipu_effective is not None and outbound not in zhipu_effective and source_enabled else None,
+                        "account_paused" if account_paused else (
+                            "model_key_missing" if not (account.get("model_key") or account.get("project_key_id")) else
+                            "entitlement_" + str(account.get("entitlement") or "unknown")
+                        ) if zhipu_effective is not None and outbound not in zhipu_effective and source_enabled else None
+                    ),
                 ))
 
         for alias, target in model_mapping.get_global_map().items():

@@ -262,6 +262,7 @@ export function sourceName(s: ModelSource): string {
 
 const NOT_SCHEDULED: Record<string, string> = {
   accountRestricted: '账户受限，全部模型暂停',
+  accountPaused: '账号暂停中，全部模型暂不调度',
   sourceDisabled: '本来源已停用这个模型',
   globalDisabled: '模型已全局停用',
   unavailable: '当前不可用',
@@ -355,7 +356,7 @@ export function channelState(id: string): { label: string; tone: Tone; exists: b
     ch.health === 'healthy' ? 'green' : ch.health === 'unknown' ? 'neutral' : ch.health === 'unhealthy' || ch.health === 'permanentCooldown' ? 'red' : 'orange'
   // Say which models: the channel health is the lowest per-model recent success rate.
   const title = [
-    ...(ch.cooldowns || []).map((c) => `${c.model} ${c.state === 'permanent' ? '永久冷却' : c.quota ? '额度冷却' : '冷却中'}`),
+    ...(ch.cooldowns || []).map((c) => `${c.model === '__account__' ? '全部模型' : c.model} ${c.state === 'permanent' ? '永久冷却' : c.quota ? '额度冷却' : '冷却中'}`),
     ...(ch.weakModels || []).map((w) => `${w.model} 最近 ${w.recentRequests} 次成功 ${pctValue(w.successRate)}`),
   ].join('\n')
   return { label: HEALTH_LABEL[ch.health] || '未知', tone, exists: true, title }
@@ -523,6 +524,7 @@ export const STATUS_TAG: Record<string, { label: string; tone: Tone }> = {
   quotaDisabled: { label: '额度用尽', tone: 'orange' },
   authFailed: { label: '认证失败', tone: 'red' },
   providerRestricted: { label: '供应商限制', tone: 'red' },
+  accountPaused: { label: '暂停中', tone: 'orange' },
 }
 
 /** Shared (scheduled-sources-common) value from `sharedMetadata`, TG detail head block. */

@@ -22,6 +22,7 @@ const STATUS: Record<string, { label: string; tone: string }> = {
   authFailed: { label: '认证失效', tone: 'r' },
   quotaDisabled: { label: '额度暂停', tone: 'o' },
   providerRestricted: { label: '平台限制', tone: 'o' },
+  accountPaused: { label: '暂停中', tone: 'o' },
   userDisabled: { label: '已停用', tone: 'n' },
 }
 
