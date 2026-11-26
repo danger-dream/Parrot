@@ -854,10 +854,12 @@ class OAuthControl(
         self, context: ManagementContext, account_id: str, store: OperationStore,
     ) -> ManagementOperation:
         self._require(context, Capability.WRITE)
-        self._account(account_id)
+        from src import oauth_manager
+        expected = oauth_manager.account_state_key(self._account(account_id))
 
         def worker() -> dict:
-            result = asyncio.run(self.backend.refresh_account_models(account_id))
+            result = asyncio.run(self.backend.refresh_account_models(
+                account_id, expected_state_key=expected))
             action = str((result or {}).get("action") or "error")
             if action != "updated":
                 if action == "timeout":

@@ -12,6 +12,7 @@ class ChannelProtocol(str, Enum):
     ANTHROPIC = "anthropic"
     OPENAI_CHAT = "openai-chat"
     OPENAI_RESPONSES = "openai-responses"
+    GEMINI = "gemini"
 
 
 class CompatibilityMode(str, Enum):

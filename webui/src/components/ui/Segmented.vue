@@ -80,4 +80,10 @@ button.on {
   padding: 2px 10px;
   font-size: 12px;
 }
+@media (max-width: 480px) {
+  button {
+    padding: 3px 6px;
+    font-size: 12px;
+  }
+}
 </style>

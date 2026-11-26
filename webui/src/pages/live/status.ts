@@ -23,6 +23,7 @@ export function protocolLabel(protocol: string | null | undefined): string {
       responses_ws: 'Responses WS',
       'openai-chat': 'Chat',
       'openai-responses': 'Responses',
+      gemini: 'Gemini',
     }[protocol || ''] ||
     protocol ||
     '—'

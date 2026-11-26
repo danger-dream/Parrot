@@ -444,7 +444,7 @@ class InMemoryOAuthBackend(OAuthBackend):
         account["cursor_max_context_disabled_models"] = sorted(disabled)
         return enabled
 
-    async def refresh_account_models(self, account_id):
+    async def refresh_account_models(self, account_id, *, expected_state_key=None):
         result = copy.deepcopy(self.sync_result)
         if result.get("action") == "updated":
             self._find(account_id)["last_model_sync"] = "2026-01-01T00:00:00Z"

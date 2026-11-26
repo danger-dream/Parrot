@@ -288,7 +288,7 @@ def discover_openai(account: dict, *, timeout: float = _TIMEOUT, proxy_channel: 
 
 
 def discover_claude(account: dict, *, timeout: float = _TIMEOUT, proxy_channel: str = "") -> DiscoveryResult:
-    from .transform.cc_mimicry import CLI_USER_AGENT, CC_VERSION
+    from .transform.cc_mimicry import CLAUDE_CODE_USER_AGENT, CC_VERSION
     deadline = _Deadline(timeout)
     token = str(account.get("access_token") or "")
     if not token:
@@ -299,7 +299,7 @@ def discover_claude(account: dict, *, timeout: float = _TIMEOUT, proxy_channel: 
         "accept": "application/json",
         "anthropic-version": "2023-06-01",
         "anthropic-beta": "oauth-2025-04-20",
-        "user-agent": CLI_USER_AGENT,
+        "user-agent": CLAUDE_CODE_USER_AGENT,
     }
     all_records: list[dict] = []
     seen_urls: set[str] = set()

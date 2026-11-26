@@ -42,7 +42,7 @@ from .ws_diagnostics import log_ws_close
 
 
 class RejectRedirectConnect(AsyncConnect):
-    """Codex workspace routing binds credentials to this exact backend."""
+    """Upstream credentials are bound to the selected backend, never a redirect."""
 
     def process_redirect(self, exc: Exception) -> Exception:
         return exc
@@ -199,11 +199,10 @@ def ws_route_kwargs(channel, resolved_model: str) -> dict:
 
 
 def legacy_socks5_connector() -> SOCKS5Connector | None:
-    try:
-        from .. import network
-        url = network.active_socks5_url()
-    except Exception:
-        url = None
+    from .. import network
+    # Invalid enabled legacy configuration is an error, not an implicit direct
+    # route. Keep the same validation contract as network HTTP clients.
+    url = network.active_socks5_url()
     if not url:
         return None
     return SOCKS5Connector("legacy-socks5", url)
@@ -292,7 +291,7 @@ async def connect_upstream_ws(
 ):
     """Open one WS route; caller constructs ``timing`` immediately beforehand."""
 
-    connect = connect_func or websockets.connect
+    connect = connect_func or RejectRedirectConnect
     kwargs = dict(
         additional_headers=headers,
         user_agent_header=None,

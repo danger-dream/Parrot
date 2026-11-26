@@ -63,7 +63,7 @@ function close(): void {
           <Field label="暂停阈值" hint="已用比例达到这个值就暂停账号，常见 90 / 95 / 98。" inline>
             <NumberInput v-model="s.quotaMonitor.thresholdPercent" :min="1" :max="100" unit="%" />
           </Field>
-          <Field label="CCH 模式" hint="以 Claude Code 客户端的方式发送 Claude 请求。" inline>
+          <Field label="CCH 模式" hint="控制是否为普通请求生成校验。原生 CC 已带校验时，修改请求后始终重新计算。" inline>
             <Segmented
               v-model="s.cchMode"
               :options="[

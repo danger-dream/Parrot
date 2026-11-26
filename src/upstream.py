@@ -262,82 +262,38 @@ class SSEUsageTracker:
 class SSEAssistantBuilder:
     """累积 content_block_* 事件还原完整 assistant 消息对象（供亲和指纹写入）。"""
 
-    def __init__(self):
+    def __init__(self, recovery_state: dict | None = None):
+        from .anthropic.recovery_state import MessageState
         self._buf = b""
-        self._blocks: dict[int, dict] = {}      # index -> dict
-        self._partial_jsons: dict[int, str] = {}  # index -> partial_json string
-        self._role = "assistant"
-        self._stop_reason: Optional[str] = None
+        self.state = MessageState(recovery_state)
         self._record_filter = TerminalEventFilter({"message_stop", "error"})
-        self._got_any = False
 
     def feed(self, chunk: bytes) -> None:
         if not chunk:
             return
-        chunk = self._record_filter.feed(chunk)
-        self._buf += chunk
+        self._buf += self._record_filter.feed(chunk)
         self._buf, data_events = _iter_sse_data_lines(self._buf)
         for data in data_events:
             if not data or data == "[DONE]":
                 continue
             try:
                 evt = json.loads(data)
-            except Exception:
+            except (ValueError, TypeError):
+                self.state.valid = False
                 continue
-            self._apply_event(evt)
+            if isinstance(evt, dict):
+                self._apply_event(evt)
 
     def _apply_event(self, evt: dict) -> None:
-        t = evt.get("type", "")
-        if t == "message_start":
-            self._got_any = True
-            msg = evt.get("message") or {}
-            self._role = msg.get("role", "assistant")
-        elif t == "content_block_start":
-            self._got_any = True
-            idx = int(evt.get("index", 0))
-            block = dict(evt.get("content_block") or {})
-            self._blocks[idx] = block
-        elif t == "content_block_delta":
-            self._got_any = True
-            idx = int(evt.get("index", 0))
-            delta = evt.get("delta") or {}
-            dt = delta.get("type", "")
-            block = self._blocks.setdefault(idx, {})
-            if dt == "text_delta":
-                block["text"] = (block.get("text") or "") + (delta.get("text") or "")
-            elif dt == "thinking_delta":
-                block["thinking"] = (block.get("thinking") or "") + (delta.get("thinking") or "")
-            elif dt == "input_json_delta":
-                self._partial_jsons[idx] = (self._partial_jsons.get(idx) or "") + (delta.get("partial_json") or "")
-            elif dt == "signature_delta":
-                block["signature"] = (block.get("signature") or "") + (delta.get("signature") or "")
-        elif t == "content_block_stop":
-            idx = int(evt.get("index", 0))
-            # tool_use / server_tool_use / mcp_tool_use 等：把累积的 partial_json 解析为 input
-            if idx in self._partial_jsons:
-                block = self._blocks.get(idx) or {}
-                raw = self._partial_jsons.pop(idx)
-                try:
-                    block["input"] = json.loads(raw) if raw else {}
-                except Exception:
-                    block["input"] = {"_raw": raw}
-                self._blocks[idx] = block
-        elif t == "message_delta":
-            delta = evt.get("delta") or {}
-            if "stop_reason" in delta:
-                self._stop_reason = delta.get("stop_reason")
+        self.state.apply(evt)
 
     def get_assistant(self) -> dict:
-        """返回 `{"role": "assistant", "content": [...]}`，可用于亲和 fingerprint_write。"""
-        blocks = [dict(self._blocks[i]) for i in sorted(self._blocks.keys())]
-        # tool_use 的 input 字段应是 dict；若没 partial_json 则保留原本（可能为空 dict）
-        for b in blocks:
-            b.pop("_raw", None)
-        return {"role": self._role, "content": blocks}
+        """Only complete blocks are eligible for affinity/history fingerprints."""
+        return {"role": self.state.metadata.get("role", "assistant"), "content": self.state.content()}
 
     @property
     def has_any_event(self) -> bool:
-        return self._got_any
+        return self.state.got_any
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -448,7 +404,7 @@ def is_downstream_visible_event(event_name: Optional[str], data: Optional[dict],
     response.created / response.in_progress / keepalive / response.completed /
     response.failed do not constitute visible content.
     """
-    if protocol == "openai-responses":
+    if protocol in ("openai-responses", "gemini"):
         return event_name in RESPONSES_VISIBLE_EVENTS
     return data is not None and not is_stream_error_event(event_name, data)
 

@@ -7,7 +7,7 @@ import pytest
 from src import config, oauth_manager, oauth_model_discovery
 from src.channel.api_channel import ApiChannel
 from src.channel.xai_oauth_channel import XAIOAuthChannel
-from src.channel.url_utils import resolve_api_endpoint, resolve_upstream_url, split_base_url
+from src.channel.url_utils import resolve_api_endpoint, resolve_gemini_upstream_url, resolve_upstream_url, split_base_url
 from src.openai.channel.api_channel import OpenAIApiChannel
 from src.xai.imagine import _media_url
 from src.models_discovery import derive_custom_models_url
@@ -99,9 +99,16 @@ def test_every_provider_preset_round_trips_without_path_changes():
         for preset in provider.presets:
             for protocol, endpoint in preset.protocols.items():
                 base, path = split_base_url(endpoint)
-                suffix = {"anthropic": "/v1/messages", "openai-chat": "/v1/chat/completions", "openai-responses": "/v1/responses"}[protocol]
-                assert resolve_upstream_url(base, path, suffix) == endpoint
-                assert resolve_upstream_url(endpoint, None, suffix) == endpoint
+                if protocol == "gemini":
+                    for stream in (False, True):
+                        action = "streamGenerateContent?alt=sse" if stream else "generateContent"
+                        expected = endpoint + "/models/routing-fixture:" + action
+                        assert resolve_gemini_upstream_url(base, path, "routing-fixture", stream=stream) == expected
+                        assert resolve_gemini_upstream_url(endpoint, None, "routing-fixture", stream=stream) == expected
+                else:
+                    suffix = {"anthropic": "/v1/messages", "openai-chat": "/v1/chat/completions", "openai-responses": "/v1/responses"}[protocol]
+                    assert resolve_upstream_url(base, path, suffix) == endpoint
+                    assert resolve_upstream_url(endpoint, None, suffix) == endpoint
                 count += 1
     assert count > 0
 

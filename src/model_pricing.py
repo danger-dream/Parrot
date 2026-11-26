@@ -1932,7 +1932,7 @@ def estimate_cost_from_binding(
         or not binding.channel_key
         or binding.channel_type not in {"api", "oauth"}
         or binding.upstream_protocol not in {
-            "anthropic", "openai-chat", "openai-responses",
+            "anthropic", "openai-chat", "openai-responses", "gemini",
         }
         or not binding.outbound_model_id
     ):

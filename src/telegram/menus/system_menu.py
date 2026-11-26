@@ -1474,8 +1474,9 @@ def _show_cch(chat_id: int, message_id: int, cb_id: str) -> None:
         f"当前模式: <code>{mode if mode in _CCH_MODES else 'disabled'}</code>"
         + "\n\n"
         "<b>说明：</b>\n"
-        "• <code>disabled</code>：不发送 CCH 头\n"
-        "• <code>dynamic</code>：对每次请求 body 计算 xxhash64 → 5 位 hex"
+        "• <code>disabled</code>：不为普通请求生成校验\n"
+        "• <code>dynamic</code>：为普通请求计算校验\n"
+        "原生 CC 已带校验时，修改请求后始终重新计算。"
     )
     kb_rows = []
     for m in _CCH_MODES:

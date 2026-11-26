@@ -86,7 +86,7 @@ def build_dispatch_metadata(
             outbound_service_tier = tier.strip().lower()
         elif "service_tier" in payload and tier is not None:
             outbound_service_tier = None
-        elif protocol in {"anthropic", "openai-chat", "openai-responses"}:
+        elif protocol in {"anthropic", "openai-chat", "openai-responses", "gemini"}:
             outbound_service_tier = "default"
         else:
             outbound_service_tier = None
@@ -147,6 +147,8 @@ class UpstreamRequest:
     dispatch_metadata: Optional[UpstreamDispatchMetadata] = None
     # Optional raw-response context owner (e.g. Zhipu signer, AG dispatch guard).
     stream_context_hook: object | None = field(default=None, repr=False)
+    claude_recovery_identity: str = field(default="", repr=False)
+    cc_isolation: object | None = field(default=None, repr=False)
 
 
 @dataclass

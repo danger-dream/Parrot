@@ -125,7 +125,7 @@ def is_responses_dispatch_commit_event_type(event_type: str | None) -> bool:
 
 def is_sse_downstream_visible_event(event_name: str | None, data: dict | None, protocol: str) -> bool:
     """Whether an upstream SSE event should cross the commit boundary."""
-    if protocol == "openai-responses":
+    if protocol in ("openai-responses", "gemini"):
         return is_responses_visible_event_type(event_name)
     return data is not None and not upstream.is_stream_error_event(event_name, data)
 
@@ -140,7 +140,7 @@ def is_sse_downstream_normal_terminal_event(
     a legitimate terminal response rather than a fabricated 503.
     """
     return (
-        protocol == "openai-responses"
+        protocol in ("openai-responses", "gemini")
         and isinstance(data, dict)
         and event_name in ("response.completed", "response.incomplete")
     )
@@ -163,7 +163,7 @@ def _chunks_have_downstream_event(chunks: Iterable[bytes], protocol: str, *, inc
             # Non-SSE bytes should only exist after a translator deliberately
             # emits protocol data.  For Responses be conservative because
             # metadata visibility is event-type based.
-            if protocol != "openai-responses":
+            if protocol not in ("openai-responses", "gemini"):
                 return True
             continue
         for block in events:
@@ -178,7 +178,7 @@ def _chunks_have_downstream_event(chunks: Iterable[bytes], protocol: str, *, inc
                 return True
             if include_normal_terminal and is_sse_downstream_normal_terminal_event(event_name, data, protocol):
                 return True
-        if rest and protocol != "openai-responses":
+        if rest and protocol not in ("openai-responses", "gemini"):
             return True
     return False
 

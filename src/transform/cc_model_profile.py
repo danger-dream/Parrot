@@ -71,7 +71,7 @@ def model_profile(model) -> CCModelProfile | None:
     return _PROFILES.get(canonical_model(model))
 
 
-def default_thinking(profile: CCModelProfile | None, body: dict, max_tokens):
+def default_thinking(profile: CCModelProfile | None, body: dict, max_tokens, *, display: str = "omitted"):
     """Do not synthesize thinking that conflicts with explicit request controls."""
     if profile is None or profile.thinking is None:
         return None
@@ -81,9 +81,9 @@ def default_thinking(profile: CCModelProfile | None, body: dict, max_tokens):
     if any(key in body for key in ("temperature", "top_p", "top_k")):
         return None
     if profile.thinking == "adaptive":
-        return {"type": "adaptive", "display": "omitted"}
+        return {"type": "adaptive", "display": display}
     # enabled thinking requires at least 1024 budget tokens, strictly below the
     # output limit. Preserve small explicit max_tokens rather than increasing it.
     if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 1024:
-        return {"budget_tokens": max_tokens - 1, "type": "enabled", "display": "omitted"}
+        return {"budget_tokens": max_tokens - 1, "type": "enabled", "display": display}
     return None

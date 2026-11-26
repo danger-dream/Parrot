@@ -92,6 +92,7 @@ async def test_channel_default_profiles(auth, model, maximum, thinking, effort):
             "claude-code-20250219",
             *([cc.OAUTH_BETA] if auth == "oauth" else []),
             cc.ADVANCED_TOOL_USE_BETA, cc.THINKING_BINDING_CONTROLS_BETA,
+            *([cc.THINKING_DISPLAY_UPDATES_BETA] if auth in {"api_key", "oauth"} else []),
             cc.CACHE_DIAGNOSIS_BETA,
         ]
     if not effort:
@@ -146,7 +147,8 @@ async def test_sonnet_55_adaptive_capabilities(auth, model):
         "model": model, "messages": [{"role": "user", "content": "hello"}],
     }, model)
     wire = decoded(req)
-    assert wire["thinking"] == {"type": "adaptive", "display": "omitted"}
+    expected_display = "updates" if auth in {"api_key", "oauth"} else "omitted"
+    assert wire["thinking"] == {"type": "adaptive", "display": expected_display}
     assert wire["output_config"] == {"effort": "medium"}
     assert wire["context_management"] == {
         "edits": [{"type": "clear_thinking_20251015", "keep": "all"}],
@@ -167,16 +169,21 @@ async def test_explicit_fallback_is_preserved_and_beta_is_opt_in(auth, fallback)
     req = await channel(auth, model).build_upstream_request(body, model)
     wire = decoded(req)
     assert wire["fallbacks"] == fallback
-    assert cc.SERVER_SIDE_FALLBACK_BETA in req.headers["anthropic-beta"]
+    expected_fb_beta = (
+        cc.SERVER_SIDE_FALLBACK_CATEGORY_BETA
+        if isinstance(fallback, str)
+        else cc.SERVER_SIDE_FALLBACK_BETA
+    )
+    assert expected_fb_beta in req.headers["anthropic-beta"]
     assert cc.FALLBACK_CREDIT_BETA in req.headers["anthropic-beta"]
     betas = req.headers["anthropic-beta"].split(",")
-    start = betas.index(cc.SERVER_SIDE_FALLBACK_BETA)
+    start = betas.index(expected_fb_beta)
     assert betas[start:start + 3] == [
-        cc.SERVER_SIDE_FALLBACK_BETA, cc.FALLBACK_CREDIT_BETA,
+        expected_fb_beta, cc.FALLBACK_CREDIT_BETA,
         cc.THINKING_BINDING_CONTROLS_BETA,
     ]
     without = {k: v for k, v in wire.items() if k != "fallbacks"}
-    assert cc.cch_hash_view(without) == cc.cch_hash_view(wire)
+    assert cc.cch_hash_view(without) != cc.cch_hash_view(wire)
 
 
 @pytest.mark.asyncio
@@ -238,7 +245,13 @@ async def test_haiku_classification_survives_system_injection(auth, text, system
     assert wire["output_config"] == {}
     assert wire["thinking"]["type"] == ("disabled" if side_query else "enabled")
     assert ("cc_prompt_id=" in wire["system"][0]["text"]) is not side_query
-    assert ("x-claude-code-request-class" not in req.headers) is side_query
+    if side_query:
+        if auth == "compatible":
+            assert "x-claude-code-request-class" not in req.headers
+        else:
+            assert req.headers["x-claude-code-request-class"] == "auxiliary"
+    else:
+        assert req.headers["x-claude-code-request-class"] == "main"
     common = [cc.INTERLEAVED_THINKING_BETA, cc.THINKING_TOKEN_COUNT_BETA,
               cc.CONTEXT_MANAGEMENT_BETA, cc.PROMPT_CACHING_SCOPE_BETA]
     if side_query:
@@ -248,8 +261,9 @@ async def test_haiku_classification_survives_system_injection(auth, text, system
     else:
         expected = common + ["claude-code-20250219"] + (
             [cc.OAUTH_BETA] if auth == "oauth" else []
-        ) + [cc.ADVANCED_TOOL_USE_BETA, cc.THINKING_BINDING_CONTROLS_BETA,
-             cc.CACHE_DIAGNOSIS_BETA]
+        ) + [cc.ADVANCED_TOOL_USE_BETA, cc.THINKING_BINDING_CONTROLS_BETA] + (
+            [cc.THINKING_DISPLAY_UPDATES_BETA] if auth in {"api_key", "oauth"} else []
+        ) + [cc.CACHE_DIAGNOSIS_BETA]
     assert req.headers["anthropic-beta"].split(",") == expected
 
 

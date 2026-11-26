@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Optional
 
 from .. import oauth_manager
 from ..openai import anthropic_reasoning_replay
 from ..openai.transform import chat_to_anthropic, responses_to_anthropic
 from ..providers import registry as provider_registry
-from ..transform import cc_mimicry
+from ..transform import cc_account_isolation as cc_isolation, cc_mimicry
 from .base import Channel, ChannelDisplay, UpstreamRequest, build_dispatch_metadata
 
 
@@ -52,6 +53,9 @@ class OAuthChannel(Channel):
     ) -> UpstreamRequest:
         drop_thinking_history = bool(requested_body.get(anthropic_reasoning_replay.DROP_HISTORY_KEY))
         cc_request_context = cc_mimicry.request_context_from(requested_body)
+        origin = requested_body.get(cc_isolation.SOURCE)
+        if not isinstance(origin, cc_isolation.Source):
+            origin = cc_isolation.source(requested_body, "", ingress_protocol)
         translator_ctx: Optional[dict] = None
         if ingress_protocol == "chat":
             stream_opts = requested_body.get("stream_options") or {}
@@ -96,7 +100,23 @@ class OAuthChannel(Channel):
         if cc_request_context:
             requested_body.update(cc_request_context)
         # OAuth：确保 token 有效 → 走完整 CC 伪装 → 拼 OAuth headers
-        access_token = await oauth_manager.ensure_channel_token(self)
+        while True:
+            access_token = await oauth_manager.ensure_channel_token(self)
+            # A selected Channel can outlive refresh/re-login. Pair attribution
+            # with this token's live record, never the Channel's old UUID.
+            with oauth_manager.account_generation_guard(getattr(self, "state_key", None)) as current:
+                if not current:
+                    raise ValueError("OAuth account generation was deleted")
+                latest = oauth_manager.get_account(self.account_key) or {}
+                if latest.get("access_token") and latest["access_token"] != access_token:
+                    # A concurrent credential commit won after ensure returned.
+                    # Re-validate that credential instead of mixing identities.
+                    continue
+                account_uuid = str(latest.get("claude_account_uuid") or "").strip()
+                from ..anthropic.recovery_identity import account_identity
+                recovery_identity = account_identity(self, account=latest, access_token=access_token)
+                wire_account = account_identity(self, account=latest, access_token=access_token, generation_bound=False)
+                break
 
         body_with_model = provider_registry.filter_request_payload(
             self,
@@ -104,19 +124,26 @@ class OAuthChannel(Channel):
             protocol="anthropic",
             bridge=translator_ctx is not None,
         )
-        body_with_model = cc_mimicry.ensure_request_context(body_with_model)
-        sid = body_with_model[cc_mimicry.PARROT_CC_SESSION_ID_KEY]
         side_query = cc_mimicry._is_side_query_request(body_with_model, resolved_model)
+        req_class = cc_mimicry._resolve_request_class(
+            body_with_model, resolved_model, side_query=side_query,
+        )
+        wire = await asyncio.to_thread(cc_isolation.allocate, body_with_model, origin, wire_account,
+                                       auxiliary=req_class == "auxiliary")
+        sid = body_with_model[cc_mimicry.PARROT_CC_SESSION_ID_KEY] = wire.session
+        body_with_model[cc_mimicry.PARROT_CC_PROMPT_ID_KEY] = wire.prompt
         payload, dynamic_map = cc_mimicry.transform_request(
             body_with_model, email=self.email, session_id=sid, auth_mode="oauth",
-            side_query=side_query)
+            side_query=side_query, account_uuid=account_uuid, device_id=wire.device)
+        cc_isolation.isolate_payload(payload, wire)
+        cc_isolation.isolate_fallback_context(body_with_model, wire)
         if drop_thinking_history:
             anthropic_reasoning_replay.drop_thinking_history(payload)
         else:
             anthropic_reasoning_replay.drop_known_rejected_thinking(payload, self.key)
             if translator_ctx and translator_ctx.get("response_translator") == "responses_to_anthropic":
                 responses_to_anthropic.repair_tool_thinking(payload, current_input_items)
-        signed = cc_mimicry.sign_body(payload)
+        signed = cc_mimicry.sign_body(payload, source_body=body_with_model)
         downstream_betas = body_with_model.get(cc_mimicry.PARROT_DOWNSTREAM_BETAS_KEY)
         original_model = body_with_model.get(cc_mimicry.PARROT_ORIGINAL_MODEL_KEY)
         wants_context_1m = body_with_model.get(cc_mimicry.PARROT_WANTS_CONTEXT_1M_KEY)
@@ -127,7 +154,8 @@ class OAuthChannel(Channel):
             prompt_id=body_with_model.get(cc_mimicry.PARROT_CC_PROMPT_ID_KEY),
             downstream_betas=downstream_betas, original_model=original_model,
             wants_context_1m=wants_context_1m,
-            wants_fast_mode=wants_fast_mode, side_query=side_query)
+            wants_fast_mode=wants_fast_mode, side_query=side_query,
+            request_class=req_class)
         cc_mimicry.apply_cc_wire_context(headers, body_with_model, dynamic_map)
 
         return UpstreamRequest(
@@ -138,6 +166,8 @@ class OAuthChannel(Channel):
                               if payload.get("stream") else dynamic_map),
             translator_ctx=translator_ctx,
             dispatch_metadata=build_dispatch_metadata(payload, "anthropic", headers),
+            claude_recovery_identity=recovery_identity,
+            cc_isolation=wire,
         )
 
     async def restore_response(self, chunk: bytes,

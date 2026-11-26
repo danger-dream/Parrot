@@ -2383,6 +2383,7 @@ def _settings_text_and_kb() -> tuple[str, dict]:
         "",
         "🎭 <b>CCH 模式（Claude Code 伪装）</b>",
         f"当前模式: {_cch_status_label()}",
+        "控制普通请求的校验生成；原生 CC 已带校验时，修改后始终重新计算。",
         "",
         "🛡️ <b>Antigravity 指纹伪装</b>",
         f"当前状态: {fingerprint_status}",
@@ -5733,9 +5734,11 @@ def on_login_code_input(chat_id: int, text: str) -> None:
         ui.send_result(chat_id, "❌ code 无效，请重新发起登录流程。", **nav)
         return
 
+    target = (relogin or {}).get("target_key")
+    route = {"account_key": target} if target else {}
     try:
         tok_resp = oauth_control.claude_exchange_code(
-            code_part, data.get("code_verifier", ""), data.get("state", ""),
+            code_part, data.get("code_verifier", ""), data.get("state", ""), **route,
         )
     except Exception as exc:
         ui.send_result(chat_id,
@@ -5747,7 +5750,7 @@ def on_login_code_input(chat_id: int, text: str) -> None:
     email = ""
     claude_plan_info = {}
     try:
-        profile = _run_sync(oauth_control.claude_fetch_profile(tok_resp.get("access_token", "")))
+        profile = _run_sync(oauth_control.claude_fetch_profile(tok_resp.get("access_token", ""), **route))
         if isinstance(profile, dict):
             email = (profile.get("account") or {}).get("email", "") or ""
             claude_plan_info = oauth_control.claude_extract_plan(profile)

@@ -941,7 +941,7 @@ async def prepare_stream_response_start(
         result.usage_observed = bool(getattr(tracker, "usage_observed", False))
         return result
 
-    if ch_proto in ("openai-chat", "openai-responses") or stream_translator is not None:
+    if ch_proto in ("openai-chat", "openai-responses", "gemini") or stream_translator is not None:
         try:
             first_downstream_chunks, pre_visible_error = await _read_until_first_downstream_chunk(
                 aiter,

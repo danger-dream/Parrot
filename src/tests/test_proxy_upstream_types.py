@@ -106,6 +106,71 @@ def test_absent_type_preserves_original_purpose_then_oauth_then_default(routing_
     assert pm.resolve_proxy_target(purpose=purpose) == ("us" if purpose.startswith("oauth_") else "asia")
 
 
+@pytest.mark.parametrize("provider,purpose", [
+    ("claude", "oauth_anthropic"), ("antigravity", "oauth_antigravity"),
+    ("qoder", "oauth_qoder"),
+])
+@pytest.mark.parametrize("context", ["provider", "purpose", "channel"])
+def test_control_plane_bare_account_matches_message_route(routing_env, provider, purpose, context):
+    cfg, reload = routing_env
+    ch = channel(provider)
+    routing = cfg["network"]["routing"]
+    routing.update(accounts={ch.account_key: "account", ch.key: "legacy"},
+                   channels={ch.key: "channel"}, directFallback=False)
+    reload()
+    kwargs = dict(proxy_channel=ch.key, proxy_model="", proxy_purpose="provider_usage")
+    if context == "provider":
+        kwargs["proxy_provider"] = provider
+    elif context == "purpose":
+        kwargs["proxy_purpose"] = purpose
+
+    def assert_same(expected):
+        helpers = network._configured_proxy_chain_or_none(**kwargs)
+        messages, error = http_runtime._resolve_http_route_chain(ch, "")
+        assert error is None
+        assert [name for name, _ in helpers] == [expected]
+        assert [name for name, _ in messages] == [expected]
+
+    # Bare account wins over prefixed account, channel and provider for both.
+    assert_same("account")
+    routing["accounts"][ch.account_key] = "direct"
+    reload()
+    assert_same("direct")
+    del routing["accounts"][ch.account_key]
+    reload()
+    assert_same("legacy")
+    routing["accounts"].clear()
+    reload()
+    assert_same("channel")
+
+
+def test_explicit_direct_group_and_fallback_ignore_unused_bad_legacy(routing_env):
+    cfg, reload = routing_env
+    cfg["network"]["socks5"] = {"enabled": True, "url": ""}
+    cfg["network"]["groups"]["chosen"] = ["us", "direct"]
+    routing = cfg["network"]["routing"]
+    routing.update(default="chosen", directFallback=False, providers={})
+    reload()
+    ch = channel("claude")
+
+    def assert_routes(expected):
+        assert [name for name, _ in network._configured_proxy_chain_or_none(
+            proxy_channel=ch.key, proxy_purpose="", proxy_model="",
+        )] == expected
+        assert [name for name, _ in ws_runtime.resolve_ws_route_chain(ch, "")] == expected
+
+    routing.pop("oauth_anthropic", None)
+    routing.pop("oauth_openai", None)
+    reload()
+    assert_routes(["us", "direct"])
+    routing.update(default="us", directFallback=True)
+    reload()
+    assert_routes(["us", "direct"])
+    routing["directFallback"] = False
+    reload()
+    assert_routes(["us"])
+
+
 def test_api_provider_metadata_only_and_reload(routing_env):
     cfg, reload = routing_env
     cfg["channels"] = [

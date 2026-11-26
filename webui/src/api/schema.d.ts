@@ -5095,7 +5095,7 @@ export interface components {
          * ChannelProtocol
          * @enum {string}
          */
-        ChannelProtocol: "anthropic" | "openai-chat" | "openai-responses";
+        ChannelProtocol: "anthropic" | "openai-chat" | "openai-responses" | "gemini";
         /** ChannelProviderData */
         ChannelProviderData: {
             /** Id */
@@ -19695,7 +19695,8 @@ export interface operations {
                      *         "protocols": [
                      *           "anthropic",
                      *           "openai-chat",
-                     *           "openai-responses"
+                     *           "openai-responses",
+                     *           "gemini"
                      *         ],
                      *         "compatibilityModes": [
                      *           "auto",

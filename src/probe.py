@@ -94,7 +94,7 @@ def _probe_payload_for(ch: Channel, *, max_tokens: int, user_message: str) -> tu
     同协议透传路径会把它原样（白名单过滤后）发给上游。
     """
     proto = getattr(ch, "protocol", "anthropic")
-    if proto == "openai-responses":
+    if proto in ("openai-responses", "gemini"):
         body = {
             "model": "",
             "input": user_message,
@@ -145,47 +145,68 @@ async def probe_channel_model(
 
     body, ingress = _probe_payload_for(ch, max_tokens=max_tokens, user_message=user_message)
     body["model"] = model  # 会由 build_upstream_request 替换为 resolved_model
+    proto = getattr(ch, "protocol", "anthropic")
+    is_gemini = proto == "gemini"
 
     t0 = time.time()
-    try:
-        upstream_req = await ch.build_upstream_request(body, model, ingress_protocol=ingress)
-    except Exception as exc:
-        safe_diagnostics.report(exc, provider="channels", operation="probe", stage="request_build")
-        return False, 0, f"transform error: {exc}"
+    tried_auth_modes: set[str] = set()
+    auth_mode_override: Optional[str] = None
 
-    # 用临时 client（独立于服务端主 client 的连接池；避免主池长连接影响 probe 结果）
-    # 关键：httpx.Timeout(timeout) 只保证每个阶段（connect/read/write）单独不超过 timeout，
-    # 不是总时长。用 asyncio.wait_for 再加一层总时长硬性限制，确保真的不超过 timeout 秒。
     async with network.async_client(
         timeout=httpx.Timeout(timeout),
         proxy_channel=ch.key,
         proxy_model=model,
         proxy_provider=provider_for_channel(ch),
     ) as client:
-        try:
-            resp = await asyncio.wait_for(
-                client.post(
-                    upstream_req.url,
-                    headers=upstream_req.headers,
-                    content=upstream_req.body,
-                ),
-                timeout=timeout,
+        while True:
+            attempt_body = (
+                {**body, "_parrot_gemini_auth_mode": auth_mode_override}
+                if auth_mode_override else body
             )
-        except asyncio.TimeoutError as exc:
-            safe_diagnostics.report(exc)
-            return False, int((time.time() - t0) * 1000), f"timeout > {timeout}s"
-        except httpx.ConnectTimeout as exc:
-            safe_diagnostics.report(exc)
-            return False, int((time.time() - t0) * 1000), f"connect timeout > {timeout}s"
-        except httpx.ConnectError as exc:
-            safe_diagnostics.report(exc)
-            return False, int((time.time() - t0) * 1000), f"connect error: {exc}"
-        except httpx.TimeoutException as exc:
-            safe_diagnostics.report(exc)
-            return False, int((time.time() - t0) * 1000), f"timeout: {exc}"
-        except Exception as exc:
-            safe_diagnostics.report(exc)
-            return False, int((time.time() - t0) * 1000), f"transport: {exception_text(exc)}"
+            try:
+                upstream_req = await ch.build_upstream_request(attempt_body, model, ingress_protocol=ingress)
+            except Exception as exc:
+                safe_diagnostics.report(exc, provider="channels", operation="probe", stage="request_build")
+                return False, 0, f"transform error: {exc}"
+
+            used_auth_mode = str((upstream_req.translator_ctx or {}).get("gemini_auth_mode") or "")
+            try:
+                resp = await asyncio.wait_for(
+                    client.post(
+                        upstream_req.url,
+                        headers=upstream_req.headers,
+                        content=upstream_req.body,
+                    ),
+                    timeout=timeout,
+                )
+            except asyncio.TimeoutError as exc:
+                safe_diagnostics.report(exc)
+                return False, int((time.time() - t0) * 1000), f"timeout > {timeout}s"
+            except httpx.ConnectTimeout as exc:
+                safe_diagnostics.report(exc)
+                return False, int((time.time() - t0) * 1000), f"connect timeout > {timeout}s"
+            except httpx.ConnectError as exc:
+                safe_diagnostics.report(exc)
+                return False, int((time.time() - t0) * 1000), f"connect error: {exception_text(exc)}"
+            except httpx.TimeoutException as exc:
+                safe_diagnostics.report(exc)
+                return False, int((time.time() - t0) * 1000), f"timeout: {exception_text(exc)}"
+            except Exception as exc:
+                safe_diagnostics.report(exc)
+                return False, int((time.time() - t0) * 1000), f"transport: {exception_text(exc)}"
+
+            if is_gemini:
+                from .channel.gemini_api_channel import GeminiApiChannel
+                if isinstance(ch, GeminiApiChannel):
+                    if resp.status_code != 401 and used_auth_mode:
+                        ch.remember_auth_mode(used_auth_mode)
+                    elif resp.status_code == 401 and used_auth_mode:
+                        tried_auth_modes.add(used_auth_mode)
+                        nxt = ch.next_fallback_auth_mode(tried_auth_modes)
+                        if nxt:
+                            auth_mode_override = nxt
+                            continue
+            break
 
         elapsed_ms = int((time.time() - t0) * 1000)
 
@@ -215,8 +236,12 @@ async def probe_channel_model(
         # A health/info endpoint can also return HTTP 200 JSON. Recovery needs
         # a consumable model terminal, not just reachability. Reuse the runtime
         # check; empty text, tool calls and length/incomplete remain legitimate.
+        check_obj = obj
+        if is_gemini:
+            from .providers import gemini_codec
+            check_obj = gemini_codec.gemini_to_responses(obj, model=model)
         terminal_error = non_stream_terminal_error(
-            obj, getattr(ch, "protocol", "anthropic"), allow_async=False,
+            check_obj, proto, allow_async=False,
         )
         if terminal_error:
             error = ValueError("probe response has no terminal")

@@ -19,6 +19,7 @@ from .api_channel import ApiChannel
 from .base import Channel
 from .compatibility import normalize_mode, normalize_models
 from .cursor_oauth_channel import CursorOAuthChannel
+from .gemini_api_channel import GeminiApiChannel
 from .oauth_channel import OAuthChannel
 from .openai_oauth_channel import OpenAIOAuthChannel
 from .antigravity_oauth_channel import AntigravityOAuthChannel
@@ -40,7 +41,9 @@ _channels: dict[str, Channel] = {}
 # （保持 anthropic 现状 —— 老配置 / 未设 protocol 的 entry 继续走 ApiChannel）。
 # OpenAI 家族在 server.py 的 lifespan 启动时通过 src/openai/channel/registration.py
 # 注入两条：openai-chat / openai-responses → OpenAIApiChannel。
-_channel_factories: dict[str, type[Channel]] = {}
+_channel_factories: dict[str, type[Channel]] = {
+    "gemini": GeminiApiChannel,
+}
 
 
 def register_channel_factory(protocol: str, cls: type[Channel]) -> None:
@@ -492,7 +495,7 @@ def _update_api_channel_serialized(name: str, patch: dict) -> dict | None:
         new_proto = target.get("protocol", "anthropic")
         if "protocol" in patch:
             np = patch["protocol"] or "anthropic"
-            if np not in ("anthropic", "openai-chat", "openai-responses"):
+            if np not in ("anthropic", "openai-chat", "openai-responses", "gemini"):
                 raise ValueError(f"unsupported protocol: {np}")
             new_proto = np
 

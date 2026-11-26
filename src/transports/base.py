@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Mapping
 
 _FORWARD_HEADER_NAMES = (
-    "content-type", "x-request-id", "request-id",
+    "content-type", "x-request-id", "request-id", "x-should-retry",
     # Expose the effective upstream model without rewriting requested/billing identity.
     "openai-model", "x-openai-model",
 )

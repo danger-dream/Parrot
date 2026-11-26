@@ -29,6 +29,20 @@ _SUFFIX_TO_PROTOCOL: dict[str, str] = {
     "responses": "openai-responses",
 }
 
+_GEMINI_ACTION_RE = re.compile(r":(?:stream)?generatecontent\Z", re.IGNORECASE)
+_GEMINI_MODELS_ACTION_RE = re.compile(r"/models/[^/]+:(?:stream)?generatecontent\Z", re.IGNORECASE)
+
+
+def _is_gemini_path(path: str) -> bool:
+    cleaned = (path or "").strip().rstrip("/")
+    if not cleaned:
+        return False
+    last = cleaned.rsplit("/", 1)[-1].lower()
+    if _GEMINI_ACTION_RE.search(last):
+        return True
+    # Explicit /v1beta/models (or /v1/models) path when explicitly saved as apiPath
+    return cleaned.lower().endswith("/models") and _version_directory(cleaned.rsplit("/", 1)[0])
+
 
 def detect_suffix_protocol(url_or_path: str) -> Optional[str]:
     """按 `/` 分段取末段，返回对应协议名或 None。
@@ -39,6 +53,8 @@ def detect_suffix_protocol(url_or_path: str) -> Optional[str]:
     'anthropic'
     >>> detect_suffix_protocol("https://open.bigmodel.cn/api/coding/paas/v4/chat/completions")
     'openai-chat'
+    >>> detect_suffix_protocol("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent")
+    'gemini'
     >>> detect_suffix_protocol("https://api.example.com")
     >>> detect_suffix_protocol("")
     """
@@ -46,6 +62,8 @@ def detect_suffix_protocol(url_or_path: str) -> Optional[str]:
     if not s:
         return None
     last = s.rsplit("/", 1)[-1].lower()
+    if _GEMINI_ACTION_RE.search(last):
+        return "gemini"
     return _SUFFIX_TO_PROTOCOL.get(last)
 
 
@@ -55,15 +73,10 @@ def split_base_url(url: str) -> tuple[str, Optional[str]]:
     - 协议白名单见模块文档。
     - baseUrl：`scheme://host[:port]`（不含 path）
     - apiPath：URL 的 path 部分，必以 `/` 开头，不以 `/` 结尾
+      （Gemini 粘贴了 `/.../models/<model>:generateContent` 时归一化为 `/.../models`，
+      避免单模型名把多模型渠道写死）
 
     如果 URL 含 query / fragment → `ValueError`。
-
-    >>> split_base_url("https://open.bigmodel.cn/api/coding/paas/v4/chat/completions")
-    ('https://open.bigmodel.cn', '/api/coding/paas/v4/chat/completions')
-    >>> split_base_url("https://api.example.com")
-    ('https://api.example.com', None)
-    >>> split_base_url("https://api.example.com/")
-    ('https://api.example.com', None)
     """
     s = (url or "").strip().rstrip("/")
     if not s:
@@ -86,6 +99,8 @@ def split_base_url(url: str) -> tuple[str, Optional[str]]:
     if not path:
         # 理论上末段匹配了白名单就必有 path；防御性处理
         return base, None
+    if proto == "gemini" and _GEMINI_MODELS_ACTION_RE.search(path):
+        path = _GEMINI_MODELS_ACTION_RE.sub("/models", path)
     return base, path
 
 
@@ -110,10 +125,13 @@ def validate_api_path_for_protocol(api_path: Optional[str], protocol: str) -> Op
     """
     if not api_path:
         return None
-    last = api_path.rstrip("/").rsplit("/", 1)[-1].lower()
-    expected = _SUFFIX_TO_PROTOCOL.get(last)
+    cleaned = api_path.rstrip("/")
+    if protocol == "gemini" and _is_gemini_path(cleaned):
+        return None
+    last = cleaned.rsplit("/", 1)[-1].lower()
+    expected = "gemini" if _GEMINI_ACTION_RE.search(last) else _SUFFIX_TO_PROTOCOL.get(last)
     if expected is None:
-        return f"apiPath 末段 {last!r} 不是支持的后缀（messages / completions / responses）"
+        return f"apiPath 末段 {last!r} 不是支持的后缀（messages / completions / responses / :generateContent）"
     if expected != protocol:
         return (
             f"apiPath 属于 {expected!r} 协议，与当前选择的协议 {protocol!r} 不匹配"
@@ -177,3 +195,45 @@ def resolve_upstream_url(
     if _version_directory(urlsplit(base).path) and _version_directory(prefix):
         suffix = "/" + endpoint
     return _append_url_path(base, suffix)
+
+
+def resolve_gemini_upstream_url(
+    base_url: str,
+    api_path: Optional[str],
+    model: str,
+    *,
+    stream: bool,
+    default_version: str = "v1beta",
+) -> str:
+    """Resolve Gemini Native generateContent / streamGenerateContent endpoint.
+
+    Supports bare hosts, versioned prefixes (``/v1beta``, ``/v1``), explicit
+    ``.../models`` paths, and pasted full ``.../models/{m}:generateContent`` URLs.
+    """
+    from urllib.parse import quote
+
+    clean_model = str(model or "").strip()
+    if clean_model.lower().startswith("models/"):
+        clean_model = clean_model[len("models/"):].strip()
+    encoded_model = quote(clean_model, safe="-._~")
+    action = "streamGenerateContent" if stream else "generateContent"
+    query = "alt=sse" if stream else ""
+
+    raw = (base_url or "").strip().rstrip("/")
+    if api_path:
+        raw = _append_url_path(raw, api_path)
+    parts = urlsplit(raw)
+    path = parts.path.rstrip("/")
+
+    if _GEMINI_MODELS_ACTION_RE.search(path):
+        path = _GEMINI_MODELS_ACTION_RE.sub(f"/models/{encoded_model}:{action}", path)
+    elif _GEMINI_ACTION_RE.search(path):
+        path = _GEMINI_ACTION_RE.sub(f":{action}", path)
+    elif path.lower().endswith("/models"):
+        path = f"{path}/{encoded_model}:{action}"
+    elif _version_directory(path):
+        path = f"{path}/models/{encoded_model}:{action}"
+    else:
+        path = f"{path}/{default_version}/models/{encoded_model}:{action}"
+
+    return urlunsplit(parts._replace(path=path, query=query))

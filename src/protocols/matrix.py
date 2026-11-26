@@ -1114,6 +1114,16 @@ def capabilities_for_channel(channel) -> ChannelCapabilities:
         transports.discard("http-json")
     native_state: set[str] = set()
     translated_state: set[str] = set()
+    if protocol == "gemini":
+        return ChannelCapabilities(
+            protocol=protocol,
+            transports=frozenset(transports),
+            native_state=frozenset({"thought_signature_replay"}),
+            translated_state=frozenset({
+                "previous_response_id", "item_reference", "namespace",
+                "encrypted_reasoning_replay", "prompt_cache_key",
+            }),
+        )
     if protocol == "openai-responses" and ch_type == "oauth" and provider == "antigravity":
         # Cloud Code is Gemini HTTP, not a Codex state/WS backend. The channel
         # expands tenant-checked local history/references and reversibly flattens
@@ -1267,6 +1277,16 @@ def _responses_native_unsupported_label(
 
 
 def _default_capabilities_for_protocol(protocol: str) -> ChannelCapabilities:
+    if protocol == "gemini":
+        return ChannelCapabilities(
+            protocol=protocol,
+            transports=frozenset({"http-sse", "http-json"}),
+            native_state=frozenset({"thought_signature_replay"}),
+            translated_state=frozenset({
+                "previous_response_id", "item_reference", "namespace",
+                "encrypted_reasoning_replay", "prompt_cache_key",
+            }),
+        )
     if protocol == "openai-chat":
         return ChannelCapabilities(
             protocol=protocol,
@@ -1299,7 +1319,29 @@ class ProtocolMatrix:
         capabilities: ChannelCapabilities | None = None,
     ) -> RoutePlan:
         ingress = canonical_ingress_protocol(ingress_protocol)
-        upstream = upstream_protocol or "anthropic"
+        raw_upstream = upstream_protocol or "anthropic"
+        capabilities = capabilities or _default_capabilities_for_protocol(raw_upstream)
+        upstream = "openai-responses" if raw_upstream == "gemini" else raw_upstream
+        plan = self._plan_canonical(ingress, upstream, features=features, capabilities=capabilities)
+        if raw_upstream == "gemini":
+            return RoutePlan(
+                ingress_protocol=plan.ingress_protocol,
+                upstream_protocol="gemini",
+                conversion_path=[ingress, "gemini"] if ingress != "gemini" else [],
+                cost=max(1, plan.cost),
+                warnings=list(plan.warnings),
+                required_transforms=list(plan.required_transforms) + ["responses_to_gemini"],
+            )
+        return plan
+
+    def _plan_canonical(
+        self,
+        ingress: str,
+        upstream: str,
+        *,
+        features: RequestFeatures | None = None,
+        capabilities: ChannelCapabilities | None = None,
+    ) -> RoutePlan:
         capabilities = capabilities or _default_capabilities_for_protocol(upstream)
         f = features or RequestFeatures()
         if f.has_images and not capabilities.supports_images:

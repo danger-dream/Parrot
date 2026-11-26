@@ -812,6 +812,9 @@ class ChannelControl(ChannelOperationWorkers):
         }
         if command.protocol is ChannelProtocol.ANTHROPIC:
             return api_channel.ApiChannel(entry)
+        if command.protocol is ChannelProtocol.GEMINI:
+            from src.channel.gemini_api_channel import GeminiApiChannel
+            return GeminiApiChannel(entry)
         from src.openai.channel.api_channel import OpenAIApiChannel
         return OpenAIApiChannel(entry)
 

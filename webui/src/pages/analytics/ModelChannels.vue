@@ -29,6 +29,7 @@ const PROTO: Record<string, string> = {
   anthropic: 'Anthropic',
   'openai-chat': 'Chat',
   'openai-responses': 'Responses',
+  gemini: 'Gemini',
   chat: 'Chat',
   responses: 'Responses',
 }

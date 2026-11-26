@@ -151,7 +151,7 @@ async def test_unified_once_has_six_providers_and_concurrency_three(monkeypatch,
     seen = []
     gate = asyncio.Event()
 
-    async def refresh(key, *, timeout_s):
+    async def refresh(key, *, timeout_s, expected_state_key):
         nonlocal active, peak
         seen.append(key.split(":", 1)[0])
         active += 1; peak = max(peak, active)
@@ -180,7 +180,7 @@ async def test_background_notification_matrix_and_failure_isolated(monkeypatch, 
     config.update(lambda cfg: cfg.update(oauthAccounts=[account]))
     sent = []
 
-    async def changed(key, *, timeout_s):
+    async def changed(key, *, timeout_s, expected_state_key):
         return {"action": "updated", "account_key": key, "models": 2,
                 "had_success_baseline": True, "changed": True,
                 "added": ["c<script>"], "removed": ["b"]}
@@ -194,7 +194,7 @@ async def test_background_notification_matrix_and_failure_isolated(monkeypatch, 
     await oauth_manager.oauth_model_sync_once(force=True, trigger="manual")
     assert sent == []
 
-    async def first(key, *, timeout_s):
+    async def first(key, *, timeout_s, expected_state_key):
         return {"action": "updated", "account_key": key, "models": 2,
                 "had_success_baseline": False, "changed": True, "added": ["a"], "removed": []}
     monkeypatch.setattr(oauth_manager, "refresh_account_models", first)

@@ -100,6 +100,13 @@ def json_error_for_ingress(
     details: dict | None = None,
     headers: dict[str, str] | None = None,
 ):
+    if isinstance(details, dict) and isinstance(details.get("root_cause"), dict) and any(
+        str(name).lower() == "x-should-retry" and str(value).strip().lower() == "false"
+        for name, value in (headers or {}).items()
+    ):
+        details = {**details, "root_cause": {
+            **details["root_cause"], "retryable": False, "retry_scope": "none",
+        }}
     if ingress == "anthropic":
         if protocol_errors.is_context_length_code_or_message(code, message):
             message = protocol_errors.context_length_error_message_for_claude_code(message)
@@ -167,7 +174,10 @@ def _make_stream_translator(translator_ctx: Optional[dict]):
         return _R2A(
             model=model,
             request_body=translator_ctx.get("request_body"),
-            allow_reasoning_bridge=bool(translator_ctx.get("antigravity_anthropic_reasoning_bridge")),
+            allow_reasoning_bridge=bool(
+                translator_ctx.get("antigravity_anthropic_reasoning_bridge")
+                or translator_ctx.get("gemini_anthropic_reasoning_bridge")
+            ),
         )
     if name == "chat_to_anthropic":
         from ..openai.transform.stream_anthropic_to_chat import StreamTranslator as _A2C
@@ -250,7 +260,10 @@ def apply_non_stream_response_translator(obj: dict, translator_ctx: dict) -> dic
             obj,
             model=model,
             request_body=translator_ctx.get("request_body"),
-            allow_reasoning_bridge=bool(translator_ctx.get("antigravity_anthropic_reasoning_bridge")),
+            allow_reasoning_bridge=bool(
+                translator_ctx.get("antigravity_anthropic_reasoning_bridge")
+                or translator_ctx.get("gemini_anthropic_reasoning_bridge")
+            ),
         )
     if name == "responses_to_anthropic":
         from ..openai.transform.responses_to_anthropic import translate_response as _t6
@@ -301,6 +314,7 @@ class AttemptResult:
     # Original response-side deadline/semantic facts, shared across retry layers.
     error_advice: Any = None
     retry_after_seconds: Optional[float] = None
+    upstream_should_retry: Optional[bool] = None
     # Explicit epoch-millisecond cooldown derived only from an authoritative 429.
     cooldown_until: Optional[int] = None
     usage: dict = field(default_factory=lambda: {
@@ -539,13 +553,23 @@ def is_connection_lifecycle_error(
     )
 
 
+_URL_QUERY_SECRET_RE = re.compile(r"(?i)([?&](?:key|api_key|token)=)[^&\s'\"#]+")
+
+
+def redact_url_secrets(text: str) -> str:
+    if not text:
+        return text
+    return _URL_QUERY_SECRET_RE.sub(r"\1[redacted]", text)
+
+
 def exception_text(exc: BaseException) -> str:
     """Diagnostic text for a transport exception; never an empty string.
 
     httpx/httpcore/websockets raise several disconnect errors without a
     message, which otherwise leaves details such as ``"transport: "``.
     """
-    return str(exc) or type(exc).__name__
+    raw = str(exc) or type(exc).__name__
+    return redact_url_secrets(raw)
 
 
 def connection_lifecycle_outcome(
@@ -862,7 +886,8 @@ def retryable_transient_error_kind(channel: Any, result: AttemptResult) -> str |
     Returned values are config keys under ``retry.transient.errors``.  Generic
     5xx/503 responses deliberately return ``None``.
     """
-    if getattr(result, "success", False) or getattr(result, "stream_started", False):
+    if (getattr(result, "success", False) or getattr(result, "stream_started", False)
+            or getattr(result, "upstream_should_retry", None) is False):
         return None
     # Already a request fault (no health effect, no alternate account); only
     # the bounded same-candidate replay remains.
@@ -1237,6 +1262,16 @@ def _structured_request_invalid_error_info(
     try:
         payload = json.loads(raw[start:])
     except Exception:
+        # Google streaming endpoints may wrap errors in a JSON array: [{"error": {...}}].
+        arr_start = raw.find("[")
+        if arr_start < 0:
+            return None
+        try:
+            arr = json.loads(raw[arr_start:])
+        except Exception:
+            return None
+        payload = arr[0] if isinstance(arr, list) and arr and isinstance(arr[0], dict) else None
+    if not isinstance(payload, dict):
         return None
     return protocol_errors.request_invalid_error_info(payload)
 
@@ -1274,10 +1309,13 @@ def antigravity_request_failure(
     http_status: int | None,
     translator_ctx: dict | None = None,
 ) -> tuple[str, str] | None:
-    """Trust only this attempt's Antigravity decoder, never response text."""
-    if getattr(channel, "provider", None) != "antigravity" or http_status not in (None, 200):
+    """Trust only this attempt's Gemini/Antigravity decoder, never response text."""
+    is_ag = getattr(channel, "provider", None) == "antigravity"
+    is_gemini = getattr(channel, "protocol", None) == "gemini"
+    if (not is_ag and not is_gemini) or http_status not in (None, 200):
         return None
-    decoder = (translator_ctx or {}).get("antigravity_stream")
+    ctx = translator_ctx or {}
+    decoder = ctx.get("antigravity_stream") if is_ag else ctx.get("gemini_stream")
     return getattr(decoder, "request_failure", None)
 
 

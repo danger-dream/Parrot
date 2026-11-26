@@ -35,13 +35,14 @@ logger = logging.getLogger(__name__)
 
 _IMPORT_ERROR: BaseException | None = None
 try:  # Optional at import time so disabled deployments keep their old path.
-    from curl_cffi.const import CurlECode as _CurlECode  # type: ignore
+    from curl_cffi.const import CurlECode as _CurlECode, CurlOpt as _CurlOpt  # type: ignore
     from curl_cffi.requests import AsyncSession as _AsyncSession  # type: ignore
     from curl_cffi.requests import exceptions as _curl_errors  # type: ignore
 except Exception as exc:  # pragma: no cover - depends on deployment packages
     _AsyncSession = None  # type: ignore[assignment]
     _curl_errors = None  # type: ignore[assignment]
     _CurlECode = None  # type: ignore[assignment]
+    _CurlOpt = None  # type: ignore[assignment]
     _IMPORT_ERROR = exc
 
 
@@ -296,6 +297,14 @@ class ImpersonatedTransport(httpx.AsyncBaseTransport):
                 kwargs["proxy"] = self.proxy
             if self.proxy_auth is not None:
                 kwargs["proxy_auth"] = self.proxy_auth
+            # curl_cffi's trust_env alone doesn't constrain libcurl's proxy
+            # environment. An explicit route must win over NO_PROXY, and an
+            # explicit direct route must disable environment proxy discovery.
+            # With no route and trust_env=True, retain libcurl's normal policy.
+            if self.proxy or not self.trust_env:
+                kwargs["curl_options"] = {_CurlOpt.NOPROXY: ""}
+                if not self.proxy:
+                    kwargs["curl_options"][_CurlOpt.PROXY] = ""
             self._session = _AsyncSession(**kwargs)
         return self._session
 

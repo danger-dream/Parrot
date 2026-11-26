@@ -333,8 +333,12 @@ class OAuthFlowService:
         ):
             raise ManagementError(ManagementErrorCode.STATE_CONFLICT)
         if provider is OAuthProvider.CLAUDE:
-            token = self.backend.claude_exchange_code(code, payload.get("verifier", ""), expected_state)
-            profile = asyncio.run(self.backend.claude_fetch_profile(token.get("access_token", "")))
+            # New additions have no identity yet; relogins already have an
+            # account route and must use it for BOTH exchange and first profile.
+            target = (payload.get("relogin") or {}).get("target_key")
+            route = {"account_key": target} if target else {}
+            token = self.backend.claude_exchange_code(code, payload.get("verifier", ""), expected_state, **route)
+            profile = asyncio.run(self.backend.claude_fetch_profile(token.get("access_token", ""), **route))
             email = str((profile.get("account") or {}).get("email") or "").strip()
             if not email:
                 email = f"unnamed-{secrets.token_hex(8)}@local"

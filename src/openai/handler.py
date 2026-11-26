@@ -50,6 +50,7 @@ from ..transform.cc_mimicry import (
     PARROT_CC_SESSION_ID_KEY,
     PARROT_ORIGINAL_MODEL_KEY,
     PARROT_WANTS_CONTEXT_1M_KEY,
+    capture_cc_headers,
     parse_beta_header,
     request_context_1m_override,
     strip_context_1m_model_marker,
@@ -640,6 +641,7 @@ async def handle(request: Request, *, ingress_protocol: str) -> Response:
     capture_zcode_headers(body, request.headers)
     from ..providers.workbuddy_context import capture_headers as capture_workbuddy_headers
     capture_workbuddy_headers(body, request.headers)
+    capture_cc_headers(body, request.headers)
     claude_session_id = str(
         request.headers.get("x-claude-code-session-id") or ""
     ).strip()

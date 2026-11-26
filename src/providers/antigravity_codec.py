@@ -392,7 +392,88 @@ def _tool_output_parts(output: Any) -> tuple[dict, list[dict]]:
     return response if isinstance(response, dict) else {"result": response}, images
 
 
-def _thinking_config(payload: dict) -> dict[str, Any] | None:
+def _merge_usage_metadata(target: dict[str, Any], incoming: dict[str, Any]) -> None:
+    """Update cumulative usageMetadata without letting all-zero placeholder frames clobber real counts."""
+    has_nonzero = any(
+        isinstance(incoming.get(key), (int, float)) and not isinstance(incoming.get(key), bool) and incoming.get(key, 0) > 0
+        for key in ("promptTokenCount", "candidatesTokenCount", "totalTokenCount", "thoughtsTokenCount", "cachedContentTokenCount")
+    )
+    if not target or has_nonzero:
+        target.update(incoming)
+        return
+    for key, value in incoming.items():
+        if key not in target:
+            target[key] = value
+
+
+def _is_zero_usage_placeholder(meta: Any, usage: dict[str, Any] | None) -> bool:
+    if not isinstance(meta, dict) or not isinstance(usage, dict):
+        return False
+    return (
+        int(usage.get("input_tokens") or 0) == 0
+        and int(usage.get("output_tokens") or 0) == 0
+        and int(usage.get("total_tokens") or 0) == 0
+    )
+
+
+def _native_gemini_thinking_config(payload: dict) -> dict[str, Any] | None:
+    reasoning = payload.get("reasoning")
+    if not isinstance(reasoning, dict):
+        return None
+    effort = str(reasoning.get("effort") or "").strip().lower()
+    raw_budget = reasoning.get("budget_tokens")
+    model_low = str(payload.get("model") or "").strip().lower()
+    summary = reasoning.get("summary")
+    include_thoughts = True if summary is None else (
+        str(summary).strip().lower() in {"auto", "concise", "detailed"}
+        if isinstance(summary, str)
+        else False
+    )
+
+    if "gemini-2.5" in model_low:
+        try:
+            budget = int(raw_budget) if raw_budget is not None else None
+        except (TypeError, ValueError):
+            budget = None
+        if budget is None:
+            if not effort:
+                return None
+            if effort == "none":
+                # gemini-2.5-pro cannot disable thinking via budget=0.
+                if "pro" in model_low:
+                    return None
+                return {"thinkingBudget": 0}
+            budget = {
+                "minimal": 1024,
+                "low": 2048,
+                "medium": 8192,
+                "high": 16384,
+                "xhigh": 24576,
+            }.get(effort)
+        if budget is None:
+            return None
+        cfg: dict[str, Any] = {"thinkingBudget": max(0, budget)}
+        if budget > 0:
+            cfg["includeThoughts"] = include_thoughts
+        return cfg
+
+    if not effort or effort == "none":
+        return None
+    level = {
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "high",
+    }.get(effort)
+    if not level:
+        return None
+    return {"thinkingLevel": level, "includeThoughts": include_thoughts}
+
+
+def _thinking_config(payload: dict, *, antigravity_policy: bool = True) -> dict[str, Any] | None:
+    if not antigravity_policy:
+        return _native_gemini_thinking_config(payload)
     from ..antigravity import argon, fixed_thinking
     model = str(payload.get("model") or "")
     if fixed_thinking.family(model):
@@ -501,7 +582,13 @@ def _tool_choice_config(tool_choice: Any, names: list[str]) -> dict[str, Any] | 
     return None
 
 
-def prepare_responses_request(payload: dict, *, api_key_name: str = "") -> tuple[dict, Any]:
+def prepare_responses_request(
+    payload: dict,
+    *,
+    api_key_name: str = "",
+    provider_label: str = "Antigravity",
+    code_prefix: str = "antigravity",
+) -> tuple[dict, Any]:
     """Resolve local Responses state and flatten ordinary namespace functions.
 
     Reuse the tenant-checked Store/reference resolver and reversible tool-name
@@ -516,19 +603,19 @@ def prepare_responses_request(payload: dict, *, api_key_name: str = "") -> tuple
     for key in ("conversation", "background"):
         if payload.get(key):
             fail(
-                f"Antigravity has no OpenAI {key} backend; use local previous_response_id or explicit input",
-                key, code="antigravity_unsupported_input",
+                f"{provider_label} has no OpenAI {key} backend; use local previous_response_id or explicit input",
+                key, code=f"{code_prefix}_unsupported_input",
             )
     prepared = copy.deepcopy(payload)
     items = responses_to_chat.resolve_input_items(payload, api_key_name=api_key_name)
     for item in items:
         if not isinstance(item, dict):
-            fail("Gemini input items must be objects", "input", code="antigravity_unsupported_input")
+            fail("Gemini input items must be objects", "input", code=f"{code_prefix}_unsupported_input")
         typ = item.get("type") or ("message" if item.get("role") else "")
         if typ not in {"message", "reasoning", "function_call", "function_call_output"}:
             fail(
-                f"Antigravity cannot replay OpenAI input type {typ!r} as Gemini content",
-                "input", code="antigravity_unsupported_input",
+                f"{provider_label} cannot replay OpenAI input type {typ!r} as Gemini content",
+                "input", code=f"{code_prefix}_unsupported_input",
             )
         if typ == "function_call":
             # Historical tool calls from other models may carry truncated or
@@ -539,7 +626,7 @@ def prepare_responses_request(payload: dict, *, api_key_name: str = "") -> tuple
             if not isinstance(name, str) or not name.strip():
                 fail(
                     "Cannot replay function_call without a valid function name",
-                    "input", code="antigravity_invalid_function_call",
+                    "input", code=f"{code_prefix}_invalid_function_call",
                 )
         if typ == "message" and isinstance(item.get("content"), list):
             for part in item["content"]:
@@ -549,34 +636,34 @@ def prepare_responses_request(payload: dict, *, api_key_name: str = "") -> tuple
                 if part.get("file_id") or nested.get("file_id"):
                     fail(
                         "OpenAI file_id has no local Gemini file content; provide file_data or file_url",
-                        "input", code="antigravity_unsupported_input",
+                        "input", code=f"{code_prefix}_unsupported_input",
                     )
     tools = prepared.get("tools") or []
     # Only ordinary client functions are promised here. Hosted tools and
     # custom/grammar tools need their own execution/validation contract.
     for tool in tools:
         if not isinstance(tool, dict):
-            fail("Gemini tools must be objects", "tools", code="antigravity_unsupported_tool")
+            fail("Gemini tools must be objects", "tools", code=f"{code_prefix}_unsupported_tool")
         typ = tool.get("type") or "function"
         if typ == "namespace":
             if any(not isinstance(child, dict) or child.get("type", "function") != "function"
                    for child in tool.get("tools") or []):
                 fail(
-                    "Antigravity namespace children must be ordinary function tools",
-                    "tools", code="antigravity_unsupported_tool",
+                    f"{provider_label} namespace children must be ordinary function tools",
+                    "tools", code=f"{code_prefix}_unsupported_tool",
                 )
             if tool.get("description"):
                 for child in tool.get("tools") or []:
                     child["description"] = str(tool["description"]) + "\n" + str(child.get("description") or "")
         elif typ == "custom":
             fail(
-                "Antigravity requires JSON-schema function tools; custom tool format conversion is not implemented",
-                "tools", code="antigravity_unsupported_tool",
+                f"{provider_label} requires JSON-schema function tools; custom tool format conversion is not implemented",
+                "tools", code=f"{code_prefix}_unsupported_tool",
             )
         elif typ != "function":
             fail(
-                f"Antigravity has no execution backend for OpenAI tool type {typ!r}",
-                "tools", code="antigravity_unsupported_tool",
+                f"{provider_label} has no execution backend for OpenAI tool type {typ!r}",
+                "tools", code=f"{code_prefix}_unsupported_tool",
             )
     plan = bridge.NamespaceToolMap()
     prepared["tools"] = bridge._flatten_response_tools(tools, plan)
@@ -587,7 +674,7 @@ def prepare_responses_request(payload: dict, *, api_key_name: str = "") -> tuple
         prepared["tools"] = [tool for tool in prepared["tools"] if tool["name"] in selected]
         mode = choice.get("mode", "auto")
         if mode not in {"auto", "required"}:
-            fail("allowed_tools mode must be auto or required", "tool_choice", code="antigravity_unsupported_tool")
+            fail("allowed_tools mode must be auto or required", "tool_choice", code=f"{code_prefix}_unsupported_tool")
         # Gemini's AUTO has no reliable subset restriction; expose exactly the
         # permitted declarations instead of silently widening allowed tools.
         prepared["tool_choice"] = mode
@@ -603,7 +690,7 @@ def _restore_tool_identity(item: dict, plan: Any = None) -> dict:
     return restore_output_item(item, plan)
 
 
-def responses_to_gemini(payload: dict) -> dict[str, Any]:
+def responses_to_gemini(payload: dict, *, antigravity_policy: bool = True) -> dict[str, Any]:
     """Convert an internal Responses-like request into Gemini generateContent.
 
     Channel callers prepare once and retain the returned identity map for
@@ -622,7 +709,12 @@ def responses_to_gemini(payload: dict) -> dict[str, Any]:
             for item in raw_items
         )
     if needs_prepare:
-        payload, _ = prepare_responses_request(payload, api_key_name=str(payload.get("_api_key_name") or ""))
+        payload, _ = prepare_responses_request(
+            payload,
+            api_key_name=str(payload.get("_api_key_name") or ""),
+            provider_label="Antigravity" if antigravity_policy else "Gemini",
+            code_prefix="antigravity" if antigravity_policy else "gemini",
+        )
     contents: list[dict[str, Any]] = []
     system_parts: list[dict[str, str]] = []
     call_names: dict[str, str] = {}
@@ -769,7 +861,7 @@ def responses_to_gemini(payload: dict) -> dict[str, Any]:
         generation["topP"] = payload["top_p"]
     if payload.get("max_output_tokens") is not None:
         generation["maxOutputTokens"] = payload["max_output_tokens"]
-    thinking = _thinking_config(payload)
+    thinking = _thinking_config(payload, antigravity_policy=antigravity_policy)
     if thinking:
         generation["thinkingConfig"] = thinking
     mime, schema = _structured_output(payload)
@@ -1168,7 +1260,8 @@ class GeminiStreamToResponses:
 
     def __init__(self, *, model: str, request_body: dict | None = None, stream_mode: str = "auto",
                  namespace_tool_map: Any = None, local_store_context: dict | None = None,
-                 request_identity: RequestIdentity | None = None):
+                 request_identity: RequestIdentity | None = None, defer_completion: bool = False):
+        self.defer_completion = defer_completion
         self.request_identity = request_identity
         self.namespace_tool_map = namespace_tool_map
         self.local_store_context = local_store_context
@@ -1262,7 +1355,8 @@ class GeminiStreamToResponses:
         except UnicodeDecodeError as exc:
             return self._wire_error("invalid_upstream_utf8", str(exc))
         if self.wire_format is None and self.buffer.lstrip():
-            self.wire_format = "json" if self.buffer.lstrip().startswith("{") else "sse"
+            stripped = self.buffer.lstrip()
+            self.wire_format = "json" if stripped.startswith(("{", "[")) else "sse"
         if self.wire_format == "json":
             try:
                 payload = json.loads(self.buffer)
@@ -1270,6 +1364,10 @@ class GeminiStreamToResponses:
                 return b""  # A JSON response may also span arbitrary network chunks.
             self.finished = True
             self.buffer = ""
+            if isinstance(payload, list):
+                payload = payload[0] if payload and isinstance(payload[0], dict) else {
+                    "error": {"code": "invalid_upstream_json", "message": "Empty or non-object Gemini JSON array"}
+                }
             data = unwrap_cloud_code(payload)
             error = data.get("error", payload.get("error")) if isinstance(payload, dict) else None
             if error is not None:
@@ -1352,7 +1450,7 @@ class GeminiStreamToResponses:
         yield from self._ensure_created()
         meta = data.get("usageMetadata") or data.get("usage_metadata")
         if isinstance(meta, dict):
-            self.usage_meta.update(meta)
+            _merge_usage_metadata(self.usage_meta, meta)
             self.usage = _usage_from_gemini(self.usage_meta)
         if data.get("error") is not None:
             from .antigravity_errors import GoogleErrorObservation
@@ -1393,7 +1491,9 @@ class GeminiStreamToResponses:
                 yield from self._on_image(image)
         blocked = (self.prompt_feedback or {}).get("blockReason") or (self.prompt_feedback or {}).get("block_reason")
         terminal_reason = self.finish_reason and self.finish_reason != "FINISH_REASON_UNSPECIFIED"
-        if terminal_reason or self.upstream_error is not None or (blocked and blocked != "BLOCK_REASON_UNSPECIFIED"):
+        if self.upstream_error is not None or (blocked and blocked != "BLOCK_REASON_UNSPECIFIED"):
+            yield from self._finalize()
+        elif terminal_reason and not self.defer_completion and not _is_zero_usage_placeholder(meta, self.usage):
             yield from self._finalize()
 
     def _close_text(self) -> Iterator[bytes]:
@@ -1780,7 +1880,7 @@ class GeminiStreamToResponses:
         except Exception:
             # A useful generation is not discarded due to persistence trouble,
             # but never advertise a resumable response that was not stored.
-            logging.getLogger(__name__).warning("Antigravity local response Store write failed", exc_info=True)
+            logging.getLogger(__name__).warning("Gemini/Antigravity local response Store write failed", exc_info=True)
             response.setdefault("provider_metadata", {}).setdefault("gemini", {})["local_store"] = "unavailable"
 
 

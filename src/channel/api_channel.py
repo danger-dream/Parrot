@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Optional
 from urllib.parse import urlparse
@@ -9,7 +10,7 @@ from urllib.parse import urlparse
 from ..openai import anthropic_reasoning_replay
 from ..openai.transform import chat_to_anthropic, responses_to_anthropic
 from ..providers import registry as provider_registry
-from ..transform import cc_mimicry, standard
+from ..transform import cc_account_isolation as cc_isolation, cc_mimicry, standard
 from .base import Channel, ChannelDisplay, UpstreamRequest, build_dispatch_metadata
 from .compatibility import forced_for_model, normalize_mode, normalize_models
 from .url_utils import resolve_upstream_url
@@ -132,6 +133,9 @@ class ApiChannel(Channel):
         # translation, whose public payload allowlist intentionally drops private keys.
         drop_thinking_history = bool(requested_body.get(anthropic_reasoning_replay.DROP_HISTORY_KEY))
         cc_request_context = cc_mimicry.request_context_from(requested_body)
+        origin = requested_body.get(cc_isolation.SOURCE)
+        if self.cc_mimicry and not isinstance(origin, cc_isolation.Source):
+            origin = cc_isolation.source(requested_body, "", ingress_protocol)
         # Phase 8: OpenAI-family ingress can route to Anthropic upstream through
         # request/response translators while unsafe feature gaps stay guarded by matrix.
         translator_ctx: Optional[dict] = None
@@ -214,9 +218,8 @@ class ApiChannel(Channel):
             body_with_model[cc_mimicry.PARROT_WANTS_FAST_MODE_KEY] = True
 
         dynamic_map: Optional[dict] = None
+        wire = None
         if self.cc_mimicry:
-            body_with_model = cc_mimicry.ensure_request_context(body_with_model)
-            sid = body_with_model[cc_mimicry.PARROT_CC_SESSION_ID_KEY]
             official_anthropic = (
                 self.provider_id == "anthropic"
                 or urlparse(self.base_url).hostname == "api.anthropic.com"
@@ -224,9 +227,20 @@ class ApiChannel(Channel):
             auth_scheme = "api_key" if official_anthropic else "bearer"
             auth_mode = "api_key" if official_anthropic else "compatible"
             side_query = cc_mimicry._is_side_query_request(body_with_model, resolved_model)
+            req_class = cc_mimicry._resolve_request_class(
+                body_with_model, resolved_model, side_query=side_query,
+            )
+            from ..anthropic.recovery_identity import account_identity
+            wire_account = account_identity(self, generation_bound=False)
+            wire = await asyncio.to_thread(cc_isolation.allocate, body_with_model, origin, wire_account,
+                                           auxiliary=req_class == "auxiliary")
+            sid = body_with_model[cc_mimicry.PARROT_CC_SESSION_ID_KEY] = wire.session
+            body_with_model[cc_mimicry.PARROT_CC_PROMPT_ID_KEY] = wire.prompt
             payload, dynamic_map = cc_mimicry.transform_request(
                 body_with_model, email="", session_id=sid, auth_mode=auth_mode,
-                side_query=side_query)
+                side_query=side_query, device_id=wire.device)
+            cc_isolation.isolate_payload(payload, wire)
+            cc_isolation.isolate_fallback_context(body_with_model, wire)
             if self.omit_temperature:
                 payload.pop("temperature", None)
             if self.omit_thinking:
@@ -246,7 +260,7 @@ class ApiChannel(Channel):
                 anthropic_reasoning_replay.drop_known_rejected_thinking(payload, self.key)
                 if translator_ctx and translator_ctx.get("response_translator") == "responses_to_anthropic":
                     responses_to_anthropic.repair_tool_thinking(payload, current_input_items)
-            signed = cc_mimicry.sign_body(payload)
+            signed = cc_mimicry.sign_body(payload, source_body=body_with_model)
             # omit_thinking 时过滤 thinking 类 beta；build_upstream_headers 内部还会
             # 再剔除 oauth-2025-04-20（messages 不带）。§7.5：复用统一 header 构造，
             # 补齐 Stainless 整层 + x-app + session-id，避免两处手拼漂移。
@@ -263,7 +277,8 @@ class ApiChannel(Channel):
                 downstream_betas=downstream_betas, original_model=original_model,
                 wants_context_1m=wants_context_1m,
                 wants_fast_mode=wants_fast_mode,
-                allow_any_model_context_1m=True, side_query=side_query)
+                allow_any_model_context_1m=True, side_query=side_query,
+                request_class=req_class)
             cc_mimicry.apply_cc_wire_context(headers, body_with_model, dynamic_map, official=official_anthropic)
         else:
             payload = standard.standard_transform(body_with_model)
@@ -301,6 +316,7 @@ class ApiChannel(Channel):
                               if self.cc_mimicry and payload.get("stream") else dynamic_map),
             translator_ctx=translator_ctx,
             dispatch_metadata=build_dispatch_metadata(payload, "anthropic", headers),
+            cc_isolation=wire,
         )
 
     async def restore_response(self, chunk: bytes,

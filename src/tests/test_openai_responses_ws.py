@@ -2728,7 +2728,8 @@ def test_failover_ss2022_cleanup_closes_socketpair_when_ws_connect_fails(monkeyp
         raise RuntimeError("boom")
 
     monkeypatch.setattr(m["failover"], "_open_socket_via_ss2022", fake_open)
-    monkeypatch.setattr(m["failover"].websockets, "connect", fake_connect)
+    from src.transports import ws_runtime
+    monkeypatch.setattr(ws_runtime, "RejectRedirectConnect", fake_connect)
     connector = m["failover"].SS2022Connector("dummy", "127.0.0.1", 1, "2022-blake3-aes-128-gcm", "AAAAAAAAAAAAAAAAAAAAAA")
     with pytest.raises(RuntimeError):
         timing = m["failover"].WsAttemptTiming(route_type="ss2022")

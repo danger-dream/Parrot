@@ -685,7 +685,7 @@ def _completion_incomplete_reason(data: dict, protocol: str) -> Optional[str]:
                 return "finish_reason=length"
         return None
 
-    if protocol == "openai-responses":
+    if protocol in ("openai-responses", "gemini"):
         if protocol_errors.is_responses_max_output_incomplete(data):
             return protocol_errors.responses_max_output_context_error_message(
                 protocol_errors.responses_incomplete_reason(data)
@@ -719,7 +719,7 @@ def _build_translation_body(
     """按 channel 协议构造翻译请求 body + ingress_protocol。"""
     proto = getattr(ch, "protocol", "anthropic")
     wrapped_text = _wrap_source_text(text)
-    if proto == "openai-responses":
+    if proto in ("openai-responses", "gemini"):
         return {
             "model": "",
             "stream": False,
@@ -775,7 +775,7 @@ def _extract_text_from_response(data: dict, protocol: str) -> Optional[str]:
             return content if isinstance(content, str) else None
         return None
 
-    if protocol == "openai-responses":
+    if protocol in ("openai-responses", "gemini"):
         output = data.get("output")
         if isinstance(output, list):
             parts = []
@@ -879,7 +879,7 @@ def _extract_text_from_sse(raw: bytes, protocol: str, resolved_model: str) -> Op
             return _extract_text_from_response(final_obj, "openai-chat")
         return "".join(parts) if parts else None
 
-    if protocol == "openai-responses":
+    if protocol in ("openai-responses", "gemini"):
         deltas: list[str] = []
         done_texts: list[str] = []
         completed_text: Optional[str] = None
@@ -1007,9 +1007,19 @@ async def _call_model(
 
         try:
             data = resp.json()
+            if proto == "gemini" and isinstance(data, dict) and not (
+                data.get("type") == "error" or isinstance(data.get("error"), dict)
+            ):
+                from .providers import gemini_codec
+                data = gemini_codec.gemini_to_responses(data, model=resolved_model)
         except Exception as exc:
             # 有些上游 content-type 不准但实际吐 SSE，再兜一次。
-            result = _valid(_extract_text_from_sse(raw, proto, resolved_model))
+            sse_raw = raw
+            if proto == "gemini":
+                from .providers import gemini_codec
+                dec = gemini_codec.GeminiStreamToResponses(model=resolved_model)
+                sse_raw = dec.feed(raw) + dec.close()
+            result = _valid(_extract_text_from_sse(sse_raw, proto, resolved_model))
             if result is not None:
                 return result
             safe_diagnostics.report(exc, provider="translation", stage="response")

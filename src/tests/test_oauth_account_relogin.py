@@ -202,8 +202,12 @@ def test_exchange_paths_carry_original_binding(isolated_accounts, monkeypatch, p
     menu.on_relogin(42, 100, 'cb', ui.register_code(key), 3, 'invalid')
     incoming = dict(old, access_token='new-at', refresh_token='new-rt')
     if provider == 'claude':
-        monkeypatch.setattr(ctl, 'claude_exchange_code', lambda *a: incoming)
-        async def profile(*a):
+        def exchange(*a, account_key):
+            assert account_key == key
+            return incoming
+        monkeypatch.setattr(ctl, 'claude_exchange_code', exchange)
+        async def profile(*a, account_key):
+            assert account_key == key
             return {'account': {'email': old['email']}}
         monkeypatch.setattr(ctl, 'claude_fetch_profile', profile)
         menu.on_login_code_input(42, 'code')

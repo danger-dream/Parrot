@@ -7,7 +7,7 @@ def non_stream_terminal_error(obj, protocol: str, *, allow_async: bool = False) 
         return 'upstream response must be a JSON object'
     if isinstance(obj.get('error'), dict) or obj.get('type') == 'error':
         return None  # Preserve the existing typed upstream error classifier.
-    if protocol == 'openai-responses':
+    if protocol in ('openai-responses', 'gemini'):
         status = obj.get('status')
         if status in ('completed', 'incomplete'):
             return None

@@ -1,8 +1,8 @@
-"""Claude Code messages mimicry for the empirically verified v2.1.321 wire model.
+"""Claude Code messages mimicry for the empirically verified v2.1.331 interactive cli wire model.
 
 The protocol-critical pieces in this module (fingerprint, billing attribution,
 CCH hash view, body profiles and headers) are validated against captured
-v2.1.280/v2.1.321 fixtures.  Parrot-specific compatibility behaviour remains bounded to
+v2.1.280/v2.1.321/v2.1.331 fixtures.  Parrot-specific compatibility behaviour remains bounded to
 this transform and private ``_parrot_*`` request context never reaches the wire.
 """
 
@@ -25,15 +25,22 @@ from .cc_model_profile import canonical_model, default_thinking, model_profile
 # 所以 BASE_DIR = cc_mimicry.py 所在目录向上两级
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-CC_VERSION = "2.1.321"
+CC_VERSION = "2.1.331"
 FINGERPRINT_SALT = "59cf53e54c78"
 FINGERPRINT_INDICES = (4, 7, 20)
-CC_ENTRYPOINT = "sdk-cli"
+CC_ENTRYPOINT = "cli"
 USER_TYPE = "external"
+
+CLAUDE_CODE_IDENTITY_TEXT = "You are Claude Code, Anthropic's official CLI for Claude."
+CLAUDE_CODE_SDK_IDENTITY_TEXT = (
+    "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK."
+)
+CLAUDE_SDK_IDENTITY_TEXT = "You are a Claude agent, built on Anthropic's Claude Agent SDK."
 
 FAST_MODE_BETA = "fast-mode-2026-02-01"
 CONTEXT_1M_BETA = "context-1m-2025-08-07"
 INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14"
+REDACT_THINKING_BETA = "redact-thinking-2026-02-12"
 THINKING_TOKEN_COUNT_BETA = "thinking-token-count-2026-05-13"
 CONTEXT_MANAGEMENT_BETA = "context-management-2025-06-27"
 PROMPT_CACHING_SCOPE_BETA = "prompt-caching-scope-2026-01-05"
@@ -43,49 +50,52 @@ ADVISOR_TOOL_BETA = "advisor-tool-2026-03-01"
 ADVANCED_TOOL_USE_BETA = "advanced-tool-use-2025-11-20"
 EFFORT_BETA = "effort-2025-11-24"
 SERVER_SIDE_FALLBACK_BETA = "server-side-fallback-2026-06-01"
+SERVER_SIDE_FALLBACK_CATEGORY_BETA = "server-side-fallback-2026-07-01"
 FALLBACK_CREDIT_BETA = "fallback-credit-2026-06-01"
+# CC331 R("message_threads", ...) / R("resumption", ...); only explicit use opts in.
+MESSAGE_THREADS_BETA = "message-threads-2026-08-12"
+RESUMPTION_BETA = "resumption-2026-10-08"
 THINKING_BINDING_CONTROLS_BETA = "thinking-binding-controls-2026-08-01"
 PER_TURN_CONTROL_BETA = "per-turn-control-2026-07-01"
 TIMING_BETA = "timing-2026-09-09"
 INLINE_TOOLS_BETA = "inline-tools-2026-09-15"
 STRUCTURED_OUTPUTS_BETA = "structured-outputs-2025-12-15"
+CLAUDE_CODE_SIDE_QUERY_BETA = "claude-code-side-query-2026-09-29"
 CACHE_DIAGNOSIS_BETA = "cache-diagnosis-2026-04-07"
 EXTENDED_CACHE_TTL_BETA = "extended-cache-ttl-2025-04-11"
 OAUTH_BETA = "oauth-2025-04-20"
 THINKING_DISPLAY_UPDATES_BETA = "thinking-display-updates-2026-08-18"
 TOOL_PROVENANCE_BETA = "tool-provenance-2026-10-26"
+DANGEROUS_TOOL_USE_BETA = "dangerous-tool-use-2026-09-03"
+AFK_MODE_BETA = "afk-mode-2026-01-31"
 
 # Public compatibility surface: a superset used only when a caller explicitly
 # supplies ``betas=``.  Normal requests select one exact profile below.
 BETAS = [
     "claude-code-20250219", FAST_MODE_BETA, CONTEXT_1M_BETA,
-    INTERLEAVED_THINKING_BETA, THINKING_TOKEN_COUNT_BETA,
+    INTERLEAVED_THINKING_BETA, REDACT_THINKING_BETA, THINKING_TOKEN_COUNT_BETA,
     CONTEXT_MANAGEMENT_BETA, PROMPT_CACHING_SCOPE_BETA,
     MID_CONVERSATION_SYSTEM_BETA, MID_CONVERSATION_TOOL_CHANGES_BETA,
     ADVISOR_TOOL_BETA, ADVANCED_TOOL_USE_BETA, EFFORT_BETA,
-    SERVER_SIDE_FALLBACK_BETA, FALLBACK_CREDIT_BETA,
-    THINKING_BINDING_CONTROLS_BETA, PER_TURN_CONTROL_BETA, TIMING_BETA,
-    INLINE_TOOLS_BETA, STRUCTURED_OUTPUTS_BETA, CACHE_DIAGNOSIS_BETA,
-    EXTENDED_CACHE_TTL_BETA, OAUTH_BETA, THINKING_DISPLAY_UPDATES_BETA, TOOL_PROVENANCE_BETA,
+    SERVER_SIDE_FALLBACK_BETA, SERVER_SIDE_FALLBACK_CATEGORY_BETA, FALLBACK_CREDIT_BETA,
+    MESSAGE_THREADS_BETA, RESUMPTION_BETA,
+    DANGEROUS_TOOL_USE_BETA, THINKING_BINDING_CONTROLS_BETA, PER_TURN_CONTROL_BETA, TIMING_BETA,
+    INLINE_TOOLS_BETA, STRUCTURED_OUTPUTS_BETA, CLAUDE_CODE_SIDE_QUERY_BETA,
+    CACHE_DIAGNOSIS_BETA, EXTENDED_CACHE_TTL_BETA, OAUTH_BETA,
+    THINKING_DISPLAY_UPDATES_BETA, AFK_MODE_BETA, TOOL_PROVENANCE_BETA,
 ]
 
-# v282 offline/default SDK profiles. Network-controlled advisor/dispatch
+# v2.1.331 interactive CLI baseline profiles. Network-controlled advisor/inline
 # experiments are deliberately not enabled from a single online snapshot.
 _MAIN_BETAS = [
     "claude-code-20250219", INTERLEAVED_THINKING_BETA,
-    THINKING_TOKEN_COUNT_BETA, CONTEXT_MANAGEMENT_BETA,
-    PROMPT_CACHING_SCOPE_BETA, MID_CONVERSATION_SYSTEM_BETA,
-    MID_CONVERSATION_TOOL_CHANGES_BETA, ADVANCED_TOOL_USE_BETA,
+    CONTEXT_MANAGEMENT_BETA, PROMPT_CACHING_SCOPE_BETA,
+    MID_CONVERSATION_SYSTEM_BETA, MID_CONVERSATION_TOOL_CHANGES_BETA,
+    THINKING_TOKEN_COUNT_BETA, ADVANCED_TOOL_USE_BETA,
     EFFORT_BETA, THINKING_BINDING_CONTROLS_BETA,
     CACHE_DIAGNOSIS_BETA,
 ]
-_FABLE_MAIN_BETAS = [
-    "claude-code-20250219", INTERLEAVED_THINKING_BETA,
-    THINKING_TOKEN_COUNT_BETA, CONTEXT_MANAGEMENT_BETA,
-    PROMPT_CACHING_SCOPE_BETA, MID_CONVERSATION_SYSTEM_BETA,
-    MID_CONVERSATION_TOOL_CHANGES_BETA, ADVANCED_TOOL_USE_BETA,
-    EFFORT_BETA, THINKING_BINDING_CONTROLS_BETA, CACHE_DIAGNOSIS_BETA,
-]
+_FABLE_MAIN_BETAS = list(_MAIN_BETAS)
 _OPUS_5_BETAS = list(_MAIN_BETAS)
 _HAIKU_MAIN_BETAS = [
     INTERLEAVED_THINKING_BETA, THINKING_TOKEN_COUNT_BETA,
@@ -93,12 +103,24 @@ _HAIKU_MAIN_BETAS = [
     "claude-code-20250219", ADVANCED_TOOL_USE_BETA,
     THINKING_BINDING_CONTROLS_BETA, CACHE_DIAGNOSIS_BETA,
 ]
-# Keep the separately observed legacy title/side-query profile. Haiku main
-# traffic uses the v282 eight-beta profile, independently verified offline.
+# Legacy haiku-4-5 title/side-query profile.
 _SIDE_QUERY_BETAS = [
     INTERLEAVED_THINKING_BETA, THINKING_TOKEN_COUNT_BETA,
     CONTEXT_MANAGEMENT_BETA, PROMPT_CACHING_SCOPE_BETA,
     STRUCTURED_OUTPUTS_BETA, CACHE_DIAGNOSIS_BETA,
+]
+# v2.1.331 haiku-5-5 interactive title side-query profile (excluding online experiments).
+_HAIKU_55_SIDE_QUERY_BETAS = [
+    INTERLEAVED_THINKING_BETA, REDACT_THINKING_BETA,
+    CONTEXT_MANAGEMENT_BETA, PROMPT_CACHING_SCOPE_BETA,
+    PER_TURN_CONTROL_BETA, MID_CONVERSATION_TOOL_CHANGES_BETA,
+    THINKING_TOKEN_COUNT_BETA, CLAUDE_CODE_SIDE_QUERY_BETA,
+    EFFORT_BETA, STRUCTURED_OUTPUTS_BETA, CACHE_DIAGNOSIS_BETA,
+]
+# v2.1.331 non-streaming max_tokens=1 preflight/quota probe profile.
+_PREFLIGHT_PROBE_BETAS = [
+    INTERLEAVED_THINKING_BETA, REDACT_THINKING_BETA,
+    CONTEXT_MANAGEMENT_BETA, PROMPT_CACHING_SCOPE_BETA,
 ]
 
 # server.py 会把下游 HTTP 头里的 beta / 原始模型名折进 body 的私有字段，
@@ -120,12 +142,11 @@ CC_REQUEST_CONTEXT_KEYS = frozenset({
 ONE_M_CONTEXT_TOKENS = 1_000_000
 
 CLI_USER_AGENT = f"claude-cli/{CC_VERSION} ({USER_TYPE}, {CC_ENTRYPOINT})"
-# Interactive CLI endpoints (/api/oauth/usage, /reset_rate_limits) require
-# entrypoint "cli" -> surface "claude_code_cli"; "sdk-cli" is rejected with
-# ineligible_reason="surface". Keep CLI_USER_AGENT ("sdk-cli") for /v1/messages so
-# Messages UA matches cc_entrypoint=sdk-cli in the signed billing block.
+# Interactive CLI endpoints (/api/oauth/usage, /reset_rate_limits) and /v1/messages
+# both emit entrypoint "cli" in v2.1.331 interactive mode.
 INTERACTIVE_CLI_USER_AGENT = f"claude-cli/{CC_VERSION} ({USER_TYPE}, cli)"
-# yi() in CC 2.1.321 (@282852593): used by /api/oauth/profile and /api/claude_cli/bootstrap.
+# Hi() in CC 2.1.331 (@326356395): used by /api/oauth/profile, /api/claude_cli/bootstrap,
+# /api/claude_code_penguin_mode, and gatewayDiscovery /v1/models.
 CLAUDE_CODE_USER_AGENT = f"claude-code/{CC_VERSION}"
 # Bundled Axios 1.15.2 default UA (@284994870 / @285013250) when Mt.post omits User-Agent
 # (e.g. Npe /v1/oauth/token refresh), avoiding python-httpx/* leakage.
@@ -255,6 +276,23 @@ def _valid_prompt_id(value) -> str | None:
         return None
 
 
+CC_REQUEST_CLASSES = frozenset({
+    "main", "subagent", "workflow", "compaction", "auxiliary", "side_reply",
+})
+
+
+CC_FALLBACK_REQUEST_HEADERS = frozenset({
+    "x-is-refusal-fallback", "x-cc-fallback-latched-by", "x-cc-fallback-from-model",
+    "x-cc-fallback-category", "x-cc-fallback-trigger", "x-cc-original-request-id",
+})
+_CC_USER_AGENT_RE = re.compile(r"claude-cli/(\d+\.\d+\.\d+) \(external, ([a-zA-Z0-9_-]{1,32})\)")
+
+
+def _bounded_header(value):
+    # ASCII HTTP field values only; bound both captured and reconstructed context.
+    return isinstance(value, str) and 0 < len(value) <= 512 and all(32 <= ord(c) < 127 for c in value)
+
+
 def capture_cc_headers(body, headers):
     """Accept bounded client-supplied CC context, not invented telemetry.
 
@@ -263,13 +301,30 @@ def capture_cc_headers(body, headers):
     headers or a caller's private body context as trusted wire metadata.
     """
     body.pop(PARROT_CC_WIRE_CONTEXT_KEY, None)
+    body.pop(PARROT_CC_SESSION_ID_KEY, None)
+    body.pop(PARROT_CC_PROMPT_ID_KEY, None)
     sid = _valid_prompt_id(headers.get("x-claude-code-session-id"))
     if not sid or not str(headers.get("user-agent", "")).startswith("claude-cli/"):
         return
-    context = {}
+    context = {"cc_ingress": True}
+    ua = headers.get("user-agent", "")
+    if isinstance(ua, str) and _CC_USER_AGENT_RE.fullmatch(ua):
+        context["user_agent"] = ua
+        context["sdk_headers"] = {
+            name: value for name in _STAINLESS_IDENTITY_HEADERS
+            if isinstance(value := headers.get(name.lower()), str)
+            and re.fullmatch(r"[A-Za-z0-9._-]{1,80}", value)
+        }
+    fallback = {name: headers.get(name) for name in CC_FALLBACK_REQUEST_HEADERS
+                if _bounded_header(headers.get(name))}
+    if fallback:
+        context["fallback_headers"] = fallback
     prompt = _valid_prompt_id(headers.get("x-claude-code-prompt-id"))
     if prompt:
         body[PARROT_CC_PROMPT_ID_KEY] = prompt
+    req_class = str(headers.get("x-claude-code-request-class") or "").strip().lower()
+    if req_class in CC_REQUEST_CLASSES:
+        context["request_class"] = req_class
     raw = headers.get("x-claude-code-sandy-plover", "")
     try:
         items = json.loads(raw) if len(raw) <= 7168 else None
@@ -291,21 +346,49 @@ def capture_cc_headers(body, headers):
 
 
 def apply_cc_wire_context(headers, body, mapping, *, official=True):
-    """Map only supplied telemetry names; missing context means no header."""
-    if not official or headers.get("x-claude-code-request-class") != "main":
+    """Map supplied telemetry names; official CC v2.1.331 emits empty sandy-plover [] by default."""
+    context = body.get(PARROT_CC_WIRE_CONTEXT_KEY) or {}
+    if isinstance(context, dict) and context.get("cc_ingress") is True:
+        # These are request semantics, not official-only telemetry. A compatible
+        # relay receiving the explicit fallback body needs the same correlation.
+        fallback = context.get("fallback_headers")
+        if isinstance(fallback, dict):
+            for name in CC_FALLBACK_REQUEST_HEADERS:
+                if _bounded_header(fallback.get(name)):
+                    headers[name] = fallback[name]
+        ua = context.get("user_agent")
+        if (_billing_identity(body) is None and isinstance(ua, str)
+                and _CC_USER_AGENT_RE.fullmatch(ua)):
+            headers["User-Agent"] = ua
+        match = _CC_USER_AGENT_RE.fullmatch(ua) if isinstance(ua, str) else None
+        identity = _billing_identity(body)
+        sdk = context.get("sdk_headers")
+        if match and (identity is None or identity == (match[1], match[2])) and isinstance(sdk, dict):
+            for name in _STAINLESS_IDENTITY_HEADERS:
+                value = sdk.get(name)
+                if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,80}", value):
+                    headers[name] = value
+    if not official:
+        return
+    req_class = headers.get("x-claude-code-request-class")
+    if req_class not in CC_REQUEST_CLASSES:
         return
     context = body.get(PARROT_CC_WIRE_CONTEXT_KEY) or {}
     if not isinstance(context, dict):
-        return
+        context = {}
     mapping = mapping or {}
     sandy = context.get("sandy")
     if isinstance(sandy, list) and len(sandy) <= 64 and all(
         isinstance(item, dict) and isinstance(item.get("name"), str) for item in sandy
     ):
-        items = [{**item, "name": mapping.get(item["name"], item["name"])} for item in context["sandy"]]
+        items = [{**item, "name": mapping.get(item["name"], item["name"])} for item in sandy]
         raw = json.dumps(items, ensure_ascii=True, separators=(",", ":"))
         if len(raw) <= 7168:
             headers["x-claude-code-sandy-plover"] = raw
+    else:
+        headers["x-claude-code-sandy-plover"] = "[]"
+    if req_class != "main":
+        return
     durations = context.get("durations")
     if isinstance(durations, list) and len(durations) <= 32 and all(
         isinstance(pair, (list, tuple)) and len(pair) == 2
@@ -313,7 +396,7 @@ def apply_cc_wire_context(headers, body, mapping, *, official=True):
     ):
         from urllib.parse import quote
         raw = ";".join(quote(mapping.get(name, name), safe="!$&'()*+-./:_~") + "=" + value
-                       for name, value in context["durations"])
+                       for name, value in durations)
         if len(raw) <= 4096:
             headers["x-claude-code-prev-tool-durations"] = raw
 
@@ -435,6 +518,8 @@ def build_system_blocks(
     workload=None,
     is_subagent=False,
     prev_req=None,
+    turn_origin="human",
+    is_auxiliary=False,
 ):
     fp = fingerprint_value or compute_fingerprint(messages)
     version = f"{CC_VERSION}.{fp}"
@@ -453,22 +538,79 @@ def build_system_blocks(
             parts.append("cc_is_subagent=true")
         if isinstance(prev_req, str) and re.fullmatch(r"req_[A-Za-z0-9_-]{1,36}", prev_req):
             parts.append(f"cc_prev_req={prev_req}")
-        valid_prompt_id = _valid_prompt_id(prompt_id)
-        if valid_prompt_id:
-            parts.append(f"cc_prompt_id={valid_prompt_id}")
-        # Parrot emits the full stdin/SDK request shape (CCH + prompt id), whose
-        # v280 attribution always terminates with the SDK turn origin.
-        parts.append("cc_turn_origin=sdk")
+        if not is_auxiliary:
+            valid_prompt_id = _valid_prompt_id(prompt_id)
+            if valid_prompt_id:
+                parts.append(f"cc_prompt_id={valid_prompt_id}")
+            if isinstance(turn_origin, str) and re.fullmatch(r"[a-z][a-z_]{0,31}", turn_origin):
+                parts.append(f"cc_turn_origin={turn_origin}")
         attribution = "x-anthropic-billing-header: " + "; ".join(parts) + ";"
         blocks.append({"type": "text", "text": attribution})
     cc_block = {
         "type": "text",
-        "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+        "text": CLAUDE_CODE_IDENTITY_TEXT,
     }
     if inject_cache:
         cc_block["cache_control"] = {"type": "ephemeral"}
     blocks.append(cc_block)
     return blocks
+
+
+_CC_IDENTITY_TEXTS = frozenset({
+    CLAUDE_CODE_IDENTITY_TEXT,
+    CLAUDE_CODE_SDK_IDENTITY_TEXT,
+    CLAUDE_SDK_IDENTITY_TEXT,
+})
+_CC_LEGACY_SDK_IDENTITIES = frozenset({
+    CLAUDE_CODE_SDK_IDENTITY_TEXT,
+    CLAUDE_SDK_IDENTITY_TEXT,
+})
+
+
+def _is_native_cc_system(user_system) -> bool:
+    """Return True when downstream system[] already carries a native Claude Code identity block."""
+    if not isinstance(user_system, list) or not user_system:
+        return False
+    for block in user_system[:2]:
+        if isinstance(block, dict) and block.get("type") == "text":
+            text = str(block.get("text") or "").strip()
+            if text in _CC_IDENTITY_TEXTS:
+                return True
+    return False
+
+
+def _normalize_native_cc_system(user_system) -> list:
+    """Native identity and cache placement belong to the caller, including SDK identity."""
+    import copy
+    return copy.deepcopy(user_system)
+
+
+def _is_native_cc_client(body, *, native_cc_system: bool, downstream_billing, tool_names: list[str]) -> bool:
+    """Return True only when strong ingress/body signals prove a genuine Claude Code client."""
+    if any(name.startswith(prefix) for name in tool_names for prefix in TOOL_NAME_REWRITES):
+        return False
+    if native_cc_system and downstream_billing is not None:
+        return True
+    context = body.get(PARROT_CC_WIRE_CONTEXT_KEY) if isinstance(body, dict) else None
+    if isinstance(context, dict) and context.get("cc_ingress") is True:
+        # Quota probes and inherited thread requests may omit both fields.
+        return native_cc_system or downstream_billing is not None or (
+            not body.get("system") and not body.get("tools")
+        )
+    return False
+
+
+def _billing_identity(body):
+    """Read a bounded version/entrypoint pair; never reconstruct the fingerprint."""
+    billing, _ = split_downstream_billing_block((body or {}).get("system"))
+    if billing is None:
+        return None
+    text = billing.get("text", "")
+    version = re.search(r"\bcc_version=(\d+\.\d+\.\d+)(?:\.[0-9a-f]+)?;", text)
+    entrypoint = re.search(r"\bcc_entrypoint=([a-zA-Z0-9_-]{1,32});", text)
+    if version and entrypoint:
+        return version[1], entrypoint[1]
+    return None
 
 
 def split_downstream_billing_block(system):
@@ -560,7 +702,7 @@ _CONTENT_BLOCK_ALLOWED_KEYS = {
     "tool_search_tool_result": {"type", "tool_use_id", "content", "cache_control"},
     "compaction": {"type", "content", "cache_control"},
 }
-_MESSAGE_ALLOWED_KEYS = {"role", "content", "name"}
+_MESSAGE_ALLOWED_KEYS = {"role", "content", "name", "output_config"}
 
 
 def _normalize_content_block(block):
@@ -769,11 +911,12 @@ def add_cache_breakpoints(messages):
 
 # ─── Metadata ──────────────────────────────────────────────────────
 
-def build_metadata(email="", session_id=None):
-    # v280 wire keeps account_uuid empty even when an OAuth account email exists.
+def build_metadata(email="", session_id=None, account_uuid="", *, device_id=None):
+    # CC 2.1.331 ict() (@333243270): fill account_uuid from OAuth profile when known, else "".
     sid = session_id or str(uuid.uuid4())
+    acct = str(account_uuid or "").strip()
     return {"user_id": json.dumps(
-        {"device_id": DEVICE_ID, "account_uuid": "", "session_id": sid},
+        {"device_id": device_id or DEVICE_ID, "account_uuid": acct, "session_id": sid},
         separators=(",", ":"))}
 
 
@@ -1011,7 +1154,7 @@ _SIDE_QUERY_OUTPUT_CONFIG = {
 
 
 def _is_fable_model(model) -> bool:
-    return canonical_model(model) in {"claude-fable-5", "claude-fable-5-1"}
+    return canonical_model(model) in {"claude-fable-5", "claude-fable-5-1", "claude-fable-5-2"}
 
 
 def _is_opus_5_model(model) -> bool:
@@ -1019,53 +1162,169 @@ def _is_opus_5_model(model) -> bool:
     return value == "claude-opus-5" or value.startswith("claude-opus-5-")
 
 
-def _is_side_query_request(body: dict, model=None, *, messages=None) -> bool:
-    if canonical_model(model or body.get("model")) != "claude-haiku-4-5":
+def _matches_preflight_probe(body: dict) -> bool:
+    """Match the observed Hi/quota wire shape, not every one-token user request."""
+    if body.get("stream") is True or body.get("max_tokens") != 1 or body.get("tools"):
+        return False
+    if any(key in body for key in (
+        "output_config", "thinking", "fallbacks", "safeguards", "tool_choice",
+        "thread", "resumption", "fallback_credit_token", "context_management",
+        "temperature", "top_p", "top_k", "stop_sequences",
+    )):
+        return False
+    messages = body.get("messages")
+    if not isinstance(messages, list) or len(messages) != 1 or messages[0].get("role") != "user":
+        return False
+    content = messages[0].get("content")
+    if isinstance(content, list):
+        if len(content) != 1 or not isinstance(content[0], dict) or content[0].get("type") != "text":
+            return False
+        content = content[0].get("text")
+    if content not in ("Hi", "quota"):
+        return False
+    _, system = split_downstream_billing_block(body.get("system"))
+    return not system or (isinstance(system, list) and all(
+        isinstance(b, dict) and b.get("type") == "text" and b.get("text") in _CC_IDENTITY_TEXTS
+        for b in system
+    ))
+
+
+def _is_suggestion_mode_request(body: dict) -> bool:
+    if not isinstance(body, dict):
+        return False
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return False
+    last = messages[-1]
+    if not isinstance(last, dict) or last.get("role") != "user":
+        return False
+    content = last.get("content")
+    if isinstance(content, str):
+        texts = [content]
+    elif isinstance(content, list):
+        texts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+    else:
+        texts = []
+    return any(isinstance(t, str) and "SUGGESTION MODE:" in t for t in texts)
+
+
+def _matches_title_query(body: dict, model=None) -> bool:
+    canon = canonical_model(model or body.get("model"))
+    if canon not in {"claude-haiku-4-5", "claude-haiku-5-5"} or body.get("tools"):
+        return False
+    prompt = select_fingerprint_prompt(body.get("messages", []))
+    if not (prompt.lstrip().startswith("<session>") and "</session>" in prompt):
         return False
     output_config = body.get("output_config")
-    if isinstance(output_config, dict) and isinstance(output_config.get("format"), dict):
-        return True
-    prompt = select_fingerprint_prompt(messages if messages is not None else body.get("messages", []))
-    return prompt.lstrip().startswith("<session>")
+    fmt = output_config.get("format") if isinstance(output_config, dict) else None
+    if isinstance(fmt, dict):
+        schema = fmt.get("schema")
+        return (fmt.get("type") == "json_schema" and isinstance(schema, dict)
+                and schema.get("type") == "object"
+                and schema.get("properties") == {"title": {"type": "string"}}
+                and schema.get("required") == ["title"])
+    return True
 
 
-def transform_request(body, email="", session_id=None, *, auth_mode="api_key", side_query=None):
+def _request_profile(body, model=None, *, side_query=None, request_class=None):
+    """Single classification for body and headers; an explicit main always wins."""
+    body = body if isinstance(body, dict) else {}
+    context = body.get(PARROT_CC_WIRE_CONTEXT_KEY)
+    supplied = request_class
+    if supplied not in CC_REQUEST_CLASSES and isinstance(context, dict):
+        supplied = context.get("request_class")
+    if supplied in CC_REQUEST_CLASSES and supplied != "auxiliary":
+        return supplied, False, False
+    title = _matches_title_query(body, model) if side_query is None else bool(side_query)
+    probe = _matches_preflight_probe(body)
+    auxiliary = title or probe or _is_suggestion_mode_request(body)
+    return (supplied if supplied in CC_REQUEST_CLASSES else "auxiliary" if auxiliary else "main"), title, probe
+
+
+def _is_side_query_request(body: dict, model=None, *, messages=None) -> bool:
+    if messages is not None:
+        body = {**body, "messages": messages}
+    return _request_profile(body, model)[1]
+
+
+def _is_preflight_probe_request(body: dict, model=None) -> bool:
+    return _request_profile(body, model)[2]
+
+
+def _resolve_request_class(body: dict, model=None, *, side_query=None) -> str:
+    return _request_profile(body, model, side_query=side_query)[0]
+
+
+def transform_request(
+    body,
+    email="",
+    session_id=None,
+    *,
+    auth_mode="api_key",
+    side_query=None,
+    account_uuid="",
+    device_id=None,
+):
     explicit_cache_control = cache_hints.has_anthropic_cache_control(body)
     original_messages = body.get("messages", [])
-    fingerprint_value = compute_fingerprint(original_messages)
     model = body.get("model", "claude-sonnet-4-20250514")
-    if side_query is None:
-        side_query = _is_side_query_request(body, model, messages=original_messages)
+    req_class, side_query, preflight_probe = _request_profile(body, model, side_query=side_query)
+    is_auxiliary = req_class == "auxiliary"
     profile = model_profile(model)
 
     sid = str(session_id or body.get(PARROT_CC_SESSION_ID_KEY) or "").strip() or str(uuid.uuid4())
-    prompt_id = None if side_query else body.get(PARROT_CC_PROMPT_ID_KEY)
-    if prompt_id is None and not side_query:
+    prompt_id = None if is_auxiliary else body.get(PARROT_CC_PROMPT_ID_KEY)
+    if prompt_id is None and not is_auxiliary:
         prompt_id = str(uuid.uuid4())
 
     import copy
     downstream_billing, user_system = split_downstream_billing_block(body.get("system"))
-    messages = copy.deepcopy(inject_user_system_to_messages(original_messages, user_system))
-    messages = _normalize_messages_for_api(messages)
+    native_cc_system = _is_native_cc_system(user_system)
+    native_cc_client = _is_native_cc_client(
+        body, native_cc_system=native_cc_system, downstream_billing=downstream_billing,
+        tool_names=[t.get("name", "") for t in body.get("tools") or [] if isinstance(t, dict)],
+    )
+    wire_context = body.get(PARROT_CC_WIRE_CONTEXT_KEY)
+    reconstructed = isinstance(wire_context, dict) and wire_context.get("reconstructed") is True
+    preserve_body = native_cc_client or preflight_probe or reconstructed or "thread" in body or "resumption" in body
+    if preserve_body or native_cc_system:
+        messages = copy.deepcopy(original_messages)
+    else:
+        messages = copy.deepcopy(inject_user_system_to_messages(original_messages, user_system))
+    if not preserve_body:
+        messages = _normalize_messages_for_api(messages)
     if not explicit_cache_control:
         messages = _strip_message_cache_control(messages)
-    system_blocks = build_system_blocks(
+
+    generated_system = [] if preserve_body else build_system_blocks(
         original_messages,
         inject_cache=False,
-        fingerprint_value=fingerprint_value,
         prompt_id=prompt_id,
+        is_auxiliary=is_auxiliary,
     )
-    if downstream_billing is None and not side_query:
+    if downstream_billing is None and not is_auxiliary:
         turn = _sdk_turn_position(original_messages)
-        block = _generated_billing_block({"system": system_blocks})
+        block = _generated_billing_block({"system": generated_system})
         if block is not None and turn is not None:
-            block["text"] += f" cc_prompt_index=0; cc_turn_index={turn};"
-    if downstream_billing is not None:
-        # The client's attribution stays in system verbatim; relocated into
-        # messages[0], its per-request cch would break the cache prefix.
-        if _generated_billing_block({"system": system_blocks}) is not None:
-            system_blocks = system_blocks[1:]
-        system_blocks = [copy.deepcopy(downstream_billing), *system_blocks]
+            block["text"] += f" cc_prompt_index={turn}; cc_turn_index={turn};"
+
+    if preserve_body:
+        system_blocks = copy.deepcopy(body.get("system"))
+    elif native_cc_system:
+        normalized_cc_system = _normalize_native_cc_system(user_system)
+        if downstream_billing is not None:
+            system_blocks = [copy.deepcopy(downstream_billing), *normalized_cc_system]
+        else:
+            gen_billing = _generated_billing_block({"system": generated_system})
+            system_blocks = ([gen_billing, *normalized_cc_system]
+                             if gen_billing is not None else normalized_cc_system)
+    else:
+        system_blocks = generated_system
+        if downstream_billing is not None:
+            # Attribution is caller-owned; headers and signing follow its version.
+            if _generated_billing_block({"system": system_blocks}) is not None:
+                system_blocks = system_blocks[1:]
+            system_blocks = [copy.deepcopy(downstream_billing), *system_blocks]
 
     tool_names = [t.get("name") for t in body.get("tools") or []
                   if isinstance(t, dict) and t.get("name") and not _is_anthropic_server_tool(t)]
@@ -1091,34 +1350,48 @@ def transform_request(body, email="", session_id=None, *, auth_mode="api_key", s
             block, field = name_slot(block)
             if field and block.get(field) and block[field] not in tool_names:
                 tool_names.append(block[field])
-    proposed = _build_dynamic_tool_map(tool_names) or {name: _sanitize_tool_name(name) for name in tool_names}
-    # Every ordinary tool is mapped independently. Reserving the current input
-    # name set would reintroduce membership-dependent aliases on collisions.
-    dynamic_tool_map = proposed
+    native_cc_client = _is_native_cc_client(
+        body,
+        native_cc_system=native_cc_system,
+        downstream_billing=downstream_billing,
+        tool_names=tool_names,
+    )
+    preserve_tool_names = native_cc_client or reconstructed or "thread" in body or "resumption" in body
+    if preserve_tool_names:
+        # Genuine Claude Code clients keep native tool names verbatim so server-side
+        # auto-mode safeguards and tool telemetry stay consistent with official CC.
+        dynamic_tool_map = {}
+    else:
+        proposed = _build_dynamic_tool_map(tool_names) or {name: _sanitize_tool_name(name) for name in tool_names}
+        # Every ordinary tool is mapped independently. Reserving the current input
+        # name set would reintroduce membership-dependent aliases on collisions.
+        dynamic_tool_map = proposed
     for message in messages:
         for block in protocol_blocks(message.get("content")):
             block, field = name_slot(block)
-            if field and block.get(field):
+            if not preserve_tool_names and field and block.get(field):
                 block[field] = _sanitize_tool_name(block[field], dynamic_tool_map)
 
-    # v280 insertion order is the wire order.  Optional compatibility fields are
+    # v280/v331 insertion order is the wire order.  Optional compatibility fields are
     # inserted adjacent to their native section and all private fields are consumed.
-    payload = {"model": model, "messages": messages, "system": system_blocks}
+    payload = {"model": model, "messages": messages}
+    if system_blocks is not None:
+        payload["system"] = system_blocks
 
-    if body.get("tools"):
-        tools = _strip_tool_cache_control(
+    if body.get("tools") or (preserve_body and "tools" in body):
+        tools = copy.deepcopy(body["tools"]) if preserve_body else _strip_tool_cache_control(
             [dict(t) if isinstance(t, dict) else t for t in body["tools"]],
             preserve_cache_control=explicit_cache_control,
         )
         for tool in tools:
-            if isinstance(tool, dict) and "name" in tool and not _is_anthropic_server_tool(tool):
+            if not preserve_tool_names and isinstance(tool, dict) and "name" in tool and not _is_anthropic_server_tool(tool):
                 tool["name"] = _sanitize_tool_name(tool["name"], dynamic_tool_map)
         payload["tools"] = tools
 
     top_cache = cache_hints.top_level_cache_control(body)
     if top_cache:
         payload["cache_control"] = top_cache
-    if not side_query or explicit_cache_control:
+    if not preserve_body and ((not side_query and not preflight_probe) or explicit_cache_control):
         cache_hints.apply_anthropic_block_cache_breakpoints(
             payload,
             default_cache_control={"type": "ephemeral"},
@@ -1126,40 +1399,49 @@ def transform_request(body, email="", session_id=None, *, auth_mode="api_key", s
 
     if "tool_choice" in body:
         tool_choice = body["tool_choice"]
-        if isinstance(tool_choice, dict) and "name" in tool_choice:
+        if not preserve_tool_names and isinstance(tool_choice, dict) and "name" in tool_choice:
             tool_choice = dict(tool_choice)
             tool_choice["name"] = _sanitize_tool_name(tool_choice["name"], dynamic_tool_map)
         payload["tool_choice"] = tool_choice
 
-    payload["metadata"] = build_metadata(email, session_id=sid)
+    payload["metadata"] = build_metadata(
+        email,
+        session_id=sid,
+        account_uuid=account_uuid if auth_mode == "oauth" else "",
+        device_id=device_id,
+    )
     payload["max_tokens"] = body.get("max_tokens", profile.max_tokens if profile else 4096)
-
-    if request_wants_fast_mode(body):
-        payload["speed"] = "fast"
-    elif "speed" in body:
-        payload["speed"] = body["speed"]
 
     if "thinking" in body:
         payload["thinking"] = body["thinking"]
+    elif preserve_body:
+        pass
     elif side_query:
-        payload["thinking"] = {"type": "disabled"}
+        if canonical_model(model) == "claude-haiku-4-5":
+            payload["thinking"] = {"type": "disabled"}
     else:
-        thinking = default_thinking(profile, body, payload["max_tokens"])
+        default_display = "updates" if auth_mode in {"oauth", "api_key"} else "omitted"
+        thinking = default_thinking(profile, body, payload["max_tokens"], display=default_display)
         if thinking is not None:
             payload["thinking"] = thinking
 
     if "context_management" in body:
         payload["context_management"] = body["context_management"]
-    elif not side_query and profile is not None and profile.context_management:
+    elif not preserve_body and not side_query and profile is not None and profile.context_management:
         thinking = payload.get("thinking")
         if isinstance(thinking, dict) and thinking.get("type") in ("enabled", "adaptive"):
             payload["context_management"] = {
                 "edits": [{"type": "clear_thinking_20251015", "keep": "all"}],
             }
 
+    # Explicit classifier semantics survive compatible relays as well. Never
+    # synthesize Auto Mode from speed/auth; do not reinterpret classifier context.
+    if "safeguards" in body:
+        payload["safeguards"] = copy.deepcopy(body["safeguards"])
+
     if "temperature" in body:
         payload["temperature"] = body["temperature"]
-    elif side_query:
+    elif not preserve_body and side_query and canonical_model(model) == "claude-haiku-4-5":
         payload["temperature"] = 1
 
     # Fallback changes the executing model, not just its wire identity. Only
@@ -1169,23 +1451,35 @@ def transform_request(body, email="", session_id=None, *, auth_mode="api_key", s
 
     if "output_config" in body:
         payload["output_config"] = body["output_config"]
+    elif preserve_body:
+        pass
     elif side_query:
-        payload["output_config"] = json.loads(json.dumps(_SIDE_QUERY_OUTPUT_CONFIG))
+        out_cfg = json.loads(json.dumps(_SIDE_QUERY_OUTPUT_CONFIG))
+        if canonical_model(model) == "claude-haiku-5-5":
+            out_cfg["effort"] = "medium"
+        payload["output_config"] = out_cfg
     elif profile is not None and profile.effort:
         payload["output_config"] = {"effort": profile.default_effort}
 
+    if request_wants_fast_mode(body):
+        payload["speed"] = "fast"
+    elif "speed" in body:
+        payload["speed"] = body["speed"]
+
     if "diagnostics" in body:
         payload["diagnostics"] = body["diagnostics"]
-    elif not side_query and profile is not None and profile.thinking == "adaptive":
+    elif not preserve_body and not side_query and profile is not None and profile.thinking == "adaptive":
         payload["diagnostics"] = {"previous_message_id": _history_previous_message_id(body)}
 
     # The provider allowlist already validated these explicit Anthropic controls.
     # Mimicry must not silently discard their semantics (including on bridges).
-    for key in ("top_p", "top_k", "stop_sequences", "service_tier", "container", "mcp_servers"):
+    for key in ("top_p", "top_k", "stop_sequences", "service_tier", "container", "mcp_servers",
+                "thread", "resumption", "fallback_credit_token"):
         if key in body:
             payload[key] = body[key]
 
-    payload["stream"] = body.get("stream", False)
+    if "stream" in body or not preserve_body:
+        payload["stream"] = body.get("stream", False)
     # Anthropic validates mixed prompt-cache TTLs globally as
     # tools -> system -> messages.  Claude Code can emit an invalid later 1h
     # breakpoint after an earlier default/explicit 5m breakpoint in long sessions.
@@ -1204,6 +1498,8 @@ _CCH_IN_BILLING_RE = re.compile(r"cch=[0-9a-f]{5}")
 
 def _generated_billing_block(payload_dict):
     system = payload_dict.get("system") if isinstance(payload_dict, dict) else None
+    if isinstance(system, str):
+        return split_downstream_billing_block(system)[0] if system.startswith(_BILLING_PREFIX) else None
     if not isinstance(system, list) or not system or not isinstance(system[0], dict):
         return None
     block = system[0]
@@ -1216,6 +1512,10 @@ def _generated_billing_block(payload_dict):
 def _replace_generated_billing_cch(payload_dict, replacement: str):
     """Copy the payload while zeroing CCH in every system billing block."""
     system = payload_dict.get("system") if isinstance(payload_dict, dict) else None
+    if isinstance(system, str) and system.startswith(_BILLING_PREFIX):
+        billing, _ = split_downstream_billing_block(system)
+        text = billing["text"]
+        return {**payload_dict, "system": _CCH_IN_BILLING_RE.sub(f"cch={replacement}", text) + system[len(text):]}
     if not isinstance(system, list):
         return payload_dict
     changed = False
@@ -1271,11 +1571,12 @@ def _cch_hash_messages(value):
     return messages
 
 
-def _cch_hash_value(value, *, top_level=False):
+def _cch_hash_value(value, *, top_level=False, legacy_drop_fallbacks=False):
     if isinstance(value, dict):
         out = {}
         for key, item in value.items():
-            if top_level and key in {"max_tokens", "fallbacks"}:
+            # CC v2.1.282+ retains top-level `fallbacks` in the CCH view; only v2.1.280 dropped it.
+            if top_level and (key == "max_tokens" or (legacy_drop_fallbacks and key == "fallbacks")):
                 continue
             if top_level and key == "messages":
                 out[key] = _cch_hash_messages(item)
@@ -1289,21 +1590,28 @@ def _cch_hash_value(value, *, top_level=False):
     return value
 
 
-def cch_hash_view(payload_dict) -> bytes:
+def cch_hash_view(payload_dict, *, legacy_drop_fallbacks=False) -> bytes:
     placeholder_payload = _replace_generated_billing_cch(payload_dict, "00000")
-    view = _cch_hash_value(placeholder_payload, top_level=True)
+    view = _cch_hash_value(
+        placeholder_payload,
+        top_level=True,
+        legacy_drop_fallbacks=legacy_drop_fallbacks,
+    )
     return json_bytes.dumps_utf8(view, separators=(",", ":"))
 
 
-def compute_cch(payload_dict) -> str:
-    digest = xxhash.xxh64(cch_hash_view(payload_dict), seed=CCH_SEED).intdigest()
+def compute_cch(payload_dict, *, legacy_drop_fallbacks=False) -> str:
+    digest = xxhash.xxh64(
+        cch_hash_view(payload_dict, legacy_drop_fallbacks=legacy_drop_fallbacks),
+        seed=CCH_SEED,
+    ).intdigest()
     return f"{digest & 0xFFFFF:05x}"
 
 
 def _generated_cch_offset(body_bytes: bytes, payload_dict) -> int | None:
     billing = _generated_billing_block(payload_dict)
     system = payload_dict.get("system") if isinstance(payload_dict, dict) else None
-    if billing is None or not isinstance(system, list):
+    if billing is None or not isinstance(system, (str, list)):
         return None
     system_bytes = json.dumps(
         system, ensure_ascii=False, separators=(",", ":"),
@@ -1316,11 +1624,13 @@ def _generated_cch_offset(body_bytes: bytes, payload_dict) -> int | None:
     return field_start + marker_offset
 
 
-def sign_body(payload_dict):
+def sign_body(payload_dict, *, source_body=None):
     # Serialize the final wire body exactly once.  Hash normalization is a
     # separate view and never becomes the transmitted payload.
     cfg = load_config()
-    if _normalize_cch_mode(cfg.get("cch_mode", "dynamic")) != "dynamic":
+    source_billing = _generated_billing_block(source_body or {})
+    native_cch = source_billing is not None and _CCH_IN_BILLING_RE.search(source_billing["text"])
+    if not native_cch and _normalize_cch_mode(cfg.get("cch_mode", "dynamic")) != "dynamic":
         return json_bytes.dumps_utf8(payload_dict, separators=(",", ":"))
     # Attribution may be downstream-owned, but the modified body is ours to
     # sign. Zero only billing CCH, never arbitrary message/input text.
@@ -1328,15 +1638,24 @@ def sign_body(payload_dict):
     billing = _generated_billing_block(payload_dict)
     if billing is not None and not _CCH_IN_BILLING_RE.search(billing["text"]):
         text = billing["text"].rstrip()
-        payload_dict = {**payload_dict, "system": [
-            {**billing, "text": text + ("" if text.endswith(";") else ";") + " cch=00000;"},
-            *payload_dict["system"][1:],
-        ]}
+        if isinstance(payload_dict["system"], str):
+            original, _ = split_downstream_billing_block(payload_dict["system"])
+            prefix = original["text"]
+            text = prefix.rstrip()
+            payload_dict = {**payload_dict, "system": text + ("" if text.endswith(";") else ";")
+                            + " cch=00000;" + payload_dict["system"][len(prefix):]}
+        else:
+            payload_dict = {**payload_dict, "system": [
+                {**billing, "text": text + ("" if text.endswith(";") else ";") + " cch=00000;"},
+                *payload_dict["system"][1:],
+            ]}
     body_bytes = json_bytes.dumps_utf8(payload_dict, separators=(",", ":"))
     offset = _generated_cch_offset(body_bytes, payload_dict)
     if offset is None:
         return body_bytes
-    cch = compute_cch(payload_dict).encode("ascii")
+    identity = _billing_identity(payload_dict)
+    legacy = identity is not None and tuple(map(int, identity[0].split("."))) < (2, 1, 282)
+    cch = compute_cch(payload_dict, legacy_drop_fallbacks=legacy).encode("ascii")
     start = offset + len(b"cch=")
     # Patch only the located generated block; user message text is untouched and
     # no post-signature JSON serialization can reorder the wire payload.
@@ -1344,6 +1663,11 @@ def sign_body(payload_dict):
 
 
 # ─── v280 upstream headers ─────────────────────────────────────────
+
+_STAINLESS_IDENTITY_HEADERS = (
+    "X-Stainless-Arch", "X-Stainless-Lang", "X-Stainless-OS",
+    "X-Stainless-Package-Version", "X-Stainless-Runtime", "X-Stainless-Runtime-Version",
+)
 
 _STAINLESS_HEADERS = {
     "X-Stainless-Arch": "x64",
@@ -1611,6 +1935,25 @@ def _insert_beta_after(out: list[str], beta: str, after: str) -> None:
     out.insert(index, beta)
 
 
+def _has_auto_mode_safeguards(payload) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    safeguards = payload.get("safeguards")
+    return isinstance(safeguards, list) and any(isinstance(item, dict) for item in safeguards)
+
+
+def _safeguards_auto_mode(payload) -> bool:
+    if not _has_auto_mode_safeguards(payload):
+        return False
+    for item in payload.get("safeguards") or []:
+        if not isinstance(item, dict):
+            continue
+        ctx = item.get("classifier_context")
+        if isinstance(ctx, dict) and str(ctx.get("permission_mode") or "").strip().lower() == "auto":
+            return True
+    return False
+
+
 def _has_tool_ownership(payload):
     if any(isinstance(t, dict) and "ownership_metadata" in t for t in payload.get("tools", [])):
         return True
@@ -1622,14 +1965,28 @@ def _has_tool_ownership(payload):
     return False
 
 
-def _wire_beta_profile(model=None, payload=None, *, auth_mode="api_key", side_query=None) -> list[str]:
-    if side_query is None:
-        side_query = _is_side_query_request(
-            payload or {}, model, messages=(payload or {}).get("messages", []),
-        )
-    if side_query:
-        out = list(_SIDE_QUERY_BETAS)
-    elif canonical_model(model) == "claude-haiku-4-5":
+def _wire_beta_profile(model=None, payload=None, *, auth_mode="api_key", side_query=None,
+                       request_class=None) -> list[str]:
+    payload = payload if isinstance(payload, dict) else {}
+    _, side_query, preflight_probe = _request_profile(
+        payload, model, side_query=side_query, request_class=request_class,
+    )
+    canon = canonical_model(model)
+
+    # Select a base only. Every profile then receives the same explicit-body
+    # capability linkage below (auxiliary is not permission to drop capabilities).
+    if preflight_probe:
+        out = list(_PREFLIGHT_PROBE_BETAS)
+        if canon not in {"claude-haiku-4-5", "claude-haiku-5-5"}:
+            out.insert(0, "claude-code-20250219")
+    elif side_query:
+        if canon == "claude-haiku-5-5":
+            out = list(_HAIKU_55_SIDE_QUERY_BETAS)
+            if auth_mode == "oauth":
+                _insert_beta_before(out, TOOL_PROVENANCE_BETA, THINKING_TOKEN_COUNT_BETA)
+        else:
+            out = list(_SIDE_QUERY_BETAS)
+    elif canon == "claude-haiku-4-5":
         out = list(_HAIKU_MAIN_BETAS)
     elif _is_fable_model(model):
         out = list(_FABLE_MAIN_BETAS)
@@ -1639,7 +1996,7 @@ def _wire_beta_profile(model=None, payload=None, *, auth_mode="api_key", side_qu
         out = list(_MAIN_BETAS)
 
     profile = model_profile(model)
-    if profile is None or profile.thinking != "adaptive":
+    if not preflight_probe and (profile is None or profile.thinking != "adaptive"):
         # Do not advertise new-model capabilities for legacy/unknown relays.
         allowed = {"claude-code-20250219", CACHE_DIAGNOSIS_BETA}
         if profile is not None and profile.thinking:
@@ -1651,29 +2008,39 @@ def _wire_beta_profile(model=None, payload=None, *, auth_mode="api_key", side_qu
             allowed.add(EFFORT_BETA)
         if side_query:
             allowed.update(_SIDE_QUERY_BETAS)
-        elif canonical_model(model) == "claude-haiku-4-5":
+        elif canon == "claude-haiku-4-5":
             # v282 Haiku advertises these despite using enabled, not adaptive,
             # thinking. Do not extend this exception to other legacy models.
             allowed.update(_HAIKU_MAIN_BETAS)
         out = [beta for beta in out if beta in allowed]
     out = [b for b in out if b != MID_CONVERSATION_SYSTEM_BETA]
-    if not side_query and auth_mode != "compatible" and canonical_model(model) in {
+    gen5_models = {
         "claude-fable-5-1", "claude-fable-5-2", "claude-opus-5-5",
         "claude-sonnet-5-5", "claude-mythos-5-2", "claude-haiku-5-5",
-    }:
+    }
+    if (not side_query and not preflight_probe and auth_mode != "compatible" and canon in gen5_models) or any(
+        isinstance(m, dict) and "output_config" in m for m in payload.get("messages", [])
+    ):
         _insert_beta_before(out, PER_TURN_CONTROL_BETA, MID_CONVERSATION_TOOL_CHANGES_BETA)
-    payload = payload if isinstance(payload, dict) else {}
     if "fallbacks" in payload:
-        # Explicit downstream fallback remains supported, but v282 no longer
-        # advertises it by default. Insert the pair in its established order.
+        # CC 2.1.331 uses server-side-fallback-2026-07-01 for category strings (e.g. "default")
+        # and server-side-fallback-2026-06-01 for explicit list specifications.
         before = (THINKING_BINDING_CONTROLS_BETA
                   if THINKING_BINDING_CONTROLS_BETA in out else CACHE_DIAGNOSIS_BETA)
+        fallback_beta = (
+            SERVER_SIDE_FALLBACK_CATEGORY_BETA
+            if isinstance(payload.get("fallbacks"), str)
+            else SERVER_SIDE_FALLBACK_BETA
+        )
         _insert_beta_before(out, FALLBACK_CREDIT_BETA, before)
-        _insert_beta_before(out, SERVER_SIDE_FALLBACK_BETA, FALLBACK_CREDIT_BETA)
+        _insert_beta_before(out, fallback_beta, FALLBACK_CREDIT_BETA)
     else:
-        out = [beta for beta in out if beta != SERVER_SIDE_FALLBACK_BETA]
+        out = [
+            beta for beta in out
+            if beta not in {SERVER_SIDE_FALLBACK_BETA, SERVER_SIDE_FALLBACK_CATEGORY_BETA}
+        ]
     # Explicit capabilities are not replaced with guessed defaults. Carry their
-    # protocol beta even for a compatible model absent from the v280 catalog.
+    # protocol beta even for a compatible model absent from the catalog.
     output_config = payload.get("output_config")
     if isinstance(output_config, dict):
         if "effort" in output_config:
@@ -1688,19 +2055,43 @@ def _wire_beta_profile(model=None, payload=None, *, auth_mode="api_key", side_qu
             _insert_beta_before(out, beta, CACHE_DIAGNOSIS_BETA)
 
     if isinstance(thinking, dict) and thinking.get("type") in {"enabled", "adaptive"} and thinking.get("display") == "updates":
-        _insert_beta_before(out, THINKING_DISPLAY_UPDATES_BETA, CACHE_DIAGNOSIS_BETA)
-    # Explicit metadata opts into a wire capability, not account entitlement.
-    # Preserve it and pair its beta on compatible relays too; never synthesize
-    # ownership just because OAuth happened to advertise it in a capture.
-    if any(isinstance(b, dict) and b.get("type") == "tool_addition"
-           for message in payload.get("messages", [])
-           for b in (message.get("content") if isinstance(message.get("content"), list) else [])):
-        _insert_beta_before(out, MID_CONVERSATION_TOOL_CHANGES_BETA, ADVANCED_TOOL_USE_BETA)
-    if _has_tool_ownership(payload):
+        if THINKING_BINDING_CONTROLS_BETA in out:
+            _insert_beta_after(out, THINKING_DISPLAY_UPDATES_BETA, THINKING_BINDING_CONTROLS_BETA)
+        else:
+            _insert_beta_before(out, THINKING_DISPLAY_UPDATES_BETA, CACHE_DIAGNOSIS_BETA)
+    for message in payload.get("messages", []):
+        for block in message.get("content", []) if isinstance(message.get("content"), list) else []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") in {"tool_addition", "tool_removal"}:
+                _insert_beta_before(out, MID_CONVERSATION_TOOL_CHANGES_BETA, ADVANCED_TOOL_USE_BETA)
+                tool = block.get("tool")
+                if isinstance(tool, dict) and tool.get("type") == "tool_definition":
+                    _insert_beta_before(out, INLINE_TOOLS_BETA, ADVANCED_TOOL_USE_BETA)
+    for field, beta in (("thread", MESSAGE_THREADS_BETA), ("resumption", RESUMPTION_BETA),
+                        ("fallback_credit_token", FALLBACK_CREDIT_BETA)):
+        if field in payload:
+            _insert_beta_before(out, beta, CACHE_DIAGNOSIS_BETA)
+    # CC 2.1.331 OAuth main interactive requests always advertise tool-provenance-2026-10-26
+    # even without per-tool ownership_metadata; API key / compatible relays opt in only on metadata.
+    if _has_tool_ownership(payload) or (
+        auth_mode == "oauth" and not side_query and not preflight_probe
+        and profile is not None and profile.thinking == "adaptive"
+    ):
         _insert_beta_before(out, TOOL_PROVENANCE_BETA, THINKING_TOKEN_COUNT_BETA)
     if any(isinstance(t, dict) and str(t.get("type", "")).startswith("advisor_")
            for t in payload.get("tools", [])):
-        _insert_beta_before(out, ADVISOR_TOOL_BETA, CACHE_DIAGNOSIS_BETA)
+        before_advisor = (
+            THINKING_TOKEN_COUNT_BETA
+            if THINKING_TOKEN_COUNT_BETA in out else CACHE_DIAGNOSIS_BETA
+        )
+        _insert_beta_before(out, ADVISOR_TOOL_BETA, before_advisor)
+    if _has_auto_mode_safeguards(payload):
+        before_dtu = (
+            THINKING_BINDING_CONTROLS_BETA
+            if THINKING_BINDING_CONTROLS_BETA in out else CACHE_DIAGNOSIS_BETA
+        )
+        _insert_beta_before(out, DANGEROUS_TOOL_USE_BETA, before_dtu)
     if auth_mode == "oauth":
         # Keep explicit fallback capabilities and the OAuth marker immediately
         # after claude-code. Do not opt OAuth into the advisor experiment.
@@ -1712,8 +2103,13 @@ def _messages_betas_for_request(model=None, betas=None, *, payload=None,
                                 downstream_betas=None, original_model=None,
                                 wants_context_1m=None, wants_fast_mode=None,
                                 allow_any_model_context_1m=False,
-                                auth_mode="api_key", side_query=None):
-    out = _wire_beta_profile(model, payload, auth_mode=auth_mode, side_query=side_query)
+                                auth_mode="api_key", side_query=None, request_class=None):
+    out = _wire_beta_profile(model, payload, auth_mode=auth_mode, side_query=side_query,
+                             request_class=request_class)
+    # Bounded explicit negotiation, not an arbitrary downstream header relay.
+    for beta in (INLINE_TOOLS_BETA, MESSAGE_THREADS_BETA, RESUMPTION_BETA, FALLBACK_CREDIT_BETA):
+        if _has_beta(downstream_betas, beta):
+            _insert_beta_before(out, beta, CACHE_DIAGNOSIS_BETA)
     if betas is not None:
         allowed = parse_beta_header(betas)
         known = set(BETAS)
@@ -1744,9 +2140,27 @@ def _messages_betas_for_request(model=None, betas=None, *, payload=None,
         _insert_beta_after(out, CONTEXT_1M_BETA, "claude-code-20250219")
 
     if wants_fast_mode and (betas is None or FAST_MODE_BETA in parse_beta_header(betas)):
-        _insert_beta_after(out, FAST_MODE_BETA, "claude-code-20250219")
+        if THINKING_DISPLAY_UPDATES_BETA in out:
+            _insert_beta_after(out, FAST_MODE_BETA, THINKING_DISPLAY_UPDATES_BETA)
+        elif THINKING_BINDING_CONTROLS_BETA in out:
+            _insert_beta_after(out, FAST_MODE_BETA, THINKING_BINDING_CONTROLS_BETA)
+        else:
+            _insert_beta_before(out, FAST_MODE_BETA, CACHE_DIAGNOSIS_BETA)
     else:
         out = [b for b in out if b != FAST_MODE_BETA]
+
+    wants_afk = _has_beta(downstream_betas, AFK_MODE_BETA) or _safeguards_auto_mode(payload)
+    if wants_afk and (betas is None or AFK_MODE_BETA in parse_beta_header(betas)):
+        if FAST_MODE_BETA in out:
+            _insert_beta_after(out, AFK_MODE_BETA, FAST_MODE_BETA)
+        elif THINKING_DISPLAY_UPDATES_BETA in out:
+            _insert_beta_after(out, AFK_MODE_BETA, THINKING_DISPLAY_UPDATES_BETA)
+        elif THINKING_BINDING_CONTROLS_BETA in out:
+            _insert_beta_after(out, AFK_MODE_BETA, THINKING_BINDING_CONTROLS_BETA)
+        else:
+            _insert_beta_before(out, AFK_MODE_BETA, CACHE_DIAGNOSIS_BETA)
+    else:
+        out = [b for b in out if b != AFK_MODE_BETA]
 
     if isinstance(payload, dict) and _payload_has_ttl_1h(payload):
         if betas is None or EXTENDED_CACHE_TTL_BETA in parse_beta_header(betas):
@@ -1760,8 +2174,8 @@ def build_upstream_headers(access_token, session_id=None, betas=None, *, auth_sc
                            auth_mode=None, model=None, payload=None, downstream_betas=None,
                            original_model=None, wants_context_1m=None,
                            wants_fast_mode=None, allow_any_model_context_1m=False,
-                           side_query=None, prompt_id=None):
-    """Build the ordered v282 application headers for one Messages attempt.
+                           side_query=None, prompt_id=None, request_class=None):
+    """Build the ordered v2.1.331 application headers for one Messages attempt.
 
     ``auth_mode`` controls only evidence-backed beta differences; third-party
     Bearer providers therefore do not silently acquire OAuth-specific behaviour.
@@ -1776,33 +2190,48 @@ def build_upstream_headers(access_token, session_id=None, betas=None, *, auth_sc
         side_query = _is_side_query_request(
             payload or {}, model, messages=(payload or {}).get("messages", []),
         )
+    effective_request_class = (
+        request_class
+        if request_class in CC_REQUEST_CLASSES
+        else _resolve_request_class(payload or {}, model, side_query=side_query)
+    )
     beta_str = ",".join(_messages_betas_for_request(
         model=model, betas=betas, payload=payload,
         downstream_betas=downstream_betas, original_model=original_model,
         wants_context_1m=wants_context_1m,
         wants_fast_mode=wants_fast_mode,
         allow_any_model_context_1m=allow_any_model_context_1m,
-        auth_mode=effective_auth_mode, side_query=side_query,
+        auth_mode=effective_auth_mode, side_query=side_query, request_class=effective_request_class,
     ))
 
     headers = {"Accept": "application/json"}
     if auth_scheme != "api_key":
         headers["Authorization"] = f"Bearer {access_token}"
     headers["Content-Type"] = "application/json"
-    headers["User-Agent"] = CLI_USER_AGENT
+    identity = _billing_identity(payload)
+    headers["User-Agent"] = (f"claude-cli/{identity[0]} ({USER_TYPE}, {identity[1]})"
+                             if identity else CLI_USER_AGENT)
     headers["X-Claude-Code-Session-Id"] = sid
     headers.update(_STAINLESS_HEADERS)
+    if identity and identity[0] == "2.1.280":
+        headers.update({"X-Stainless-Package-Version": "0.112.1", "X-Stainless-Runtime-Version": "v26.3.0"})
     headers["anthropic-beta"] = beta_str
     headers["anthropic-dangerous-direct-browser-access"] = "true"
     headers["anthropic-version"] = "2023-06-01"
     if auth_scheme == "api_key":
         headers["x-api-key"] = access_token
     headers["x-app"] = "cli"
-    if not side_query:
+    if effective_request_class == "main":
         prompt_id = _billing_prompt_id(payload or {}) or _valid_prompt_id(prompt_id)
         if prompt_id:
             headers["x-claude-code-prompt-id"] = prompt_id
         headers["x-claude-code-request-class"] = "main"
+    elif effective_auth_mode != "compatible":
+        if effective_request_class != "auxiliary":
+            prompt_id = _billing_prompt_id(payload or {}) or _valid_prompt_id(prompt_id)
+            if prompt_id:
+                headers["x-claude-code-prompt-id"] = prompt_id
+        headers["x-claude-code-request-class"] = effective_request_class
     headers["x-client-request-id"] = str(uuid.uuid4())
     # httpx always decodes gzip/deflate.  Brotli/zstd are not declared because
     # they are optional runtime extras and zstd is not a project dependency.

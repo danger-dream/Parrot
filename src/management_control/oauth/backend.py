@@ -289,8 +289,8 @@ class OAuthBackend:
     def set_cursor_max_context_default(self, account_id: str, model_id: str, enabled: bool) -> bool:
         return oauth_manager.set_cursor_max_context_default(account_id, model_id, enabled)
 
-    async def refresh_account_models(self, account_id: str) -> dict:
-        return await oauth_manager.refresh_account_models(account_id)
+    async def refresh_account_models(self, account_id: str, *, expected_state_key: str | None = None) -> dict:
+        return await oauth_manager.refresh_account_models(account_id, expected_state_key=expected_state_key)
 
     def start_account_model_refresh(self, account_id: str):
         return oauth_manager.start_account_model_refresh(account_id)

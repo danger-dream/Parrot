@@ -665,7 +665,7 @@ def clear_all_channel_affinity(
     operation_id="getChannelCatalog",
     tags=["management-channels"],
     response_model=ChannelCatalogEnvelope,
-    responses=_responses(200, {"data": {"providers": [], "protocols": ["anthropic", "openai-chat", "openai-responses"], "compatibilityModes": ["auto", "force"], "features": ["context1m", "fast"]}, "meta": {"requestId": "request-example"}}),
+    responses=_responses(200, {"data": {"providers": [], "protocols": ["anthropic", "openai-chat", "openai-responses", "gemini"], "compatibilityModes": ["auto", "force"], "features": ["context1m", "fast"]}, "meta": {"requestId": "request-example"}}),
 )
 def get_channel_catalog(
     request: Request,

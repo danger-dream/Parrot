@@ -63,11 +63,14 @@ from ..client_ip import get_client_ip
 from ..openai.transform.guard import GuardError, guard_responses_ingress
 from ..openai.transform.responses_to_chat import resolve_current_input_items
 from ..proxy.connector import SS2022Connector, SOCKS5Connector
+from ..providers import registry as provider_registry
+from ..channel.gemini_api_channel import GeminiApiChannel
 from ..protocols import finalize as finalize_policy
 from ..protocols import errors as protocol_errors
 from ..protocols.output_repetition import OUTPUT_REPETITION_CODE
 from ..protocols.runtime import (
     configured_transient_retry_delays,
+    exception_text,
     format_responses_ws_error,
     is_responses_ws_visible_event_type,
     is_html_error_document,
@@ -1314,6 +1317,8 @@ async def _run_ws_failover(
     ]
     saturated_extras: list[tuple[Channel, str]] = []
     refreshed_once: set[str] = set()
+    gemini_auth_tried: dict[str, set[str]] = {}
+    gemini_auth_override: dict[str, str] = {}
     transient_limit = transient_retry_limit(cfg)
     transient_retries_used = 0
     retry_count = 0
@@ -1366,10 +1371,13 @@ async def _run_ws_failover(
                 ))
 
             body["_codex_turn_serialization_required"] = True
+            attempt_body = body
+            if isinstance(ch, GeminiApiChannel) and ch.key in gemini_auth_override:
+                attempt_body = {**body, "_parrot_gemini_auth_mode": gemini_auth_override[ch.key]}
             attempt_handed_off = True
             result = await _try_ws_channel(
                 websocket, first_obj=first_obj,
-                ch=ch, resolved_model=resolved_model, body=body,
+                ch=ch, resolved_model=resolved_model, body=attempt_body,
                 allowed_models=allowed_models,
                 deadline_ts=deadline_ts, start_time=start_time,
                 request_id=request_id, retry_count_so_far=retry_count,
@@ -1444,6 +1452,18 @@ async def _run_ws_failover(
                 )
                 result.request_finalized = True
             return accepted
+        if (isinstance(ch, GeminiApiChannel) and result.http_status == 401
+                and not result.closed_after_accept
+                and result.outcome not in {"guard_error", "candidate_guard"}):
+            used_mode = str((result.translator_ctx or {}).get("gemini_auth_mode")
+                            or gemini_auth_override.get(ch.key) or ch.active_auth_mode())
+            tried = gemini_auth_tried.setdefault(ch.key, set())
+            tried.add(used_mode)
+            next_mode = ch.next_fallback_auth_mode(tried)
+            if next_mode:
+                gemini_auth_override[ch.key] = next_mode
+                retry_count += 1
+                continue
         if result.ok:
             return accepted
         if result.closed_after_accept:
@@ -1812,10 +1832,10 @@ async def _try_ws_channel(
     turn_capacity: _WsTurnCapacity,
 ) -> _WsAttemptResult:
     ch_proto = getattr(ch, "protocol", "anthropic")
-    if ch_proto != "openai-responses":
+    if ch_proto not in ("openai-responses", "gemini"):
         return _WsAttemptResult(
             outcome="guard_error",
-            error_detail="Responses WebSocket requires an openai-responses upstream channel",
+            error_detail="Responses WebSocket requires an openai-responses or gemini upstream channel",
             http_status=400,
             upstream_protocol=ch_proto,
         )
@@ -2768,7 +2788,7 @@ def _responses_ws_upstream_transport(ch: Channel) -> str:
     """
     if isinstance(ch, OpenAIOAuthChannel):
         return "ws"
-    if getattr(ch, "provider", "") == "xai":
+    if getattr(ch, "provider", "") == "xai" or getattr(ch, "protocol", "") == "gemini":
         return "sse"
     value = str(getattr(ch, "responses_ws_upstream_transport", "ws") or "ws").strip().lower()
     return "sse" if value in ("sse", "http-sse", "http_sse") else "ws"
@@ -2949,6 +2969,8 @@ async def _try_sse_channel(
         failover_runtime._maybe_record_codex_snapshot(ch, response, upstream_req.translator_ctx)
         capture_turn_state(upstream_req.translator_ctx, response.headers)
     status = int(response.status_code)
+    if isinstance(ch, GeminiApiChannel) and status != 401:
+        ch.remember_auth_mode((upstream_req.translator_ctx or {}).get("gemini_auth_mode") or ch.active_auth_mode())
     _sync_http_proxy_bytes(proxy_bytes, opened)
     connect_ms = opened.connect_ms
     if status >= 400:
@@ -3063,9 +3085,9 @@ async def _try_sse_channel(
             detail = exc.outcome
         except httpx.TimeoutException as exc:
             outcome = "transport_timeout"
-            detail = f"HTTP response transport timeout: {exc}"
+            detail = f"HTTP response transport timeout: {exception_text(exc)}"
         except Exception as exc:
-            detail = f"HTTP error response read failed: {exc}"
+            detail = f"HTTP error response read failed: {exception_text(exc)}"
         if not body_bytes and parts:
             body_bytes = b"".join(parts)
         response_text = body_bytes.decode("utf-8", errors="replace")
@@ -3121,7 +3143,33 @@ async def _try_sse_channel(
     committed = False
     dispatch_committed = False
     buf = b""
-    aiter = response.aiter_bytes()
+
+    def restored_sse(data: bytes) -> bytes:
+        if isinstance(ch, GeminiApiChannel) and data.lstrip().startswith(b"{"):
+            obj = json.loads(data)
+            event = "response." + str(obj.get("status") or "failed")
+            return ("data: " + _dump_frame({"type": event, "response": obj}) + "\n\n").encode("utf-8")
+        return data
+
+    async def restored_chunks():
+        raw_aiter = response.aiter_bytes()
+        while True:
+            try:
+                raw = await next_nonempty_http_chunk(raw_aiter, opened.timing, opened.round_timeouts)
+            except StopAsyncIteration:
+                tail = await provider_registry.finish_response_bytes(
+                    ch, dynamic_map=upstream_req.dynamic_tool_map, translator_ctx=upstream_req.translator_ctx,
+                )
+                if tail:
+                    yield restored_sse(tail)
+                return
+            restored = await provider_registry.restore_response_bytes(
+                ch, raw, dynamic_map=upstream_req.dynamic_tool_map, translator_ctx=upstream_req.translator_ctx,
+            )
+            if restored:
+                yield restored_sse(restored)
+
+    aiter = restored_chunks()
     round_terminalized = False
 
     async def terminalize_round(outcome: str, error_detail: str | None) -> None:
@@ -3285,9 +3333,7 @@ async def _try_sse_channel(
     try:
         while True:
             try:
-                chunk = await next_nonempty_http_chunk(
-                    aiter, opened.timing, opened.round_timeouts,
-                )
+                chunk = await anext(aiter)
             except StopAsyncIteration:
                 if opened.timing is not None:
                     opened.timing.mark_io_complete()
@@ -3319,7 +3365,7 @@ async def _try_sse_channel(
                 return sync_tracker_result()
             except httpx.TimeoutException as exc:
                 result.outcome = "transport_timeout"
-                result.error_detail = f"upstream SSE transport timeout: {exc}"
+                result.error_detail = f"upstream SSE transport timeout: {exception_text(exc)}"
                 if committed or dispatch_committed:
                     await finalize_and_return()
                     if not committed:
@@ -3329,7 +3375,7 @@ async def _try_sse_channel(
                 return sync_tracker_result()
             except Exception as exc:
                 result.outcome = "transport_error" if (committed or dispatch_committed) else "closed_before_first_byte"
-                result.error_detail = f"read upstream SSE: {exc}"[:2000]
+                result.error_detail = f"read upstream SSE: {exception_text(exc)}"[:2000]
                 if committed or dispatch_committed:
                     await finalize_and_return()
                     if not committed:
@@ -3370,6 +3416,13 @@ async def _try_sse_channel(
                         tracker.stream_error_code == protocol_errors.CONTEXT_LENGTH_EXCEEDED_CODE
                     )
                     is_request_failure = tracker.request_failed
+                    if isinstance(ch, GeminiApiChannel):
+                        decoder = (upstream_req.translator_ctx or {}).get("gemini_stream")
+                        observation = getattr(decoder, "google_error", None)
+                        is_request_failure = is_request_failure or bool(
+                            getattr(decoder, "request_failure", None)
+                            or (observation is not None and observation.signal()["stop_failover"])
+                        )
                     result.outcome = (
                         "request_invalid" if is_context_error
                         else "request_rejected" if is_request_failure
@@ -4577,7 +4630,7 @@ async def _connect_upstream_ws(
         timing=timing,
         round_timeouts=round_timeouts,
         open_socket_func=_open_socket_via_ss2022,
-        connect_func=RejectRedirectConnect if reject_redirects else websockets.connect,
+        connect_func=RejectRedirectConnect if reject_redirects else None,
     )
 
 
@@ -5052,4 +5105,4 @@ def _is_ws_capable_channel(ch: Channel) -> bool:
     # no equivalent WS transport for /v1/chat/completions; filter those
     # candidates before retry accounting/scoring so they are not treated as
     # failed channels.
-    return getattr(ch, "protocol", "anthropic") == "openai-responses"
+    return getattr(ch, "protocol", "anthropic") in ("openai-responses", "gemini")

@@ -75,6 +75,7 @@ from .openai.codex_constants import (
 )
 from .transform.cc_mimicry import (
     AXIOS_USER_AGENT,
+    CC_ENTRYPOINT,
     CC_VERSION,
     CLAUDE_CODE_USER_AGENT,
     FIRST_PARTY_ACCEPT,
@@ -1370,14 +1371,14 @@ def _profile_sync(access_token: str, *, account_key: str = "") -> dict:
     return resp.json()
 
 
-def _usage_sync(access_token: str, *, account_key: str = "") -> dict:
+def _usage_sync(access_token: str, *, account_key: str = "", timeout: float = 30) -> dict:
     """调 Anthropic /api/oauth/usage 拿 usage 数据。"""
     if mock_mode_enabled():
         return _mock_usage()
     resp = network.get_sync(
         OAUTH_USAGE_URL,
         headers=first_party_oauth_headers(access_token),
-        timeout=30,
+        timeout=timeout,
         proxy_purpose="oauth_anthropic",
         proxy_channel=f"oauth:{account_key}" if account_key else "",
     )
@@ -1386,69 +1387,95 @@ def _usage_sync(access_token: str, *, account_key: str = "") -> dict:
 
 
 async def _fetch_claude_usage(account_key: str) -> dict:
-    """v280 usage auth recovery: retry one 401, never turn failure into empty usage."""
+    """Retry same-incarnation credential races within one usage request budget."""
     import httpx
     from . import channel_state
+    from .oauth import claude_usage_queries, claude_reset
+    from .management_control.oauth.contracts import credential_fingerprint
 
     account = get_account(account_key)
     if account is None:
         raise ValueError(f"unknown OAuth account: {account_key}")
     expected = account_state_key(account)
-    access_token = await ensure_valid_token(account_key, expected_state_key=expected)
-    _bind_usage_request(account_key, access_token)
-    from .oauth import claude_usage_queries
-
-    async def read_usage():
-        def fetch():
+    deadline = time.monotonic() + 30
+    auth_recovered = False
+    # The caller's shorter wait_for budget still wins. Credential races must
+    # not restart either that budget or the ordinary 30-second usage deadline.
+    async with asyncio.timeout(30):
+        while True:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Claude usage deadline exhausted")
             with account_generation_guard(expected) as current:
                 if not current:
                     raise ValueError("stale_generation")
-            return _usage_sync(access_token, account_key=account_key)
-        value, stamp, cached = await asyncio.to_thread(
-            claude_usage_queries.read, expected, access_token, "usage", fetch)
-        value["claude_usage_query"] = {"fetched_at": int(stamp * 1000), "cached": cached}
-        return value
+                account_key = channel_state.resolve(expected).removeprefix("oauth:")
+            access_token = await ensure_valid_token(account_key, expected_state_key=expected)
+            with account_generation_guard(expected) as current:
+                if not current:
+                    raise ValueError("stale_generation")
+                account_key = channel_state.resolve(expected).removeprefix("oauth:")
+                account = get_account(account_key)
+                if account.get("access_token") != access_token:
+                    continue
+                request_fingerprint = credential_fingerprint(account)
+                _bind_usage_request(account_key, access_token, account=account)
 
-    try:
-        usage = await read_usage()
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code != 401:
-            raise
-        with account_generation_guard(expected) as current:
-            if not current:
-                raise
-            # A same-generation rename is allowed; replacement/deletion is not.
-            account_key = channel_state.resolve(expected).removeprefix("oauth:")
-            account = get_account(account_key)
-            if account is None:
-                raise
-            current_token = account.get("access_token")
-        # A concurrent refresh may already have replaced the rejected AT.
-        if current_token and current_token != access_token:
-            access_token = current_token
-        else:
-            access_token = await force_refresh(account_key, expected_state_key=expected)
-        with account_generation_guard(expected) as current:
-            if not current:
-                raise
-        _bind_usage_request(account_key, access_token)
-        usage = await read_usage()
-    with account_generation_guard(expected) as current:
-        current_account = get_account(channel_state.resolve(expected).removeprefix("oauth:")) if current else None
-        if not current_account or current_account.get("access_token") != access_token:
-            raise ValueError("stale_credentials")
-    from .oauth import claude_reset
-    return await claude_reset.enrich_usage(access_token, account_key, usage, expected=expected)
+            def fetch():
+                with account_generation_guard(expected) as current:
+                    if not current:
+                        raise ValueError("stale_generation")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Claude usage deadline exhausted")
+                return _usage_sync(access_token, account_key=account_key, timeout=remaining)
+
+            try:
+                usage, stamp, cached = await asyncio.to_thread(
+                    claude_usage_queries.read, expected, access_token, "usage", fetch)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 401:
+                    raise
+                with account_generation_guard(expected) as current:
+                    if not current:
+                        raise
+                    account_key = channel_state.resolve(expected).removeprefix("oauth:")
+                    account = copy.deepcopy(get_account(account_key))
+                    current_token = account.get("access_token")
+                if current_token and current_token != access_token:
+                    continue  # late rejection of superseded credentials, not a refresh attempt
+                if auth_recovered:
+                    raise
+                auth_recovered = True
+                await force_refresh(account_key, expected_state_key=expected,
+                                    observation=refresh_observation(account))
+                continue
+            with account_generation_guard(expected) as current:
+                if not current:
+                    raise ValueError("stale_generation")
+                account_key = channel_state.resolve(expected).removeprefix("oauth:")
+                if credential_fingerprint(get_account(account_key)) != request_fingerprint:
+                    continue
+            usage["claude_usage_query"] = {"fetched_at": int(stamp * 1000), "cached": cached}
+            enriched = await claude_reset.enrich_usage(access_token, account_key, usage, expected=expected)
+            with account_generation_guard(expected) as current:
+                if not current:
+                    raise ValueError("stale_generation")
+                account_key = channel_state.resolve(expected).removeprefix("oauth:")
+                if credential_fingerprint(get_account(account_key)) != request_fingerprint:
+                    continue
+                return enriched
 
 
-async def fetch_profile(access_token: str) -> dict:
-    return await asyncio.to_thread(_profile_sync, access_token)
+async def fetch_profile(access_token: str, *, account_key: str = "") -> dict:
+    return await asyncio.to_thread(_profile_sync, access_token, account_key=account_key)
 
 
 def extract_claude_plan_info(profile: dict) -> dict:
     """从 /api/oauth/profile 响应中提取套餐信息，返回可直接 merge 到 account entry 的 dict。"""
     org = profile.get("organization") or {}
+    acct = profile.get("account") or {}
     return {
+        "claude_account_uuid": str(acct.get("uuid") or ""),
         "claude_organization_uuid": str(org.get("uuid") or ""),
         "plan_type": org.get("organization_type") or "",
         "rate_limit_tier": org.get("rate_limit_tier") or "",
@@ -1477,12 +1504,13 @@ def claude_plan_label(acc: dict) -> str:
     return plan or short or ""
 
 
-def _bootstrap_sync(access_token: str) -> dict:
+def _bootstrap_sync(access_token: str, *, model: str = "claude-opus-5-5") -> dict:
     """调 /api/claude_cli/bootstrap 拿实时套餐信息。"""
     if mock_mode_enabled():
         return {}
     resp = network.get_sync(
         OAUTH_BOOTSTRAP_URL,
+        params={"entrypoint": CC_ENTRYPOINT, "model": model},
         headers={
             "Accept": FIRST_PARTY_ACCEPT,
             "Content-Type": "application/json",
@@ -1498,8 +1526,8 @@ def _bootstrap_sync(access_token: str) -> dict:
     return resp.json()
 
 
-async def fetch_bootstrap(access_token: str) -> dict:
-    return await asyncio.to_thread(_bootstrap_sync, access_token)
+async def fetch_bootstrap(access_token: str, *, model: str = "claude-opus-5-5") -> dict:
+    return await asyncio.to_thread(_bootstrap_sync, access_token, model=model)
 
 
 class QuotaNotSupported(Exception):
@@ -4500,7 +4528,8 @@ def _add_account_serialized(
     elif provider == "claude":
         for k in ("plan_type", "rate_limit_tier", "billing_type",
                    "subscription_status", "subscription_created_at",
-                   "has_extra_usage_enabled", "seat_tier", "claude_organization_uuid"):
+                   "has_extra_usage_enabled", "seat_tier",
+                   "claude_organization_uuid", "claude_account_uuid"):
             if entry.get(k) is not None:
                 normalized[k] = entry[k]
 
@@ -5974,27 +6003,42 @@ def _persist_model_discovery_failure(account_key: str, generation: str, error: s
     return changed["value"]
 
 
-async def _discover_account_models_once(account_key: str, *, timeout_s: float) -> dict:
-    canonical = _resolve_existing_account_key_or_raise(account_key)
+async def _discover_account_models_once(
+    account_key: str, *, timeout_s: float, expected_state_key: str,
+) -> dict:
+    with account_generation_guard(expected_state_key) as current:
+        if not current:
+            return {"action": "stale", "account_key": account_key}
+        canonical = _resolve_existing_account_key_or_raise(account_key)
+        initial = copy.deepcopy(get_account(canonical))
     deadline = time.monotonic() + max(0.001, float(timeout_s))
-    initial = copy.deepcopy(get_account(canonical))
     if not isinstance(initial, dict):
         return {"action": "stale", "account_key": canonical}
     initial_generation = _discovery_generation(initial)
     try:
         if provider_of(initial) != "zhipu" or not mock_mode_enabled():
-            await ensure_valid_token(canonical)
+            await ensure_valid_token(canonical, **_compatible_kwargs(
+                ensure_valid_token, expected_state_key=expected_state_key))
     except asyncio.TimeoutError:
+        with account_generation_guard(expected_state_key) as current:
+            if not current:
+                return {"action": "stale", "account_key": canonical}
         _persist_model_discovery_failure(canonical, initial_generation, "timeout")
         return {"action": "timeout", "account_key": canonical}
     except Exception as exc:
+        with account_generation_guard(expected_state_key) as current:
+            if not current:
+                return {"action": "stale", "account_key": canonical}
         error = _safe_discovery_error(exc)
         _persist_model_discovery_failure(canonical, initial_generation, error)
         return {"action": "error", "account_key": canonical, "error": error}
 
-    # Refresh may atomically replace the token. All discovery and persistence
-    # below must therefore use a fresh snapshot/generation, never the old one.
-    account = copy.deepcopy(get_account(canonical))
+    # Credentials may rotate, but an operation must never adopt a replacement
+    # account with the same key. Keep the original incarnation through ensure.
+    with account_generation_guard(expected_state_key) as current:
+        if not current:
+            return {"action": "stale", "account_key": canonical}
+        account = copy.deepcopy(get_account(canonical))
     if not isinstance(account, dict):
         return {"action": "stale", "account_key": canonical}
     # A token refresh may legitimately rotate credentials, but cannot authorize
@@ -6022,6 +6066,9 @@ async def _discover_account_models_once(account_key: str, *, timeout_s: float) -
             )
             return result
         def discover_with_context():
+            with account_generation_guard(expected_state_key) as current:
+                if not current:
+                    return None
             snapshot = copy.deepcopy(account)
             kwargs = _compatible_kwargs(
                 oauth_model_discovery.discover,
@@ -6033,13 +6080,22 @@ async def _discover_account_models_once(account_key: str, *, timeout_s: float) -
             _model_discovery_network_executor,
             discover_with_context,
         )
+        with account_generation_guard(expected_state_key) as current:
+            if not current or result is None:
+                return {"action": "stale", "account_key": canonical}
         if time.monotonic() >= deadline:
             _persist_model_discovery_failure(canonical, generation, "timeout")
             return {"action": "timeout", "account_key": canonical}
     except (asyncio.TimeoutError, TimeoutError):
+        with account_generation_guard(expected_state_key) as current:
+            if not current:
+                return {"action": "stale", "account_key": canonical}
         _persist_model_discovery_failure(canonical, generation, "timeout")
         return {"action": "timeout", "account_key": canonical}
     except Exception as exc:
+        with account_generation_guard(expected_state_key) as current:
+            if not current:
+                return {"action": "stale", "account_key": canonical}
         error = _safe_discovery_error(exc)
         _persist_model_discovery_failure(canonical, generation, error)
         return {"action": "error", "account_key": canonical, "error": error}
@@ -6186,14 +6242,21 @@ def _normalize_model_refresh_result(canonical: str, before: dict | None, result:
 
 async def refresh_account_models(
     account_key: str, *, timeout_s: float = OAUTH_MODEL_SYNC_REQUEST_TIMEOUT_SECONDS,
+    expected_state_key: str | None = None,
 ) -> dict:
-    """Cross-event-loop single-flight with identity/token/catalog CAS gating."""
-    canonical = _resolve_existing_account_key_or_raise(account_key)
+    """Cross-event-loop single-flight bound to the initiating incarnation."""
+    with account_generation_guard(expected_state_key) as current:
+        if not current:
+            return {"action": "stale", "account_key": account_key}
+        canonical = _resolve_existing_account_key_or_raise(account_key)
+        before = copy.deepcopy(get_account(canonical))
+        expected_state_key = account_state_key(before)
     owner = False
     with _model_discovery_tasks_guard:
         flight = _model_discovery_flights.get(canonical)
-        if flight is None or flight.done():
+        if flight is None or flight.done() or getattr(flight, "oauth_state_key", None) != expected_state_key:
             flight = concurrent.futures.Future()
+            flight.oauth_state_key = expected_state_key
             _model_discovery_flights[canonical] = flight
             owner = True
     if not owner:
@@ -6209,9 +6272,9 @@ async def refresh_account_models(
             waiter.add_done_callback(observe_completion)
             raise
     try:
-        before = copy.deepcopy(get_account(canonical))
         generation = _discovery_generation(before or {})
-        result = await _discover_account_models_once(canonical, timeout_s=timeout_s)
+        result = await _discover_account_models_once(
+            canonical, timeout_s=timeout_s, expected_state_key=expected_state_key)
         # Cursor's native fetch commits successful LKG and sync facts together;
         # the unified scheduler only records retry metadata for failed fetches.
         if provider_of(before or {}) == "cursor":
@@ -6349,9 +6412,12 @@ def start_account_model_refresh(
     account_key: str, *, timeout_s: float = OAUTH_MODEL_SYNC_REQUEST_TIMEOUT_SECONDS,
 ) -> concurrent.futures.Future:
     """Start a non-cancelling worker suitable for a bounded foreground wait."""
-    canonical = _resolve_existing_account_key_or_raise(account_key)
+    with account_generation_guard(None):
+        canonical = _resolve_existing_account_key_or_raise(account_key)
+        expected = account_state_key(get_account(canonical))
     async def refresh():
-        result = await refresh_account_models(canonical, timeout_s=timeout_s)
+        result = await refresh_account_models(
+            canonical, timeout_s=timeout_s, expected_state_key=expected)
         # Zhipu account onboarding must finish the same metadata stage as the
         # model center's upstream-sync workflow, not stop after saving IDs.
         if provider_of(canonical) == "zhipu" and result.get("action") in {"updated", "not_modified"}:
@@ -6643,6 +6709,7 @@ async def oauth_model_sync_once(
             try:
                 result = await refresh_account_models(
                     key, timeout_s=OAUTH_MODEL_SYNC_REQUEST_TIMEOUT_SECONDS,
+                    expected_state_key=account_state_key(snapshot),
                 )
             except Exception as exc:
                 result = {"action": "error", "account_key": key, "error": safe_diagnostics.summary(exc, operation="oauth_management", stage="run")}
@@ -6912,7 +6979,7 @@ def build_login_url(code_challenge: str, state: str) -> str:
 
 
 @diagnose('claude', 'login_complete', 'token_exchange')
-def exchange_code(code: str, code_verifier: str, state: str) -> dict:
+def exchange_code(code: str, code_verifier: str, state: str, *, account_key: str = "") -> dict:
     """用 authorization code 换 token（返回原始 token 响应）。"""
     if mock_mode_enabled():
         return {
@@ -6930,9 +6997,15 @@ def exchange_code(code: str, code_verifier: str, state: str) -> dict:
             "code_verifier": code_verifier,
             "state": state,
         },
-        headers={"Content-Type": "application/json", "User-Agent": INTERACTIVE_CLI_USER_AGENT},
+        headers={
+            "Accept": FIRST_PARTY_ACCEPT,
+            "Content-Type": "application/json",
+            "User-Agent": AXIOS_USER_AGENT,
+            "Accept-Encoding": FIRST_PARTY_ACCEPT_ENCODING,
+        },
         timeout=15,
         proxy_purpose="oauth_anthropic",
+        proxy_channel=f"oauth:{account_key}" if account_key else "",
     )
     resp.raise_for_status()
     return resp.json()

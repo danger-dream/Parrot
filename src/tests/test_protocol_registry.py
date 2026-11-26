@@ -32,6 +32,12 @@ EXPECTED_HELPERS = {
         "first_event_parser": upstream.parse_first_responses_sse_event,
         "extract_usage_json": upstream.extract_usage_responses_json,
     },
+    "gemini": {
+        "stream_tracker": upstream.ResponsesSSEUsageTracker,
+        "stream_builder": upstream.ResponsesSSEAssistantBuilder,
+        "first_event_parser": upstream.parse_first_responses_sse_event,
+        "extract_usage_json": upstream.extract_usage_responses_json,
+    },
 }
 
 
@@ -40,6 +46,7 @@ def test_registered_protocols_are_the_existing_three_upstream_protocols():
         "anthropic",
         "openai-chat",
         "openai-responses",
+        "gemini",
     )
 
 

@@ -328,63 +328,71 @@ async def status(account_key: str, program: str = "cedar_ember", *, expected=Non
                     if manager.get_account_key(row) == key:
                         row["generationId"] = channel_state.generation_id(expected)
             config.update(persist_generation)
-    token = await manager.ensure_valid_token(key, expected_state_key=expected)
-    async def read():
-        def fetch():
-            _current(key, expected)
-            return _get_status_sync(token, key, program)
-        return await asyncio.to_thread(queries.read, expected, token, program, fetch, fresh=fresh)
+    while True:
+        token = await manager.ensure_valid_token(key, expected_state_key=expected)
+        async def read():
+            def fetch():
+                _current(key, expected)
+                return _get_status_sync(token, key, program)
+            return await asyncio.to_thread(queries.read, expected, token, program, fetch, fresh=fresh)
 
-    try:
         try:
-            value, stamp, cached = await read()
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code != 401:
-                raise
-            _, current_account = _current(key, expected)
-            current_token = current_account.get("access_token")
-            token = current_token if current_token and current_token != token else await manager.force_refresh(key, expected_state_key=expected)
-            value, stamp, cached = await read()
-        blocks = _observed_blocks(value, program)
-        blocks["claude_reset_queries"][program].update(
-            fetched_at=int(stamp * 1000), cached=cached)
-    except Exception as exc:
-        if fresh:
-            raise  # No stale eligibility may authorize a consuming POST.
-        value, stamp, until = queries.peek(expected, token, program)
-        blocks = _observed_blocks(value, program) if value is not None else {}
-        code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else 429 if isinstance(exc, queries.CoolingDown) else None
-        blocks["claude_reset_queries"] = {program: {
-            "state": "error", "http_status": code,
-            "fetched_at": int(stamp * 1000) if stamp else None,
-            "retry_at": int(until * 1000) if until > time.time() else None,
-        }}
-    key, account = _current(key, expected)
-    if account.get("access_token") != token:
-        raise ValueError("stale_credentials")
-    # Old accounts did not store organization.uuid. Discover it from profile,
-    # never account.uuid, and do not use token-save's auth-error recovery side effect.
-    if not account.get("claude_organization_uuid") and blocks["claude_reset_queries"][program]["state"] != "error":
-        profile = await asyncio.to_thread(manager._profile_sync, token, account_key=key)
-        organization = (profile.get("organization") or {}).get("uuid")
-        with manager.account_generation_guard(expected) as current:
-            if not current:
-                raise ValueError("stale_generation")
-            key, account = _current(key, expected)
-            if organization:
-                def save(cfg):
-                    for row in cfg.get("oauthAccounts", []):
-                        if manager.get_account_key(row) == key:
-                            row["claude_organization_uuid"] = str(organization)
-                config.update(save)
-    with manager.account_generation_guard(expected):
+            try:
+                value, stamp, cached = await read()
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 401:
+                    raise
+                _, current_account = _current(key, expected)
+                current_token = current_account.get("access_token")
+                token = current_token if current_token and current_token != token else await manager.force_refresh(key, expected_state_key=expected)
+                value, stamp, cached = await read()
+            blocks = _observed_blocks(value, program)
+            blocks["claude_reset_queries"][program].update(
+                fetched_at=int(stamp * 1000), cached=cached)
+        except Exception as exc:
+            if fresh:
+                raise  # No stale eligibility may authorize a consuming POST.
+            value, stamp, until = queries.peek(expected, token, program)
+            blocks = _observed_blocks(value, program) if value is not None else {}
+            code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else 429 if isinstance(exc, queries.CoolingDown) else None
+            blocks["claude_reset_queries"] = {program: {
+                "state": "error", "http_status": code,
+                "fetched_at": int(stamp * 1000) if stamp else None,
+                "retry_at": int(until * 1000) if until > time.time() else None,
+            }}
         key, account = _current(key, expected)
         if account.get("access_token") != token:
-            raise ValueError("stale_credentials")
-        # Do NOT flatten skip_spend or overwrite fresh window evidence.
-        state_db.quota_patch_claude_reset_status(key, blocks, expected_state_key=expected)
-    return {**blocks, "organization_uuid": account.get("claude_organization_uuid") or "",
-            "generation": expected}
+            continue  # Same generation, newer credentials: re-read rather than leak a race.
+        # Preserve reset's existing profile-fetch trigger, but retain BOTH IDs
+        # whenever it fills the missing organization. No auth-error recovery here.
+        identity_fields = ("claude_account_uuid", "claude_organization_uuid")
+        if (not account.get("claude_organization_uuid")
+                and blocks["claude_reset_queries"][program]["state"] != "error"):
+            profile = await asyncio.to_thread(manager._profile_sync, token, account_key=key)
+            identities = manager.extract_claude_plan_info(profile)
+            updates = {field: identities[field] for field in identity_fields if identities.get(field)}
+            with manager.account_generation_guard(expected) as current:
+                if not current:
+                    raise ValueError("stale_generation")
+                key, account = _current(key, expected)
+                if account.get("access_token") != token:
+                    # The profile belongs to the previous credential. Discard it
+                    # BEFORE saving, then fetch status/profile with the current one.
+                    continue
+                if updates:
+                    def save(cfg):
+                        for row in cfg.get("oauthAccounts", []):
+                            if manager.get_account_key(row) == key:
+                                row.update(updates)
+                    config.update(save)
+        with manager.account_generation_guard(expected):
+            key, account = _current(key, expected)
+            if account.get("access_token") != token:
+                continue  # Same generation, newer credentials: re-read rather than leak a race.
+            # Do NOT flatten skip_spend or overwrite fresh window evidence.
+            state_db.quota_patch_claude_reset_status(key, blocks, expected_state_key=expected)
+        return {**blocks, "organization_uuid": account.get("claude_organization_uuid") or "",
+                "generation": expected}
 
 
 def _post_sync(token, key, org, body):

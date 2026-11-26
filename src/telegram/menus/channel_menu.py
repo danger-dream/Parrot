@@ -61,6 +61,7 @@ PROTOCOL_CHOICES: list[tuple[str, str]] = [
     ("anthropic", "Anthropic (/v1/messages)"),
     ("openai-chat", "OpenAI、Grok、Cursor、Antigravity Chat (/v1/chat/completions)"),
     ("openai-responses", "OpenAI、Grok、Cursor、Antigravity Responses (/v1/responses)"),
+    ("gemini", "Gemini Native (:generateContent)"),
 ]
 
 _PROTOCOL_LABEL = {p: label for p, label in PROTOCOL_CHOICES}
@@ -198,6 +199,7 @@ _PROTOCOL_FAMILY = {
     "anthropic": "anthropic",
     "openai-chat": "openai",
     "openai-responses": "openai",
+    "gemini": "openai",
 }
 
 
@@ -207,6 +209,8 @@ def _protocol_body_label(protocol: str) -> str:
         return f"{ui.family_tag(family)} Chat (/v1/chat/completions)"
     if protocol == "openai-responses":
         return f"{ui.family_tag(family)} Responses (/v1/responses)"
+    if protocol == "gemini":
+        return "✨ Gemini Native (:generateContent)"
     if protocol == "anthropic":
         return f"{ui.family_tag(family)} (/v1/messages)"
     return ui.escape_html(_PROTOCOL_LABEL.get(protocol, protocol))
@@ -226,12 +230,20 @@ def _protocol_compact_label(protocol: str) -> str:
         return "Chat"
     if protocol == "openai-responses":
         return "Responses"
+    if protocol == "gemini":
+        return "Gemini"
     if protocol == "anthropic":
         return "Anthropic"
     return ui.escape_html(protocol)
 
 
 def _protocol_button(protocol: str, callback_data: str, *, prefix: str = "") -> dict:
+    if protocol == "gemini":
+        return ui.provider_button(
+            prefix + "Gemini Native (:generateContent)",
+            callback_data,
+            "gemini",
+        )
     family = _PROTOCOL_FAMILY.get(protocol, "")
     suffix = (
         " Chat (/v1/chat/completions)" if protocol == "openai-chat"

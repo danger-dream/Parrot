@@ -414,6 +414,8 @@ def _channel_probe_url(ch) -> str:
         default = "/v1/chat/completions"
     elif proto == "openai-responses":
         default = "/v1/responses"
+    elif proto == "gemini":
+        default = "/v1beta/models"
     return resolve_upstream_url(base, api_path, default)
 
 

@@ -27,6 +27,7 @@ RUNTIME_DOMAINS = (
     "performance_stats", "channel_errors", "cache_affinities",
     "client_affinities", "schema_meta", "oauth_quota_cache",
     "api_provider_usage_cache", "network_check_status", "tg_callback_codes", "tg_frozen_actions",
+    "claude_wire_sessions",
 )
 DURABLE_DOMAINS = (
     "xai_video_jobs", "codex_compaction_owners", "codex_identity_tombstones",
@@ -34,7 +35,7 @@ DURABLE_DOMAINS = (
     "status_seen_updates", "status_muted_incidents", "workbuddy_actions",
     "model_reroute_mutes", "claude_reset_operations", "zhipu_actions", "qoder_checkins", "qoder_identities", "qoder_refresh", "model_registry",
     "notification_events", "notification_incidents", "notification_deliveries",
-    "notification_refs", "notification_policy", "notification_feed",
+    "notification_refs", "notification_policy", "notification_feed", "claude_device_seed",
 )
 
 
@@ -339,6 +340,10 @@ class StateStore:
                     loaded[kind] = generation, payload; self._loaded_from[kind] = selected
                     if selected.endswith(".bak"):
                         print(f"[state_store] recovered {kind} generation {generation} from verified backup {selected}")
+                        if kind == "runtime":
+                            # The older copy may predate sent counter reservations.
+                            # Never send an old wire session with a rolled-back count.
+                            payload["claude_wire_sessions"] = {}
                         try:
                             # Do not claim a healthy durable startup while only the
                             # backup is good. Runtime retains the good copy and retries.

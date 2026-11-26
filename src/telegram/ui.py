@@ -1014,7 +1014,7 @@ def fmt_bjt_ts(ts: float, pattern: str = "%m-%d %H:%M:%S") -> str:
 # 用于状态总览 / 统计汇总的家族分段展示。
 
 ANTHROPIC_PROTOCOLS = frozenset({"anthropic"})
-OPENAI_PROTOCOLS = frozenset({"openai-chat", "openai-responses"})
+OPENAI_PROTOCOLS = frozenset({"openai-chat", "openai-responses", "gemini"})
 
 
 def family_of(protocol: Optional[str]) -> Optional[str]:
@@ -1039,7 +1039,7 @@ FAMILY_PROVIDER_LABELS = {
     ),
 }
 
-PROVIDER_BTN_EMOJI = {"claude": "🅰️", "anthropic": "🅰️", "openai": "🅾️", "xai": "𝕏", "cursor": "🖱️", "antigravity": "✨", "zhipu": "🤖", "qoder": "🧩",
+PROVIDER_BTN_EMOJI = {"claude": "🅰️", "anthropic": "🅰️", "openai": "🅾️", "xai": "𝕏", "cursor": "🖱️", "antigravity": "✨", "gemini": "✨", "zhipu": "🤖", "qoder": "🧩",
                       # Search sources: `✉` means "no icon", which made the four
                       # key-based sources indistinguishable in one list.
                       "anysearch": "🔎", "tavily": "🧭", "exa": "🧠", "brave": "🦁"}

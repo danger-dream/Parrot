@@ -738,7 +738,7 @@ def active_socks5_url() -> Optional[str]:
         return None
     raw = str(s5.get("url") or "").strip()
     if not raw:
-        return None
+        raise ValueError("已启用 SOCKS5，但未配置代理地址")
     return normalize_socks5_url(raw).url
 
 
@@ -779,13 +779,13 @@ def _configured_proxy_chain_or_none(*, proxy_purpose: str, proxy_channel: str, p
             channel_key=proxy_channel, model=proxy_model, purpose=proxy_purpose,
             provider=proxy_provider,
         )
-        # AG control-plane callers carry the OAuth channel key, not a separate
-        # account argument. Preserve runtime's account-over-channel precedence
-        # without changing another provider's routing or inventing a model.
-        is_antigravity = proxy_provider == "antigravity" or (
-            not proxy_provider and proxy_purpose == "oauth_antigravity"
+        # Control-plane callers carry an OAuth channel key, not a separate
+        # account argument. Match Messages' bare account key and precedence.
+        from .proxy.routing_types import provider_for_context
+        account_provider = provider_for_context(
+            provider=proxy_provider, channel_key=proxy_channel, purpose=proxy_purpose,
         )
-        if (is_antigravity or strict_qoder) and proxy_channel.startswith("oauth:"):
+        if account_provider in {"claude", "antigravity", "qoder"} and proxy_channel.startswith("oauth:"):
             route_kwargs["account_key"] = proxy_channel[len("oauth:"):]
         source_chain = (pm.expand_target(selected_target) if selected_target is not None
                         else pm.resolve_proxy_chain(**route_kwargs))

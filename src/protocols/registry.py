@@ -51,6 +51,14 @@ _TOOLKITS: dict[str, ProtocolToolkit] = {
         extract_usage_json=upstream.extract_usage_responses_json,
         is_upstream_error_json=is_openai_error_json,
     ),
+    "gemini": ProtocolToolkit(
+        name="gemini",
+        stream_tracker=upstream.ResponsesSSEUsageTracker,
+        stream_builder=upstream.ResponsesSSEAssistantBuilder,
+        first_event_parser=upstream.parse_first_responses_sse_event,
+        extract_usage_json=upstream.extract_usage_responses_json,
+        is_upstream_error_json=is_openai_error_json,
+    ),
 }
 
 TOOLKITS = MappingProxyType(_TOOLKITS)

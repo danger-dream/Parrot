@@ -69,7 +69,7 @@ def test_catalog_exact_endpoints_and_shape():
         assert preset_ids and len(preset_ids) == len(set(preset_ids))
         for preset in brand.presets:
             assert preset.protocols
-            assert set(preset.protocols) <= {"anthropic", "openai-chat", "openai-responses"}
+            assert set(preset.protocols) <= {"anthropic", "openai-chat", "openai-responses", "gemini"}
             assert all(url.startswith("https://") for url in preset.protocols.values())
             if preset.models_url:
                 assert preset.models_url.startswith("https://")

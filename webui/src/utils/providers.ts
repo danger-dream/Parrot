@@ -22,7 +22,7 @@ const TILES: Record<string, Tile> = {
   minimax: { label: 'MiniMax', color: '#e5484d', glyph: 'M' },
 }
 
-const ALIASES: Record<string, string> = { anthropic: 'claude', grok: 'xai', moonshot: 'kimi', moonshotai: 'kimi', 'z.ai': 'zhipu', zai: 'zhipu' }
+const ALIASES: Record<string, string> = { anthropic: 'claude', grok: 'xai', gemini: 'google-ai-studio', moonshot: 'kimi', moonshotai: 'kimi', 'z.ai': 'zhipu', zai: 'zhipu' }
 
 const files = manifest as Record<string, string>
 const urls = import.meta.glob('@/assets/provider-icons/*.{png,webp,svg}', { eager: true, import: 'default' }) as Record<string, string>

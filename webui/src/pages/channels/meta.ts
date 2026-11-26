@@ -24,10 +24,11 @@ export function notifyChannelsChanged(): void {
 }
 
 /** `family` + `api` render the compact tag (family icon, API name); `path` is the upstream endpoint. */
-export const PROTOCOLS: { value: Protocol; label: string; short: string; desc: string; family: 'anthropic' | 'openai'; api: string; path: string }[] = [
+export const PROTOCOLS: { value: Protocol; label: string; short: string; desc: string; family: 'anthropic' | 'openai' | 'gemini'; api: string; path: string }[] = [
   { value: 'anthropic', label: 'Anthropic 协议', short: 'Anthropic', desc: '对接 Claude 风格的 /v1/messages 接口，支持 CC 伪装', family: 'anthropic', api: 'Messages', path: '/v1/messages' },
   { value: 'openai-chat', label: 'OpenAI Chat 协议', short: 'OpenAI Chat', desc: '对接 /v1/chat/completions 兼容接口（DeepSeek、智谱等）', family: 'openai', api: 'Chat', path: '/v1/chat/completions' },
   { value: 'openai-responses', label: 'OpenAI Responses 协议', short: 'OpenAI Responses', desc: '对接 /v1/responses 接口（gpt-5、o 系列等）', family: 'openai', api: 'Responses', path: '/v1/responses' },
+  { value: 'gemini', label: 'Gemini Native 协议', short: 'Gemini', desc: '对接 /v1beta/models/{model}:generateContent 原生接口（Google AI Studio 及兼容中转）', family: 'gemini', api: 'Gemini', path: '/v1beta/models/{model}:generateContent' },
 ]
 
 export function protocolInfo(p: string | null | undefined) {
@@ -98,6 +99,8 @@ export const USAGE_STATUS: Record<string, string> = {
 }
 
 const SUFFIX: Record<string, Protocol> = { messages: 'anthropic', completions: 'openai-chat', responses: 'openai-responses' }
+const GEMINI_ACTION_RE = /:(?:stream)?generatecontent$/i
+const GEMINI_MODELS_ACTION_RE = /\/models\/[^/]+:(?:stream)?generatecontent$/i
 
 /** Mirrors channel/url_utils.split_base_url: a full call path is split into (base, apiPath). */
 export function splitUrl(raw: string): { base: string; path: string | null; detected: Protocol | null; error?: string } {
@@ -114,9 +117,12 @@ export function splitUrl(raw: string): { base: string; path: string | null; dete
   if (u.hash) return { base: s, path: null, detected: null, error: '地址不能包含 # 片段' }
   if (u.username || u.password) return { base: s, path: null, detected: null, error: '地址里不能包含用户名或密码' }
   const last = s.split('/').pop()?.toLowerCase() || ''
-  const detected = SUFFIX[last] || null
+  const detected: Protocol | null = GEMINI_ACTION_RE.test(last) ? 'gemini' : SUFFIX[last] || null
   if (!detected) return { base: s, path: null, detected: null }
-  const path = u.pathname.replace(/\/+$/, '')
+  let path = u.pathname.replace(/\/+$/, '')
+  if (detected === 'gemini' && GEMINI_MODELS_ACTION_RE.test(path)) {
+    path = path.replace(GEMINI_MODELS_ACTION_RE, '/models')
+  }
   return { base: `${u.protocol}//${u.host}`, path: path || null, detected }
 }
 

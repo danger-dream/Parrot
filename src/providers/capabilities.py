@@ -72,16 +72,18 @@ ANTHROPIC_BRIDGE_REQ_ALLOWED: frozenset[str] = frozenset({
     "tools", "top_p",
 }) | PARROT_INTERNAL_REQ_FIELDS
 
-# v258-only body fields and logical-request context.  Standard Anthropic paths
+# CC body extensions and logical-request context. Standard Anthropic paths
 # deliberately keep their previous allowlists.
 CC_ANTHROPIC_MESSAGES_REQ_ALLOWED: frozenset[str] = (
     ANTHROPIC_MESSAGES_REQ_ALLOWED
-    | frozenset({"fallbacks", "diagnostics"})
+    | frozenset({"fallbacks", "diagnostics", "safeguards",
+                 "thread", "resumption", "fallback_credit_token"})
     | CC_REQUEST_CONTEXT_FIELDS
 )
 CC_ANTHROPIC_BRIDGE_REQ_ALLOWED: frozenset[str] = (
     ANTHROPIC_BRIDGE_REQ_ALLOWED
-    | frozenset({"fallbacks", "diagnostics", "thinking", "context_management", "output_config"})
+    | frozenset({"fallbacks", "diagnostics", "thinking", "context_management", "output_config",
+                 "safeguards", "thread", "resumption", "fallback_credit_token"})
     | CC_REQUEST_CONTEXT_FIELDS
 )
 
@@ -269,6 +271,25 @@ ANTIGRAVITY_OAUTH_CAPABILITIES = ProviderCapabilities(
     }),
     notes=(
         "Antigravity OAuth uses Cloud Code generateContent; Gemini JSON/SSE is "
+        "restored to standard Responses before the toolkit",
+    ),
+)
+
+
+GEMINI_API_CAPABILITIES = ProviderCapabilities(
+    adapter_name="gemini-api",
+    family="openai",
+    protocols=frozenset({"gemini", "openai-responses"}),
+    transports=frozenset({"http", "sse"}),
+    passthrough_request_fields={
+        "gemini": RESPONSES_REQ_ALLOWED,
+        "openai-responses": RESPONSES_REQ_ALLOWED,
+    },
+    native_state=frozenset({
+        "thought_signature_replay",
+    }),
+    notes=(
+        "Gemini Native generateContent API channel; Gemini JSON/SSE is "
         "restored to standard Responses before the toolkit",
     ),
 )

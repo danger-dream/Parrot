@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 from ...channel import registry
+from ...channel.gemini_api_channel import GeminiApiChannel
 from .api_channel import OpenAIApiChannel
 
 
 def register_factories() -> None:
     registry.register_channel_factory("openai-chat", OpenAIApiChannel)
     registry.register_channel_factory("openai-responses", OpenAIApiChannel)
+    registry.register_channel_factory("gemini", GeminiApiChannel)

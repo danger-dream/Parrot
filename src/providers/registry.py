@@ -21,6 +21,7 @@ from .base import (
     AntigravityOAuthAdapter,
     CcMimicryAdapter,
     CursorOAuthAdapter,
+    GeminiApiAdapter,
     OpenAIApiAdapter,
     OpenAICodexAdapter,
     XAIOAuthAdapter,
@@ -39,6 +40,7 @@ _CURSOR_OAUTH = CursorOAuthAdapter()
 _OPENAI_CODEX = OpenAICodexAdapter()
 _XAI_OAUTH = XAIOAuthAdapter()
 _ANTIGRAVITY_OAUTH = AntigravityOAuthAdapter()
+_GEMINI_API = GeminiApiAdapter()
 _WORKBUDDY_OAUTH = WorkBuddyOAuthAdapter()
 _QODER_OAUTH = QoderOAuthAdapter()
 _ZHIPU_OAUTH = ZhipuOAuthAdapter()
@@ -47,6 +49,9 @@ _ZHIPU_OAUTH = ZhipuOAuthAdapter()
 def adapter_for_channel(channel) -> ProviderAdapter:
     protocol = getattr(channel, "protocol", "anthropic")
     ch_type = getattr(channel, "type", "api")
+
+    if protocol == "gemini":
+        return _GEMINI_API
 
     if protocol.startswith("openai-"):
         if ch_type == "oauth":

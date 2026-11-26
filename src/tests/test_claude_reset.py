@@ -107,7 +107,7 @@ def test_wire_confirmed_only_and_duplicate_capability(env, program):
     assert call["timeout"] == 25
     expected_headers = [
         ("Accept", "application/json, text/plain, */*"),
-        ("User-Agent", "claude-cli/2.1.321 (external, cli)"),
+        ("User-Agent", "claude-cli/2.1.331 (external, cli)"),
         ("Authorization", "Bearer fake-at"),
         ("anthropic-beta", "oauth-2025-04-20"),
         ("Content-Type", "application/json"),
@@ -737,7 +737,7 @@ def test_webui_plan_select_and_execute_wire_parity_with_real_321_grants(env):
     url, post_call = env.posts[0]
     assert url == "https://api.anthropic.com/api/organizations/org-actual/reset_rate_limits"
     assert post_call["headers"]["anthropic-beta"] == "oauth-2025-04-20"
-    assert post_call["headers"]["User-Agent"] == "claude-cli/2.1.321 (external, cli)"
+    assert post_call["headers"]["User-Agent"] == "claude-cli/2.1.331 (external, cli)"
     assert list(post_call["json"]) == ["program", "grant_id", "request_id"]
     assert post_call["json"]["grant_id"] == "full-reset-2611"
 

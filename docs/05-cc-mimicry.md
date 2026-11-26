@@ -7,7 +7,13 @@
 - Anthropic OAuth channel 固定走 CC mimicry。
 - Anthropic API channel 仅在 `cc_mimicry=true` 时走该路径；`false` 继续使用 `src/transform/standard.py`。
 - OpenAI/Codex provider 不走 CC mimicry；OpenAI ingress 只有被协议矩阵路由到 Anthropic CC channel 时才会在翻译后构造 CC body。
-- `cchMode` 保持 `dynamic` / `static` / `disabled` 三种语义。代码升级不会修改 `config.json`，也不会自动启用渠道。
+- `cchMode` 控制普通请求的校验生成：`dynamic` 按最终请求计算，历史 `static` 使用指定值，`disabled` 不生成。原生 CC 已携带 CCH 时，不论此开关如何设置，渠道修改请求后始终按原生版本的规则重算，不能沿用失效的旧值。代码升级不会修改 `config.json`，也不会自动启用渠道。
+
+### 当前原生请求的身份边界
+
+原生 280 的 SDK 默认值使用对应抓包中的 `0.112.1` / `v26.3.0`；321/331 保持 `0.128.0` / `v26.12.1`。明确 CC 入口携带的六个 Stainless 平台/SDK 字段在与 billing 版本、入口一致时按有界白名单保留，不透传鉴权、任意头或客户端重试次数。未知旧版不猜测未验证的 SDK 版本。
+
+从第一次出站起，CC 伪装的 session、prompt、设备标识和轮次按实际上游账号分开。A 额度耗尽改发 B 时，B 使用自己的命名空间；第一次接手从 B 自己的第 1 轮起，回到 A 则继续 A 仍保留的会话状态。仅转发已证明属于当前账号和对应会话/轮次的前序引用。账号私有恢复 token、线程与容器状态继续由恢复逻辑按归属处理，不伪造也不转发给错误账号。
 
 ## 5.2 v2.1.280 常量与 fingerprint
 
@@ -61,7 +67,7 @@ output_config, diagnostics, stream
 
 ### 5.4.1 下游 billing block 与 thinking 历史
 
-- 下游 system 首个 text block 以 `x-anthropic-billing-header: ` 开头时（独立 block、与正文同块或字符串形态），该行原样作为上游 `system[0]`，替换 Parrot 生成的 billing block，其余 system 内容照旧注入 messages。它的 cch 每轮变化，若随 system 进入 `messages[0]` 会让整段会话缓存前缀每轮失效。无下游 billing 时仍按 `cchMode` 生成。
+- 下游 system 首个 text block 以 `x-anthropic-billing-header: ` 开头时（独立 block、与正文同块或字符串形态），保留其版本、入口及轮次归因；原生 system 不搬入 messages，已有 CCH 在渠道完成所有变换后重新计算。非原生请求才按合成规则注入 system，并按 `cchMode` 生成 billing。
 - assistant 历史中的 thinking / redacted_thinking 原样回放，不再在出站前主动删除。主动删除会让模型丢失前几轮推理、被迫重复长思考，并使上一轮缓存写入在下一轮失配。
 - 上游以 400 明确拒绝 thinking 历史时（签名无效/缺失、不可修改、前缀不匹配，以及工具续接缺首块等结构性错误），同一渠道去掉全部 thinking 重试一次（`recovery.claudeThinkingFallback`，默认开启）。
 - 签名类拒绝会把该次实际发送的 thinking block 摘要按渠道记入进程内表（24 小时、最多 2 万条）；该渠道后续请求只删除这些已被拒绝的块，新产生的 thinking 继续原样保留，避免每轮先撞一次 400。结构性拒绝只重试、不记忆。进程重启后记忆清空，最多再触发一次重试。
@@ -133,22 +139,22 @@ Parrot 只声明 `Accept-Encoding: gzip, deflate`。在 Brotli/Zstandard 解码�
 
 ## 5.6 Request / attempt 生命周期
 
-一次逻辑请求在 body 私有上下文中保存：
+下游 session（`x-claude-code-session-id`，没有则仅为本次逻辑请求生成）、有效 native prompt 和已认证 API key 名只用作内部查找键，不原样出站。Messages、Chat Completions 和 Responses 入口汇合到两个 CC 渠道构造器，以上内部上下文由中转注入，而不是接受 JSON 中的私有字段。OAuth 在现有 token/account 配对锁内取得本次凭据的账号身份；已验证的 account UUID + organization UUID 不变时，正常刷新不轮换；无验证 UUID 则保守地按实际 token 区分。API key 渠道按凭据和端点区分，不能证明同一账号的编辑会开新命名空间。
 
-- `_parrot_claude_code_session_id`
-- `_parrot_cc_prompt_id`
+| 出站字段 | 行为 |
+| --- | --- |
+| `x-claude-code-session-id` / `metadata.user_id.session_id` | 同一个账号、本地 API key principal、下游 session 使用同一个本地随机 UUID；两处始终一致。 |
+| `x-claude-code-prompt-id` / billing `cc_prompt_id` | 使用当前出站 session 的 UUID 命名空间映射逻辑 prompt；同一 prompt 的重试/工具续调用稳定，新 prompt 或换账号用不同 ID。辅助请求不新增 prompt/轮次。 |
+| billing `cc_prompt_index` / `cc_turn_index` | 按账号会话映射输入轮次，不按模型调用次数计数。人类新问题增加两个序号；自动触发只增加 turn index，首次可为 `(0,1)`。同一输入的工具循环、重试及暂停续传保持原序号。原生 turn position 只作内部匹配键，不照搬数值；SDK 按输入内容和父消息区分轮次。近期重试复用预留，超出有界窗口不能还原旧序号；并发分支原子分配。只重写已有 billing，不凭空添加 billing。 |
+| `metadata.user_id.device_id` / `account_uuid` | 私密持久随机种子按账号派生 32-byte hex device；同账号跨会话稳定。OAuth `account_uuid` 为实际已知 UUID，API key 留空。 |
+| billing `cc_prev_req` / `diagnostics.previous_message_id` / 消息顶层 `id`、`messageId`、`message_id`、`requestId`、`request_id` | 只保留当前账号 + principal + session 中实际成功观察过的 `req_`/`msg_`；缺少归属就略去，不伪造、不将可选引用失败当下游错误。 |
+| billing `cc_prev_msg` / `cc_prev_prompt_index` / `cc_prev_turn_index` | 只引用当前账号会话内实际成功观察的消息，同时使用该消息实际派发时的本地序号；不保留下游原序号。未知消息或只有序号没有可验证消息时，整组省略。 |
+| `x-cc-original-request-id` | 只保留当前账号/session **同一次逻辑模型请求** 中实际响应头见过的 `req_`，包括失败的原请求。`x-cc-fallback-latched-by` 如携带 `req_` 同样检查；其他非引用 fallback 提示保留。 |
+| `x-client-request-id` / `X-Stainless-Retry-Count` | 每次物理 HTTP dispatch 刷新请求 ID；不沿用下游重试次数，仍为 `0`。 |
 
-这些字段只进入 CC 专用 provider allowlist，并在 transform 中消费，不上 wire。已有 downstream `x-claude-code-session-id` 被优先使用；缺失时 failover 在逻辑请求入口生成一次。OpenAI ingress 跨到 Anthropic CC channel 时，私有上下文会跨 bridge translation 保留。
+先变换本地归属字段，再按原生版本规则签最终 payload；不扫描替换消息正文、工具参数、工具 ID 或 thinking 签名。完整历史仍可由中转重建换渠道；`thread`、`resumption`、`container`、`fallback_credit_token` 仍走原有功能状态路径。实际响应中观察的 resumption token 摘要可在同账号会话内找回原 prompt 和输入轮次，不改变 token 或恢复资格。输入轮次与模型请求的内部标识分开：一次工具循环会改变模型请求标识，但不增加输入序号。`cc_mimicry=false` 的标准透传不受这套策略影响。会话内容、工具输出、网络路径和其他真实信号仍可能形成关联；此功能不提供匿名性，不保证规避风控或封号。
 
-`metadata.user_id` 中：
-
-```json
-{"device_id":"<stable>","account_uuid":"","session_id":"<same-as-header>"}
-```
-
-main billing 顺序固定为 version → entrypoint → cch → workload → is_subagent → prev_req → prompt_id → `cc_turn_origin=sdk`。当前只有 prompt ID 有 request-scoped 权威来源；workload/subagent/prev_req 不凭空推断。side query 不带 prompt ID。
-
-每次真实 HTTP dispatch 都在 `src/transports/http_runtime.py` 复制 headers 后刷新 `x-client-request-id`。同候选 529 或 OAuth refresh retry 会重建 channel request，但复用 logical session/prompt context，因此 body bytes、CCH、metadata 和 prompt ID 保持不变；`X-Stainless-Retry-Count` 始终为 `0`。headers 不在共享 dict 上原地修改，并发请求不会串线。
+同一会话中，如果下游既不提供 prompt/轮次标识，也不提供可区分的历史或父消息，两份完全相同的输入无法被证明是重试还是新问题；此时沿用同一次输入的映射，不猜造新轮次。
 
 ## 5.7 离线验证
 
@@ -176,4 +182,4 @@ main billing 顺序固定为 version → entrypoint → cch → workload → is_
 
 ## 5.8 device_id
 
-`.anthropic_proxy_ids.json` 保存跨进程稳定的 32-byte hex `device_id`。测试 bootstrap 把该文件、config、state 与 logs 全部重定向到临时目录，不能写权威数据目录。
+CC Messages 真实出站使用现有 StateStore durable 域 `claude_device_seed` 的独立随机根种子；不使用历史 `.anthropic_proxy_ids.json` 中曾上过 wire 的设备号作为派生种子。`claude_wire_sessions` runtime 域保存有界映射：最多 512 个会话；每会话保留最近分配的 256 个输入轮次、最近活跃的 256 个 prompt 及最多 256 个前序引用。预留窗口回收不换 session、也不重置累计计数；已知逻辑 prompt 的 ID 仍由同一个 session 派生。新计数先持久化再派发，正常重启继续已有状态。重试、辅助请求和响应观察都会刷新会话活跃时间（仅活动刷新按 60 秒合并写入）；空闲 7 天过期、整个会话被逐出或从旧 runtime 备份恢复时才分配新的 session。修正前按模型调用计数的旧映射不混入新语义，首次读取该旧映射时另开会话，设备 ID 不变。未知/过期前序引用不再转发。测试 bootstrap 将状态文件、配置和日志全部重定向到临时目录。

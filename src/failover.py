@@ -42,7 +42,7 @@ from . import (
 from .channel.base import Channel, UpstreamDispatchMetadata
 from .providers.workbuddy_errors import QUOTA_CODES as WORKBUDDY_QUOTA_CODES
 from .channel.openai_oauth_channel import OpenAIOAuthChannel
-from .transform import cc_mimicry
+from .transform import cc_account_isolation as cc_isolation, cc_mimicry
 from .openai import compaction_owner, deepseek_reasoning, reasoning_replay
 from .openai.recovery import capture_error_advice, remaining_retry_delay, rebuild_full_request, WS_RESET_CODES
 from .openai.transform.guard import GuardError
@@ -1283,8 +1283,8 @@ _EMAIL_RE = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.IGNORECA
 _BEARER_RE = re.compile(r"(?i)\bbearer\s+[^\s,;\"']+")
 _SECRET_RE = re.compile(r"(?i)\b(?:sk|sess|key)-[A-Za-z0-9_-]{8,}\b")
 _FIELD_SECRET_RE = re.compile(
-    r"(?i)\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|credential)"
-    r"\s*[:=]\s*[^\s,;]+"
+    r"(?i)(?:\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|authorization|credential)"
+    r"\s*[:=]\s*[^\s,;]+|([?&](?:key|api_key|token)=)[^&\s'\"#]+)"
 )
 
 
@@ -1716,6 +1716,8 @@ async def _finish_with_rule_response(
         status = int(response["status"])
         message = response["message"]
         headers = _rule_response_headers(response) or None
+    if result.upstream_should_retry is False:
+        headers = {**(headers or {}), "x-should-retry": "false"}
     await asyncio.to_thread(
         log_db.finish_error, request_id, (result.error_detail or message)[:4000], retry_count,
         final_channel_key=ch.key, final_channel_type=ch.type, final_model=resolved_model,
@@ -1894,6 +1896,9 @@ def _attach_retry_after_from_response(
             for k, v in resp_headers.items()
             if str(k).lower().startswith("anthropic-ratelimit-")
         }
+        retry_directive = str(_get_ci(resp_headers, "x-should-retry") or "").strip().lower()
+        if retry_directive in {"true", "false"}:
+            result.upstream_should_retry = retry_directive == "true"
         unified = parse_unified_limit_signal(resp_headers)
         if rl_headers or unified is not None:
             ctx = dict(result.translator_ctx or {})
@@ -2597,15 +2602,32 @@ async def run_failover(
         # Legacy callers start outer elapsed at entry; wall time never enters durations.
         start_monotonic = time.monotonic()
     candidates = list(schedule_result.candidates)
-    all_initial_candidates = candidates + list(schedule_result.saturated)
+    from .anthropic import continuation as claude_continuation
+    if ingress_protocol == "anthropic":
+        body = claude_continuation.ingress_body(body)
+    initial_saturated = list(schedule_result.saturated)
+    all_initial_candidates = candidates + initial_saturated
+    try:
+        claude_plan = (claude_continuation.plan(body, api_key_name or "", all_initial_candidates)
+                       if ingress_protocol == "anthropic" else claude_continuation.ContinuationPlan())
+    except claude_continuation.ContinuationError as exc:
+        if not skip_request_log:
+            await asyncio.to_thread(log_db.finish_error, request_id, str(exc), 0, http_status=400)
+        return _json_error_for_ingress(ingress_protocol, 400, errors.ErrType.INVALID_REQUEST,
+                                      str(exc), headers=errors.NO_RETRY_HEADERS)
+    candidates = claude_continuation.candidates_for(claude_plan, candidates)
+    initial_saturated = claude_continuation.candidates_for(claude_plan, initial_saturated)
+    all_initial_candidates = candidates + initial_saturated
+    claude_history_recovered = False
     if any(getattr(channel, "provider", "") == "antigravity" for channel, _model in all_initial_candidates):
         from .antigravity.request_context import ensure_context
         body = ensure_context(body)
     if any(bool(getattr(channel, "cc_mimicry", False)) for channel, _model in all_initial_candidates):
-        # One logical request owns one stable CC session/prompt context.  Same-
-        # candidate 529 and OAuth refresh retries rebuild the request but reuse
-        # these private values; no module or Channel instance state is involved.
+        # Capture the authenticated principal and original branch before either
+        # bridge translation or recovery rebuild changes the public payload.
+        origin = cc_isolation.source(body, api_key_name or "", ingress_protocol)
         body = cc_mimicry.ensure_request_context(body)
+        body[cc_isolation.SOURCE] = origin
     if any(getattr(channel, "provider", "") == "zhipu" for channel, _model in all_initial_candidates):
         from .oauth.zhipu.request_context import ensure_request_context
         body = ensure_request_context(body, api_key_name=api_key_name)
@@ -2689,6 +2711,8 @@ async def run_failover(
     codex_http_fallback: set[str] = set()
     retried_without_context_1m: set[tuple[str, str]] = set()
     retried_with_antigravity_credits: set[tuple[str, str]] = set()
+    gemini_auth_tried: dict[str, set[str]] = {}
+    gemini_auth_override: dict[str, str] = {}
     retried_without_encrypted_content = False
     retried_without_anthropic_thinking = False
     last_result: Optional[AttemptResult] = None
@@ -2707,7 +2731,7 @@ async def run_failover(
     # 并发饱和的候选：scheduler filter 挑出来的 + main loop 中竞态占满的
     saturated_extras: list[tuple[Channel, str]] = []
 
-    queued_candidates = list(schedule_result.saturated)
+    queued_candidates = initial_saturated
     while True:
         slot_reserved = False
         reserved_alternates = []
@@ -2824,6 +2848,7 @@ async def run_failover(
             attempt_body = _attempt_body_for_channel(
                 body, ch.key, bound_channel_key, portable_body,
             )
+            attempt_body = claude_continuation.for_channel(claude_plan, attempt_body, ch)
             registry_choice = (getattr(schedule_result, "call_choices", None) or {}).get((ch.key, resolved_model))
             if registry_choice is not None:
                 from .model_registry import runtime as model_registry
@@ -2834,6 +2859,8 @@ async def run_failover(
                 attempt_body = {**attempt_body, "_client_visible_model": resolved_model}
             if (ch.key, resolved_model) in retried_with_antigravity_credits:
                 attempt_body = {**attempt_body, "_parrot_antigravity_use_credits": True}
+            if ch.key in gemini_auth_override:
+                attempt_body = {**attempt_body, "_parrot_gemini_auth_mode": gemini_auth_override[ch.key]}
             attempt_body["_codex_turn_serialization_required"] = True
             attempt_handed_off = True
             if paused_result is not None:
@@ -2974,6 +3001,20 @@ async def run_failover(
         if not result.stream_started:
             _release_once()
 
+        if getattr(ch, "protocol", "") == "gemini":
+            from .channel.gemini_api_channel import GeminiApiChannel
+            if isinstance(ch, GeminiApiChannel) and (
+                result.success
+                or result.stream_started
+                or (result.http_status is not None and result.http_status != 401)
+            ):
+                used_mode = str(
+                    (result.translator_ctx or {}).get("gemini_auth_mode")
+                    or gemini_auth_override.get(ch.key)
+                    or ch.active_auth_mode()
+                )
+                ch.remember_auth_mode(used_mode)
+
         if result.success or result.stream_started:
             # Non-stream success is also rebound at the orchestration boundary so
             # every successful candidate (including specialized transports) moves
@@ -3041,6 +3082,39 @@ async def run_failover(
             if recovery_code:
                 # An unresolved state anchor cannot be retried on another account.
                 result.outcome = "request_invalid"
+
+        if (not claude_history_recovered and not result.stream_started
+                and claude_continuation.can_recover(claude_plan, result)):
+            body = claude_continuation.rebuild(claude_plan, body)
+            claude_plan = claude_continuation.after_rebuild(claude_plan)
+            claude_history_recovered = True
+            retry_count += 1
+            continue
+
+        if (
+            getattr(ch, "protocol", "") == "gemini"
+            and not result.success and not result.stream_started
+            and result.http_status == 401
+            and result.outcome not in {"guard_error", "candidate_guard"}
+        ):
+            from .channel.gemini_api_channel import GeminiApiChannel
+            if isinstance(ch, GeminiApiChannel):
+                used_mode = str(
+                    (result.translator_ctx or {}).get("gemini_auth_mode")
+                    or gemini_auth_override.get(ch.key)
+                    or ch.active_auth_mode()
+                )
+                tried = gemini_auth_tried.setdefault(ch.key, set())
+                tried.add(used_mode)
+                nxt = ch.next_fallback_auth_mode(tried)
+                if nxt:
+                    gemini_auth_override[ch.key] = nxt
+                    retry_count += 1
+                    print(
+                        f"[failover] Gemini API auth {used_mode!r} got 401 on {ch.key}/{resolved_model}; "
+                        f"retrying same channel with {nxt!r}"
+                    )
+                    continue
 
         from .openai import anthropic_reasoning_replay
         if (
@@ -3228,7 +3302,7 @@ async def run_failover(
                 step = await _apply_error_rule(
                     rule_match, rule_obs, ch, resolved_model, result,
                     progress=rule_progress, deadline_ts=deadline_ts,
-                    can_retry=not zhipu_body_started,
+                    can_retry=not zhipu_body_started and result.upstream_should_retry is not False,
                 )
             except asyncio.CancelledError:
                 # The client left while a retry step was waiting; the entrypoints only catch Exception.
@@ -3523,7 +3597,7 @@ async def run_failover(
             **_request_stage_kwargs(last_result),
         )
     terminal_headers: dict[str, str] = {}
-    if errors.is_non_retryable_http_status(status) or (
+    if (last_result is not None and last_result.upstream_should_retry is False) or errors.is_non_retryable_http_status(status) or (
         bool(structured_attempts)
         and failure_details["root_cause"].get("retryable") is False
     ):
@@ -3534,6 +3608,8 @@ async def run_failover(
             terminal_headers["Retry-After"] = str(min(86400 * 7, max(1, math.ceil(min_ra))))
     if last_rule_response is not None:
         terminal_headers = _rule_response_headers(last_rule_response)
+        if last_result is not None and last_result.upstream_should_retry is False:
+            terminal_headers["x-should-retry"] = "false"
 
     return _json_error_for_ingress(
         ingress_protocol,
@@ -3742,7 +3818,7 @@ async def _connect_oauth_responses_ws(
         timing=timing,
         round_timeouts=round_timeouts,
         open_socket_func=_open_socket_via_ss2022,
-        connect_func=RejectRedirectConnect if reject_redirects else websockets.connect,
+        connect_func=RejectRedirectConnect if reject_redirects else None,
     )
 
 
@@ -5358,6 +5434,18 @@ async def _try_channel(
         upstream_req = await ch.build_upstream_request(
             body, resolved_model, ingress_protocol=ingress_protocol,
         )
+        if ingress_protocol == "anthropic" and getattr(ch, "protocol", "") == "anthropic":
+            from .anthropic import continuation as claude_continuation
+            body, rebuild_request = claude_continuation.bind_dispatch(
+                ch, body, upstream_req, principal=api_key_name or "",
+            )
+            if rebuild_request:
+                upstream_req = await ch.build_upstream_request(
+                    body, resolved_model, ingress_protocol=ingress_protocol,
+                )
+                body, _ = claude_continuation.bind_dispatch(
+                    ch, body, upstream_req, principal=api_key_name or "",
+                )
         oauth_manager.observe_request_credentials(ch, upstream_req)
         _validate_wire_payload_budget(
             ch,
@@ -5614,7 +5702,10 @@ async def _try_channel(
             capture_turn_state(upstream_req.translator_ctx, upstream_resp.headers)
 
         # 2. HTTP 状态码检查
+        cc_wire = getattr(upstream_req, "cc_isolation", None)
         if upstream_resp.status_code >= 400:
+            if cc_wire is not None:
+                await asyncio.to_thread(cc_isolation.observe, cc_wire, upstream_resp.headers)
             result = await read_http_error_response(
                 ctx,
                 upstream_resp,
@@ -5668,6 +5759,7 @@ async def _try_channel(
                 ingress_protocol=ingress_protocol,
                 translator_ctx=upstream_req.translator_ctx,
                 body=body,
+                cc_wire=cc_wire,
                 client_key=client_key,
                 proxy_name=_proxy_name_used,
                 proxy_bytes=_proxy_bytes,
@@ -5692,6 +5784,7 @@ async def _try_channel(
             ingress_protocol=ingress_protocol,
             translator_ctx=upstream_req.translator_ctx,
             body=body,
+            cc_wire=cc_wire,
             proxy_name=_proxy_name_used,
             proxy_bytes=_proxy_bytes,
             proxy_client=_proxy_client,
@@ -5774,6 +5867,7 @@ async def _consume_non_stream(
     *, ingress_protocol: str = "anthropic",
     translator_ctx: Optional[dict] = None,
     body: Optional[dict] = None,
+    cc_wire: cc_isolation.Dispatch | None = None,
     client_key: Optional[str] = None,
     proxy_name: Optional[str] = None,
     proxy_bytes: Optional[dict] = None,
@@ -5865,6 +5959,11 @@ async def _consume_non_stream(
     # Owner persistence is auxiliary to the successful upstream response. A DB
     # failure is warned but must not turn this non-stream response into an error.
     compaction_owner.persist_observed_safe(ch, body, obj, path="http_non_stream")
+    if cc_wire is not None:
+        await asyncio.to_thread(cc_isolation.observe, cc_wire, upstream_resp.headers, obj, success=True)
+    from .anthropic import continuation as claude_continuation
+    await asyncio.to_thread(claude_continuation.observe, ch, body or {}, obj,
+                            principal=api_key_name or "", model=resolved_model, complete=True)
 
     # 落库（用**上游原始响应体**，方便排错；翻译后的下游响应体由 JSONResponse 现场构造）
     await asyncio.to_thread(
@@ -5959,8 +6058,8 @@ async def _consume_stream_as_non_stream(
     first_byte_timeout = int(round_timeouts.first_byte) if round_timeouts is not None else 30
     idle_timeout = int(round_timeouts.idle) if round_timeouts is not None else 30
 
-    # Stream-only providers may expose Responses (Codex/xAI) or Chat (WorkBuddy).
-    assert getattr(ch, "protocol", "") in {"openai-responses", "openai-chat"}, \
+    # Stream-only providers may expose Responses (Codex/xAI), Chat (WorkBuddy), or Gemini.
+    assert getattr(ch, "protocol", "") in {"openai-responses", "openai-chat", "gemini"}, \
         f"unsupported stream-only upstream protocol: {getattr(ch, 'protocol', None)!r}"
 
     prepared = await aggregate_stream_as_non_stream_response(
@@ -6135,6 +6234,7 @@ async def _consume_stream(
     timing=None,
     round_timeouts=None,
     opened_response=None,
+    cc_wire: cc_isolation.Dispatch | None = None,
     retry_attempt_id: int | None = None,
     start_monotonic: float | None = None,
     attempt_start_monotonic: float | None = None,
@@ -6178,6 +6278,10 @@ async def _consume_stream(
     resp_headers = stream_start.response_headers
     upstream_status = int(stream_start.upstream_status or upstream_resp.status_code)
     ch_proto = getattr(ch, "protocol", "anthropic")
+    if ch_proto == "anthropic":
+        from .anthropic import continuation as claude_continuation
+        await asyncio.to_thread(claude_continuation.observe, ch, body or {}, tracker.get_full_response(),
+                                principal=api_key_name or "", model=resolved_model, complete=False)
 
     # 3. 通过检查 → 开始向下游发 ★
     state: dict = {"finalized": False}
@@ -6191,6 +6295,17 @@ async def _consume_stream(
         nonlocal stream_resources_closed
         if stream_resources_closed:
             return
+        if ch_proto == "anthropic":
+            if cc_wire is not None:
+                # An EOF can still leave an actual resumption token. Remember
+                # its prompt only; it does not certify a successful predecessor.
+                await await_ws_owned(asyncio.to_thread(cc_isolation.observe, cc_wire, upstream_resp.headers,
+                                                       builder.state.metadata))
+            from .anthropic import continuation as claude_continuation
+            await await_ws_owned(asyncio.to_thread(
+                claude_continuation.observe, ch, body or {}, tracker.get_full_response(),
+                principal=api_key_name or "", model=resolved_model, complete=False,
+            ))
         await _safe_exit(ctx)
         await _close_proxy_client(proxy_client)
         stream_resources_closed = True
@@ -6219,7 +6334,7 @@ async def _consume_stream(
         带进 cancellation 收尾路径。
         """
         return (
-            ch_proto == "openai-responses"
+            ch_proto in ("openai-responses", "gemini")
             and bool(getattr(tracker, "saw_stream_end", False))
         )
 
@@ -6290,7 +6405,7 @@ async def _consume_stream(
         finalize_policy.apply_success_health_effects(
             finalize_policy.success_plan(
                 cache_reasoning_replay=(
-                    getattr(ch, "protocol", "anthropic") == "openai-responses"
+                    getattr(ch, "protocol", "anthropic") in ("openai-responses", "gemini")
                     and hasattr(builder, "to_full_json")
                 )
             ),
@@ -6304,12 +6419,19 @@ async def _consume_stream(
         )
 
         upstream_protocol = getattr(ch, "protocol", "anthropic")
+        if upstream_protocol == "anthropic":
+            if cc_wire is not None:
+                await asyncio.to_thread(cc_isolation.observe, cc_wire, upstream_resp.headers,
+                                        builder.state.metadata, success=True)
+            from .anthropic import continuation as claude_continuation
+            await asyncio.to_thread(claude_continuation.observe, ch, body or {}, tracker.get_full_response(),
+                                    principal=api_key_name or "", model=resolved_model, complete=True)
         if upstream_protocol == "openai-chat" and hasattr(builder, "get_assistant"):
             _maybe_cache_deepseek_reasoning(ch, resolved_model, {
                 "model": resolved_model,
                 "choices": [{"message": builder.get_assistant()}],
             })
-        if upstream_protocol == "openai-responses" and hasattr(builder, "to_full_json"):
+        if upstream_protocol in ("openai-responses", "gemini") and hasattr(builder, "to_full_json"):
             try:
                 native_response_obj = builder.to_full_json(fallback_model=resolved_model)
                 compaction_owner.persist_observed_safe(
@@ -6317,7 +6439,7 @@ async def _consume_stream(
                 )
                 _maybe_cache_deepseek_reasoning(ch, resolved_model, native_response_obj)
                 _maybe_cache_codex_reasoning_replay(translator_ctx, native_response_obj)
-                if ingress_protocol == "responses":
+                if ingress_protocol == "responses" and upstream_protocol == "openai-responses":
                     _maybe_save_native_responses_store(
                         native_response_obj,
                         body=body,
@@ -6335,7 +6457,7 @@ async def _consume_stream(
         ch_proto = getattr(ch, "protocol", "anthropic")
         fp_write: Optional[str] = None
         if ingress_protocol == "anthropic":
-            if ch_proto in ("openai-chat", "openai-responses") and stream_translator is not None:
+            if ch_proto in ("openai-chat", "openai-responses", "gemini") and stream_translator is not None:
                 try:
                     assistant_msg = getattr(stream_translator, "get_downstream_anthropic_assistant")()
                 except Exception:
@@ -6361,7 +6483,7 @@ async def _consume_stream(
                 api_key_name or "", client_ip or "",
                 (body or {}).get("messages") or [], assistant_msg,
             )
-        elif ingress_protocol == "chat" and ch_proto == "openai-responses":
+        elif ingress_protocol == "chat" and ch_proto in ("openai-responses", "gemini"):
             # stream_r2c translator 累积的下游 chat assistant 形状
             try:
                 assistant_msg = (getattr(stream_translator, "get_downstream_chat_assistant")()
@@ -6382,7 +6504,7 @@ async def _consume_stream(
             fp_write = fingerprint.fingerprint_write_responses(
                 api_key_name or "", client_ip or "", cur_input, output_items,
             )
-        elif ingress_protocol == "responses" and ch_proto == "openai-responses":
+        elif ingress_protocol == "responses" and ch_proto in ("openai-responses", "gemini"):
             # builder 是 ResponsesSSEAssistantBuilder
             output_items = builder.get_output_items() if hasattr(builder, "get_output_items") else []
             cur_input = _responses_current_input_items(body or {})

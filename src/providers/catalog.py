@@ -397,8 +397,11 @@ PROVIDER_CATALOG: tuple[ProviderBrand, ...] = (
         _siliconflow("api-global", "API（国际）", "api.siliconflow.com"),
     )),
 
-    # 16. Google AI Studio：Gemini Developer API 官方 OpenAI 兼容层端点。
+    # 16. Google AI Studio：Gemini Developer API（原生 generateContent 与 OpenAI 兼容层）。
     ProviderBrand("google-ai-studio", "Google AI Studio", (
+        _preset("native", "Gemini API（原生 generateContent）", "https://generativelanguage.googleapis.com/v1beta/models", {
+            "gemini": "https://generativelanguage.googleapis.com/v1beta",
+        }, models_auth="x-goog-api-key", models_parser="gemini-models"),
         _preset("api", "Gemini API（OpenAI 兼容）", "https://generativelanguage.googleapis.com/v1beta/openai/models", {
             "openai-chat": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
         }),

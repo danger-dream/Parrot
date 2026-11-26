@@ -38,12 +38,13 @@ CORPUS_SKIP = pytest.mark.skipif(not BODY_FILES, reason=f"v280 fixtures not pres
 
 MAIN_BETAS = (
     "claude-code-20250219,interleaved-thinking-2025-05-14,"
-    "thinking-token-count-2026-05-13,context-management-2025-06-27,"
-    "prompt-caching-scope-2026-01-05,"
-    "mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,"
-    "effort-2025-11-24,"
-    "thinking-binding-controls-2026-08-01,cache-diagnosis-2026-04-07"
+    "context-management-2025-06-27,prompt-caching-scope-2026-01-05,"
+    "mid-conversation-tool-changes-2026-07-01,thinking-token-count-2026-05-13,"
+    "advanced-tool-use-2025-11-20,effort-2025-11-24,"
+    "thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,"
+    "cache-diagnosis-2026-04-07"
 )
+COMPAT_MAIN_BETAS = MAIN_BETAS.replace("thinking-display-updates-2026-08-18,", "")
 FABLE_BETAS = MAIN_BETAS.replace("mid-conversation-tool-changes", "per-turn-control-2026-07-01,mid-conversation-tool-changes").replace(
     "thinking-binding-controls-2026-08-01",
     "server-side-fallback-2026-06-01,fallback-credit-2026-06-01,"
@@ -54,8 +55,10 @@ HAIKU_MAIN_BETAS = (
     "interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,"
     "context-management-2025-06-27,prompt-caching-scope-2026-01-05,"
     "claude-code-20250219,advanced-tool-use-2025-11-20,"
-    "thinking-binding-controls-2026-08-01,cache-diagnosis-2026-04-07"
+    "thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,"
+    "cache-diagnosis-2026-04-07"
 )
+COMPAT_HAIKU_MAIN_BETAS = HAIKU_MAIN_BETAS.replace("thinking-display-updates-2026-08-18,", "")
 SIDE_BETAS = (
     "interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,"
     "context-management-2025-06-27,prompt-caching-scope-2026-01-05,"
@@ -106,12 +109,14 @@ def _fixture_billing(body: dict) -> str:
 
 
 def test_v282_constants_and_stainless_versions():
-    assert m.CC_VERSION == "2.1.321"
+    assert m.CC_VERSION == "2.1.331"
+    assert m.CC_ENTRYPOINT == "cli"
     assert m.FINGERPRINT_SALT == "59cf53e54c78"
     assert m.FINGERPRINT_INDICES == (4, 7, 20)
     assert m.CCH_SEED == 0x4D659218E32A3268
-    assert m.CLI_USER_AGENT == "claude-cli/2.1.321 (external, sdk-cli)"
-    assert m.INTERACTIVE_CLI_USER_AGENT == "claude-cli/2.1.321 (external, cli)"
+    assert m.CLI_USER_AGENT == "claude-cli/2.1.331 (external, cli)"
+    assert m.INTERACTIVE_CLI_USER_AGENT == "claude-cli/2.1.331 (external, cli)"
+    assert m.CLAUDE_CODE_USER_AGENT == "claude-code/2.1.331"
     assert m._STAINLESS_HEADERS["X-Stainless-Package-Version"] == "0.128.0"
     assert m._STAINLESS_HEADERS["X-Stainless-Runtime-Version"] == "v26.12.1"
 
@@ -162,7 +167,9 @@ def test_fingerprint_matches_all_v280_representative_bodies(monkeypatch):
         assert m.compute_fingerprint(body["messages"]) == expected, path.name
 
 
-def test_v321_captured_fingerprint_and_cch():
+def test_v321_captured_fingerprint_and_cch(monkeypatch):
+    # Historical v2.1.321 fixtures hash cc_version=2.1.321 in fingerprint material.
+    monkeypatch.setattr(m, "CC_VERSION", "2.1.321")
     root = Path(__file__).parent / "fixtures" / "cc321"
     files = [p for p in root.glob("*.json") if p.name != "manifest.json"]
     assert len(files) == 18
@@ -177,6 +184,7 @@ def test_v321_captured_fingerprint_and_cch():
 
 @CORPUS_SKIP
 def test_cch_matches_every_signed_v280_representative_body():
+    # v2.1.280 was the last release that dropped top-level fallbacks from the CCH view.
     signed = 0
     for path in BODY_FILES:
         body = json.loads(path.read_bytes())
@@ -184,7 +192,7 @@ def test_cch_matches_every_signed_v280_representative_body():
         if match is None:
             continue
         signed += 1
-        assert m.compute_cch(body) == match.group(1), path.name
+        assert m.compute_cch(body, legacy_drop_fallbacks=True) == match.group(1), path.name
     assert signed == 6
 
 
@@ -195,7 +203,7 @@ def test_fable_220k_fixture_is_signed_without_truncation():
     assert len(raw) > 220_000
     body = json.loads(raw)
     expected = re.search(r"cch=([0-9a-f]{5});", _fixture_billing(body)).group(1)
-    assert m.compute_cch(body) == expected
+    assert m.compute_cch(body, legacy_drop_fallbacks=True) == expected
 
 
 def _cch_matrix_base() -> dict:
@@ -244,7 +252,8 @@ def test_cch_v280_double_body_matrix(dynamic_cch):
     assert m.cch_hash_view(schema_model) != m.cch_hash_view(base)
 
     fallbacks = {**base, "fallbacks": "not-default"}
-    assert m.cch_hash_view(fallbacks) == m.cch_hash_view(base)
+    assert m.cch_hash_view(fallbacks) != m.cch_hash_view(base)
+    assert m.cch_hash_view(fallbacks, legacy_drop_fallbacks=True) == m.cch_hash_view(base, legacy_drop_fallbacks=True)
 
     tool_input_max = json.loads(json.dumps(base))
     tool_input_max["messages"][1]["content"][0]["input"]["max_tokens"] = 999
@@ -295,13 +304,13 @@ def test_fable_api_key_main_profile_and_wire_order(dynamic_cch):
     assert payload["model"] == "claude-fable-5.1"
     assert "fallbacks" not in payload
     assert payload["diagnostics"] == {"previous_message_id": None}
-    assert payload["thinking"] == {"type": "adaptive", "display": "omitted"}
+    assert payload["thinking"] == {"type": "adaptive", "display": "updates"}
     assert payload["context_management"] == {
         "edits": [{"type": "clear_thinking_20251015", "keep": "all"}],
     }
     assert payload["output_config"] == {"effort": "high"}
     assert payload["max_tokens"] == 64000
-    assert re.search(r"cc_prompt_id=[0-9a-f-]{36}; cc_turn_origin=sdk; cc_prompt_index=0; cc_turn_index=1;$", _billing(payload))
+    assert re.search(r"cc_prompt_id=[0-9a-f-]{36}; cc_turn_origin=human; cc_prompt_index=1; cc_turn_index=1;$", _billing(payload))
     assert request[m.PARROT_CC_PROMPT_ID_KEY] in _billing(payload)
 
 
@@ -353,10 +362,14 @@ def test_v282_default_profiles_without_network_experiments(dynamic_cch, model, e
         "fake", auth_scheme="api_key" if auth_mode == "api_key" else "bearer",
         auth_mode=auth_mode, model=model, payload=payload,
     )
+    if auth_mode == "compatible":
+        expected = expected.replace("thinking-display-updates-2026-08-18,", "")
     if model == "claude-fable-5.1" and auth_mode != "compatible":
         expected = expected.replace("mid-conversation-tool-changes", "per-turn-control-2026-07-01,mid-conversation-tool-changes")
     if auth_mode == "oauth":
         expected = expected.replace("claude-code-20250219", "claude-code-20250219," + m.OAUTH_BETA)
+        if model in {"claude-fable-5.1", "claude-opus-5"}:
+            expected = expected.replace("thinking-token-count-2026-05-13", m.TOOL_PROVENANCE_BETA + ",thinking-token-count-2026-05-13")
     assert headers["anthropic-beta"] == expected
     assert headers["x-claude-code-request-class"] == "main"
     assert "fallbacks" not in payload
@@ -377,6 +390,7 @@ def test_side_query_api_and_oauth_profiles(dynamic_cch):
     assert payload["output_config"]["format"]["type"] == "json_schema"
     assert all(field not in payload for field in ("fallbacks", "diagnostics"))
     assert "cc_prompt_id" not in _billing(payload)
+    assert "cc_turn_origin" not in _billing(payload)
 
     api_h = m.build_upstream_headers(
         "key", session_id=request[m.PARROT_CC_SESSION_ID_KEY],
@@ -384,7 +398,8 @@ def test_side_query_api_and_oauth_profiles(dynamic_cch):
         model="claude-haiku-4-5-20251001", payload=payload,
     )
     assert api_h["anthropic-beta"] == SIDE_BETAS
-    assert "x-claude-code-request-class" not in api_h
+    assert api_h["x-claude-code-request-class"] == "auxiliary"
+    assert "x-claude-code-prompt-id" not in api_h
 
     oauth_h = m.build_upstream_headers(
         "oat", session_id=request[m.PARROT_CC_SESSION_ID_KEY],
@@ -392,7 +407,8 @@ def test_side_query_api_and_oauth_profiles(dynamic_cch):
         model="claude-haiku-4-5-20251001", payload=payload,
     )
     assert oauth_h["anthropic-beta"] == OAUTH_SIDE_BETAS
-    assert "x-claude-code-request-class" not in oauth_h
+    assert oauth_h["x-claude-code-request-class"] == "auxiliary"
+    assert "x-claude-code-prompt-id" not in oauth_h
     assert oauth_h["Authorization"] == "Bearer oat"
     assert "x-api-key" not in oauth_h
 
@@ -427,7 +443,7 @@ def test_oauth_fable_main_uses_captured_v282_profile_and_betas(dynamic_cch):
     assert payload["output_config"] == {"effort": "low"}
 
     _, captured = _transform("claude-fable-5.1", auth_mode="oauth")
-    assert captured["thinking"] == {"type": "adaptive", "display": "omitted"}
+    assert captured["thinking"] == {"type": "adaptive", "display": "updates"}
     assert "fallbacks" not in captured
     assert captured["output_config"] == {"effort": "high"}
     assert captured["diagnostics"] == {"previous_message_id": None}
@@ -530,7 +546,7 @@ def test_without_downstream_billing_parrot_generates_its_own(dynamic_cch):
     payload, _ = m.transform_request(
         body, session_id=body[m.PARROT_CC_SESSION_ID_KEY], auth_mode="oauth",
     )
-    assert _billing(payload).startswith("x-anthropic-billing-header: cc_version=2.1.321.")
+    assert _billing(payload).startswith("x-anthropic-billing-header: cc_version=2.1.331.")
     assert "cch=00000" in _billing(payload)
     assert payload["messages"][0]["content"][0]["text"] == "stable instructions"
 
@@ -603,9 +619,9 @@ async def test_openai_ingress_bridge_reuses_cc_request_context(dynamic_cch):
     )
     wire = json.loads(request.body)
     metadata = json.loads(wire["metadata"]["user_id"])
-    assert request.headers["X-Claude-Code-Session-Id"] == context[m.PARROT_CC_SESSION_ID_KEY]
-    assert metadata["session_id"] == context[m.PARROT_CC_SESSION_ID_KEY]
-    assert context[m.PARROT_CC_PROMPT_ID_KEY] in _billing(wire)
+    wire_sid = request.headers['X-Claude-Code-Session-Id']
+    assert metadata['session_id'] == wire_sid != context[m.PARROT_CC_SESSION_ID_KEY]
+    assert request.headers['x-claude-code-prompt-id'] == m._billing_prompt_id(wire) != context[m.PARROT_CC_PROMPT_ID_KEY]
 
 
 class _JSONResponse:

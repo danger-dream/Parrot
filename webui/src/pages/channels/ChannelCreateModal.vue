@@ -98,7 +98,10 @@ const usePreset = computed(() => Boolean(preset.value && !customUrl.value))
 const protocolOptions = computed(() =>
   preset.value ? PROTOCOLS.filter((p) => preset.value!.protocols.some((x) => x.protocol === p.value)) : PROTOCOLS,
 )
-const protocolDesc = computed(() => PROTOCOLS.find((p) => p.value === protocol.value)?.desc || '')
+const protocolDesc = computed(() => {
+  const item = PROTOCOLS.find((p) => p.value === protocol.value)
+  return item ? `${item.label}：${item.desc}` : ''
+})
 const presetEndpoint = computed(() => preset.value?.protocols.find((p) => p.protocol === protocol.value)?.endpoint || '')
 
 function pickProvider(id: string): void {
@@ -265,7 +268,7 @@ async function save(): Promise<void> {
           <p class="st">协议</p>
           <Segmented
             :model-value="protocol"
-            :options="protocolOptions.map((p) => ({ value: p.value, label: p.short }))"
+            :options="protocolOptions.map((p) => ({ value: p.value, label: p.value === 'anthropic' ? 'Anthropic' : p.api }))"
             aria-label="协议"
             @update:model-value="setProtocol($event as Protocol)"
           />

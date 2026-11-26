@@ -2336,7 +2336,7 @@ def _outbound_service_tier(
         return value.strip().lower()
     if "service_tier" in obj and value is not None:
         return None
-    if protocol in {"anthropic", "openai-chat", "openai-responses"}:
+    if protocol in {"anthropic", "openai-chat", "openai-responses", "gemini"}:
         return "default"
     return None
 
@@ -6834,7 +6834,7 @@ def cleanup_stale_pending(timeout_seconds: int = 1800) -> int:
 # 归类会缺失（它们也确实没真正产生流量），因此家族聚合的 total 会比不过滤时略小。
 _FAMILY_UPSTREAM: dict[str, tuple[str, ...]] = {
     "anthropic": ("anthropic",),
-    "openai":    ("openai-chat", "openai-responses"),
+    "openai":    ("openai-chat", "openai-responses", "gemini"),
 }
 
 

@@ -8,7 +8,7 @@ import uuid
 
 import pytest
 
-from src import oauth_model_discovery as discovery
+from src import oauth_model_discovery as discovery, state_db
 from src.channel.oauth_channel import OAuthChannel
 from src.tests.test_cc_model_profiles import channel, decoded, fake_credentials
 from src.transform import cc_mimicry as cc
@@ -29,9 +29,19 @@ async def test_captured_body_is_resigned_after_final_channel_rewrite(auth, name)
     assert source == original
     source_billing = cc._generated_billing_block(source)["text"]
     wire_billing = cc._generated_billing_block(wire)["text"]
-    assert re.sub(r"cch=[0-9a-f]{5}", "cch=00000", wire_billing) == re.sub(r"cch=[0-9a-f]{5}", "cch=00000", source_billing)
+    # Version/fingerprint/entrypoint stay native; only attribution is rebound.
+    pattern = r"\s*(?:cch|cc_prompt_id|cc_prompt_index|cc_turn_index|cc_prev_req)=[^;]*;"
+    assert re.sub(pattern, "", wire_billing) == re.sub(pattern, "", source_billing)
+    assert cc._billing_prompt_id(wire) != cc._billing_prompt_id(source)
+    version = re.search(r"cc_version=(\d+\.\d+\.\d+)", source_billing)[1]
+    entry = re.search(r"cc_entrypoint=([^;]+)", source_billing)[1]
+    assert req.headers["User-Agent"] == f"claude-cli/{version} (external, {entry})"
     assert req.headers["x-claude-code-prompt-id"] == cc._billing_prompt_id(wire)
     assert cc.MID_CONVERSATION_SYSTEM_BETA not in req.headers["anthropic-beta"]
+    # Native CC keeps its original SDK/CLI identity, not a guessed newer one.
+    assert wire["system"][1:] == source["system"][1:]
+    assert len(wire["system"]) == len(source["system"])
+    assert len(wire["messages"]) == len(source["messages"])
 
 
 @pytest.mark.asyncio
@@ -51,8 +61,9 @@ async def test_model_default_and_explicit_contract(auth, model, effort):
     assert wire["model"] == model
     assert wire["output_config"] == {"effort": effort}
     assert wire["max_tokens"] == (64000 if model in {"claude-opus-4-7", "claude-fable-5-1"} else 128000)
-    assert wire["thinking"]["display"] == "omitted"
-    assert cc.THINKING_DISPLAY_UPDATES_BETA not in req.headers["anthropic-beta"]
+    expected_display = "updates" if auth in {"api_key", "oauth"} else "omitted"
+    assert wire["thinking"]["display"] == expected_display
+    assert (cc.THINKING_DISPLAY_UPDATES_BETA in req.headers["anthropic-beta"]) is (auth in {"api_key", "oauth"})
     explicit = {"max_tokens": 2048, "thinking": {"type": "adaptive", "display": "updates"}, "output_config": {"effort": "high"}}
     req = await ch.build_upstream_request({**base, **explicit}, model)
     wire = decoded(req)
@@ -114,6 +125,7 @@ async def test_aliases_across_add_remove_reorder_and_protocol_fields(auth):
 
 @pytest.mark.asyncio
 async def test_concurrent_retry_identity_history_indices_and_diagnostics():
+    state_db.init()
     model = "claude-fable-5-2"
     ch = channel("oauth", model)
     first = {cc.PARROT_CC_SESSION_ID_KEY: str(uuid.uuid4()), "messages": [{"role": "user", "content": "one"}]}
@@ -124,18 +136,21 @@ async def test_concurrent_retry_identity_history_indices_and_diagnostics():
     ids = [r.headers["x-claude-code-prompt-id"] for r in reqs]
     assert ids[0] == ids[1] == ids[3]
     assert len({ids[0], ids[2], ids[4]}) == 3
-    for i, req in enumerate(reqs):
+    counters = []
+    for req in reqs:
         wire = decoded(req)
-        assert req.headers["x-claude-code-prompt-id"] == cc._billing_prompt_id(wire)
-        billing = cc._generated_billing_block(wire)["text"]
-        assert f"cc_turn_index={2 if i == 2 else 1};" in billing
-        assert "cc_prompt_index=0;" in billing
-    assert decoded(reqs[1])["diagnostics"]["previous_message_id"] == "msg_one"
-    assert decoded(reqs[2])["diagnostics"]["previous_message_id"] == "msg_two"
+        assert req.headers['x-claude-code-prompt-id'] == cc._billing_prompt_id(wire)
+        counters.append(tuple(map(int, re.findall(r'cc_(?:prompt|turn)_index=(\d+);', cc._generated_billing_block(wire)['text']))))
+    assert counters[0] == counters[3] and counters[4] == (1, 1)
+    assert counters[0][0] == counters[1][0]
+    assert {counters[0][0], counters[2][0]} == {1, 2}
+    assert {turn for _, turn in counters[:3]} == {1, 2, 3}
+    assert 'diagnostics' not in decoded(reqs[1])
+    assert 'diagnostics' not in decoded(reqs[2])
     assert decoded(reqs[4])["diagnostics"]["previous_message_id"] is None
     assert cc._sdk_turn_position([{"role": "assistant", "content": "truncated"}, *first["messages"]]) is None
     explicit = await ch.build_upstream_request({**second, "diagnostics": {"previous_message_id": "msg_explicit"}}, model)
-    assert decoded(explicit)["diagnostics"]["previous_message_id"] == "msg_explicit"
+    assert 'diagnostics' not in decoded(explicit)
 
 
 @pytest.mark.asyncio
@@ -152,7 +167,7 @@ async def test_supplied_tool_context_maps_without_inventing_execution():
     assert req.headers["x-claude-code-prev-tool-durations"] == alias + "=123"
     cc.capture_cc_headers(body, {})  # no trusted ingress context, clear private claims
     req = await ch.build_upstream_request(body, "claude-fable-5-2")
-    assert "x-claude-code-sandy-plover" not in req.headers
+    assert req.headers["x-claude-code-sandy-plover"] == "[]"
     assert "x-claude-code-prev-tool-durations" not in req.headers
 
 
@@ -165,7 +180,7 @@ def test_discovery_identity_directory_routes_and_no_profile_authorization(monkey
         calls.append((url, kwargs)); return Response()
     monkeypatch.setattr(discovery.network, "get_sync", get)
     result = discovery.discover_claude({"access_token": "synthetic"})
-    assert calls[0][1]["headers"]["user-agent"] == cc.CLI_USER_AGENT
+    assert calls[0][1]["headers"]["user-agent"] == cc.CLAUDE_CODE_USER_AGENT
     assert result.client_version == cc.CC_VERSION
     empty = OAuthChannel({"email": "local@test.invalid", "models": []})
     assert empty.supports_model("claude-fable-5-2") is None
@@ -187,12 +202,12 @@ async def test_downstream_without_cch_and_disabled_identity(monkeypatch, mode):
         "messages": [{"role": "user", "content": "hello"}],
     }, "claude-fable-5-2")
     wire = json.loads(req.body)
-    assert req.headers["x-claude-code-prompt-id"] == pid
+    assert req.headers["x-claude-code-prompt-id"] == cc._billing_prompt_id(wire) != pid
     assert "cc_turn_origin=human;" in wire["system"][0]["text"]
     if mode == "dynamic":
         assert re.search(r"cch=([0-9a-f]{5})", wire["system"][0]["text"])[1] == cc.compute_cch(wire)
     else:
-        assert wire["system"][0]["text"] == billing
+        assert 'cch=' not in wire['system'][0]['text']
 
 
 @pytest.mark.asyncio
@@ -263,6 +278,7 @@ def test_context_derivation_ignores_mixed_tool_continuation_and_cache_hints(vari
 @pytest.mark.parametrize("auth", ["api_key", "oauth"])
 @pytest.mark.parametrize("variant", ["none", "message", "5m", "1h", "moved"])
 async def test_channel_mixed_tool_continuation_cache_hints_and_second_prompt(auth, variant):
+    state_db.init()
     model = "claude-fable-5-2"
     sid = str(uuid.uuid4())
     plain, _ = _identity_boundary_history("none")
@@ -277,10 +293,12 @@ async def test_channel_mixed_tool_continuation_cache_hints_and_second_prompt(aut
     requests = [await ch.build_upstream_request(body, model) for body in bodies]
     ids = [req.headers["x-claude-code-prompt-id"] for req in requests]
     assert ids[0] == ids[1] and ids[2] != ids[1]
-    for req, turn in zip(requests, [1, 1, 2]):
+    for turn, (req, prompt_index) in enumerate(zip(requests, [1, 1, 2]), 1):
         wire = decoded(req)
         assert cc._billing_prompt_id(wire) == req.headers["x-claude-code-prompt-id"]
-        assert f"cc_turn_index={turn};" in cc._generated_billing_block(wire)["text"]
+        billing = cc._generated_billing_block(wire)['text']
+        assert f"cc_turn_index={turn};" in billing
+        assert f"cc_prompt_index={prompt_index};" in billing
     assert bodies == before
 
 
@@ -314,6 +332,6 @@ async def test_diagnostics_excludes_exact_synthetic_model_and_flagged_records(ex
     ]}
     assert cc._history_previous_message_id(body) == "msg_real"
     req = await channel("oauth", "claude-fable-5-2").build_upstream_request(body, "claude-fable-5-2")
-    assert decoded(req)["diagnostics"]["previous_message_id"] == "msg_real"
+    assert 'diagnostics' not in decoded(req)  # neither raw history candidate was observed upstream
     body["messages"][2] = {"role": "assistant", "id": "msg_provider", "model": "synthetic-virtual-compatible-model", "content": "real provider reply"}
     assert cc._history_previous_message_id(body) == "msg_provider"

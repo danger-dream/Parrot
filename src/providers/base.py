@@ -17,6 +17,7 @@ from .capabilities import (
     ANTIGRAVITY_OAUTH_CAPABILITIES,
     CC_MIMICRY_CAPABILITIES,
     CURSOR_OAUTH_CAPABILITIES,
+    GEMINI_API_CAPABILITIES,
     OPENAI_API_CAPABILITIES,
     OPENAI_CODEX_CAPABILITIES,
     XAI_OAUTH_CAPABILITIES,
@@ -25,7 +26,7 @@ from .capabilities import (
     ZHIPU_OAUTH_CAPABILITIES,
     ProviderCapabilities,
 )
-from . import antigravity_codec
+from . import antigravity_codec, gemini_codec
 
 
 class RestorableChannel(Protocol):
@@ -177,3 +178,21 @@ class AntigravityOAuthAdapter(ProviderAdapter):
         if converter is None or converter.closed:
             return b""
         return antigravity_codec.restore_antigravity_bytes(b"", converter=converter, flush=True)
+
+
+class GeminiApiAdapter(ProviderAdapter):
+    name = "gemini-api"
+    capabilities = GEMINI_API_CAPABILITIES
+
+    async def restore_response_bytes(self, chunk: bytes, ctx: ProviderAttemptContext) -> bytes:
+        translator_ctx = ctx.translator_ctx if ctx is not None else None
+        converter = None
+        if isinstance(translator_ctx, dict):
+            converter = translator_ctx.get("gemini_stream")
+        return gemini_codec.restore_gemini_bytes(chunk, converter=converter)
+
+    async def finish_response_bytes(self, ctx: ProviderAttemptContext) -> bytes:
+        converter = (ctx.translator_ctx or {}).get("gemini_stream")
+        if converter is None or converter.closed:
+            return b""
+        return gemini_codec.restore_gemini_bytes(b"", converter=converter, flush=True)
