@@ -666,12 +666,14 @@ def _route_connect_timeout() -> float:
 
 
 async def _routed_request(method, url, *, headers, json, data, timeout,
-                          proxy_purpose, proxy_channel, proxy_model, proxy_provider):
+                          proxy_purpose, proxy_channel, proxy_model, proxy_provider, single_attempt=False):
     chain = network._configured_proxy_chain_or_none(
         proxy_purpose=proxy_purpose, proxy_channel=proxy_channel,
         proxy_model=proxy_model, proxy_provider=proxy_provider,
     )
     routes = chain if chain is not None else [("legacy", None)]
+    if single_attempt:
+        routes = routes[:1]
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     route_connect = _route_connect_timeout()
@@ -723,7 +725,8 @@ async def _routed_request(method, url, *, headers, json, data, timeout,
 
 def request_sync(method: str, url: str, *, headers=None, json=None, data=None,
                  timeout: float = 30.0, proxy_purpose: str = "", proxy_channel: str = "",
-                 proxy_model: str = "", proxy_provider: str = "antigravity") -> httpx.Response:
+                 proxy_model: str = "", proxy_provider: str = "antigravity",
+                 single_attempt: bool = False) -> httpx.Response:
     """Provider-scoped sync helper; caller selects enabled/profile, never global network replacement.
 
     Uses the exact existing network proxy-chain selector (including oauth channel
@@ -740,7 +743,7 @@ def request_sync(method: str, url: str, *, headers=None, json=None, data=None,
         return asyncio.run(asyncio.wait_for(_routed_request(
             method, url, headers=headers, json=json, data=data, timeout=float(timeout),
             proxy_purpose=proxy_purpose, proxy_channel=proxy_channel,
-            proxy_model=proxy_model, proxy_provider=proxy_provider,
+            proxy_model=proxy_model, proxy_provider=proxy_provider, single_attempt=single_attempt,
         ), timeout=float(timeout)))
     except TimeoutError as exc:
         failure = httpx.TimeoutException("LS control-plane request total timeout")

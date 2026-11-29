@@ -294,3 +294,7 @@ reorderErrorRules
 updateErrorRulePreset
 testErrorRules
 getRecentUpstreamErrors
+getOAuthAntigravityAccount
+refreshOAuthAntigravityStatus
+planOAuthAntigravityReset
+executeOAuthAntigravityReset

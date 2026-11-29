@@ -931,6 +931,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/management/v1/oauth/accounts/{accountId}/antigravity": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** View */
+        get: operations["getOAuthAntigravityAccount"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/management/v1/oauth/accounts/{accountId}/antigravity/actions/refresh-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Refresh */
+        post: operations["refreshOAuthAntigravityStatus"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/management/v1/oauth/accounts/{accountId}/antigravity/reset/plans": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Plan */
+        post: operations["planOAuthAntigravityReset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/management/v1/oauth/accounts/{accountId}/antigravity/reset/execute": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Execute */
+        post: operations["executeOAuthAntigravityReset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/management/v1/channels": {
         parameters: {
             query?: never;
@@ -4041,6 +4109,142 @@ export interface components {
             /** Ttlminutes */
             ttlMinutes?: number | null;
         };
+        /** AntigravityActionData */
+        AntigravityActionData: {
+            /** Requestid */
+            requestId: string;
+            /** Resetid */
+            resetId: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "succeeded" | "rejected" | "uncertain";
+            /** Reason */
+            reason?: ("missingToken" | "invalidResponse" | "timeout" | "network" | "validationRequired" | "unauthorized" | "forbidden" | "rateLimited" | "serverError" | "httpError") | ("identityChanged" | "newerQuotaState" | "cacheWriteFailed" | "catalogRefreshFailed" | "recoveryFailed") | null;
+            /**
+             * Startedat
+             * Format: date-time
+             */
+            startedAt: string;
+            /** Finishedat */
+            finishedAt?: string | null;
+            /**
+             * Quotaupdate
+             * @enum {string}
+             */
+            quotaUpdate: "notAttempted" | "updated" | "unknown";
+            /**
+             * Catalogupdate
+             * @enum {string}
+             */
+            catalogUpdate: "notAttempted" | "updated" | "unknown";
+            /**
+             * Recovery
+             * @enum {string}
+             */
+            recovery: "notAttempted" | "evaluated" | "unknown";
+        };
+        /** AntigravityExecuteRequest */
+        AntigravityExecuteRequest: {
+            /**
+             * Plantoken
+             * Format: password
+             */
+            planToken: string;
+        };
+        /** AntigravityModelAvailabilityData */
+        AntigravityModelAvailabilityData: {
+            /** State */
+            state?: string | number | null;
+            /** Explanation */
+            explanation?: string | null;
+        };
+        /** AntigravityPlanData */
+        AntigravityPlanData: {
+            /** Accountid */
+            accountId: string;
+            /** Available */
+            available: boolean;
+            /** Reason */
+            reason?: ("stale" | "invalid" | "accountPaused" | "projectMissing" | "projectMismatch" | "ineligible" | "expiryUnknown" | "expired" | "countExhausted" | "pending" | "uncertain" | "awaitingFreshCount") | ("queryFailed" | "notSent" | "notFound") | null;
+            /** Plantoken */
+            planToken?: string | null;
+            /** Expiresat */
+            expiresAt?: string | null;
+            reset?: components["schemas"]["AntigravityResetData"] | null;
+        };
+        /** AntigravityPlanRequest */
+        AntigravityPlanRequest: {
+            /** Resetid */
+            resetId: string;
+        };
+        /** AntigravityResetData */
+        AntigravityResetData: {
+            /** Resetid */
+            resetId: string;
+            /** Displaylabel */
+            displayLabel?: string | null;
+            /** Expiretime */
+            expireTime?: string | null;
+            /** Claimable */
+            claimable?: boolean | null;
+            /** Ineligiblereason */
+            ineligibleReason?: string | number | null;
+            /** Remainingcount */
+            remainingCount?: number | null;
+            /** Bucketids */
+            bucketIds: string[];
+            /** Scopelabels */
+            scopeLabels: string[];
+            /**
+             * Unknownscopecount
+             * @default 0
+             */
+            unknownScopeCount: number;
+            /** Canplan */
+            canPlan: boolean;
+            /** Blockedreason */
+            blockedReason?: ("stale" | "invalid" | "accountPaused" | "projectMissing" | "projectMismatch" | "ineligible" | "expiryUnknown" | "expired" | "countExhausted" | "pending" | "uncertain" | "awaitingFreshCount") | null;
+        };
+        /** AntigravitySnapshotData */
+        AntigravitySnapshotData: {
+            /**
+             * Fetchedat
+             * Format: date-time
+             */
+            fetchedAt: string;
+            /** Stale */
+            stale: boolean;
+            /**
+             * Bankedresetsstate
+             * @enum {string}
+             */
+            bankedResetsState: "notSent" | "empty" | "present" | "invalid";
+            /** Bankedresets */
+            bankedResets?: components["schemas"]["AntigravityResetData"][] | null;
+            /** Modelavailabilities */
+            modelAvailabilities?: {
+                [key: string]: components["schemas"]["AntigravityModelAvailabilityData"];
+            } | null;
+        };
+        /** AntigravityViewData */
+        AntigravityViewData: {
+            /** Accountid */
+            accountId: string;
+            /**
+             * Querystatus
+             * @enum {string}
+             */
+            queryStatus: "notQueried" | "success" | "failed";
+            /** Queriedat */
+            queriedAt?: string | null;
+            /** Queryerror */
+            queryError?: ("missingToken" | "invalidResponse" | "timeout" | "network" | "validationRequired" | "unauthorized" | "forbidden" | "rateLimited" | "serverError" | "httpError") | null;
+            snapshot?: components["schemas"]["AntigravitySnapshotData"] | null;
+            /** Actions */
+            actions: components["schemas"]["AntigravityActionData"][];
+        };
         /** ApiKeyConcurrencyRowData */
         ApiKeyConcurrencyRowData: {
             /** Keyname */
@@ -5523,6 +5727,21 @@ export interface components {
         /** DataEnvelope[AffinitySettingsData] */
         DataEnvelope_AffinitySettingsData_: {
             data: components["schemas"]["AffinitySettingsData"];
+            meta: components["schemas"]["ResponseMeta"];
+        };
+        /** DataEnvelope[AntigravityActionData] */
+        DataEnvelope_AntigravityActionData_: {
+            data: components["schemas"]["AntigravityActionData"];
+            meta: components["schemas"]["ResponseMeta"];
+        };
+        /** DataEnvelope[AntigravityPlanData] */
+        DataEnvelope_AntigravityPlanData_: {
+            data: components["schemas"]["AntigravityPlanData"];
+            meta: components["schemas"]["ResponseMeta"];
+        };
+        /** DataEnvelope[AntigravityViewData] */
+        DataEnvelope_AntigravityViewData_: {
+            data: components["schemas"]["AntigravityViewData"];
             meta: components["schemas"]["ResponseMeta"];
         };
         /** DataEnvelope[ApiKeyConcurrencySettingsData] */
@@ -19070,6 +19289,398 @@ export interface operations {
                 };
             };
             /** @description Management API error: VALIDATION_FAILED */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: UPSTREAM_ERROR */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: SERVICE_NOT_READY */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: UPSTREAM_TIMEOUT */
+            504: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getOAuthAntigravityAccount: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                accountId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "data": {
+                     *         "accountId": "antigravity:fixture@example.invalid:project",
+                     *         "queryStatus": "notQueried",
+                     *         "actions": []
+                     *       },
+                     *       "meta": {
+                     *         "requestId": "request-example"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DataEnvelope_AntigravityViewData_"];
+                };
+            };
+            /** @description Management API error: SESSION_REQUIRED, SESSION_EXPIRED */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: ORIGIN_DENIED, CAPABILITY_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: RESOURCE_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: REVISION_CONFLICT */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: VALIDATION_FAILED, UNSUPPORTED_VALUE */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: SERVICE_NOT_READY */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    refreshOAuthAntigravityStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                accountId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "data": {
+                     *         "accountId": "antigravity:fixture@example.invalid:project",
+                     *         "queryStatus": "notQueried",
+                     *         "actions": []
+                     *       },
+                     *       "meta": {
+                     *         "requestId": "request-example"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DataEnvelope_AntigravityViewData_"];
+                };
+            };
+            /** @description Management API error: SESSION_REQUIRED, SESSION_EXPIRED */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: ORIGIN_DENIED, CAPABILITY_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: RESOURCE_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: REVISION_CONFLICT */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: VALIDATION_FAILED, UNSUPPORTED_VALUE */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: SERVICE_NOT_READY */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    planOAuthAntigravityReset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                accountId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AntigravityPlanRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "data": {
+                     *         "accountId": "antigravity:fixture@example.invalid:project",
+                     *         "available": false,
+                     *         "reason": "notSent"
+                     *       },
+                     *       "meta": {
+                     *         "requestId": "request-example"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DataEnvelope_AntigravityPlanData_"];
+                };
+            };
+            /** @description Management API error: SESSION_REQUIRED, SESSION_EXPIRED */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: ORIGIN_DENIED, CAPABILITY_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: RESOURCE_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: REVISION_CONFLICT */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: VALIDATION_FAILED, UNSUPPORTED_VALUE */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: SERVICE_NOT_READY */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    executeOAuthAntigravityReset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                accountId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AntigravityExecuteRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "data": {
+                     *         "requestId": "example-request",
+                     *         "resetId": "example-reset",
+                     *         "status": "uncertain",
+                     *         "reason": "timeout",
+                     *         "startedAt": "2026-01-02T03:04:05Z",
+                     *         "quotaUpdate": "notAttempted",
+                     *         "catalogUpdate": "notAttempted",
+                     *         "recovery": "notAttempted"
+                     *       },
+                     *       "meta": {
+                     *         "requestId": "request-example"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DataEnvelope_AntigravityActionData_"];
+                };
+            };
+            /** @description Management API error: INVALID_OPERATION_STATE */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: SESSION_REQUIRED, SESSION_EXPIRED */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: ORIGIN_DENIED, CAPABILITY_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: RESOURCE_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: REVISION_CONFLICT */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: VALIDATION_FAILED, UNSUPPORTED_VALUE */
             422: {
                 headers: {
                     [name: string]: unknown;

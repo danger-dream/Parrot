@@ -12,6 +12,11 @@ FIXTURES = Path(__file__).parent / "fixtures"
 TG_MANIFEST = FIXTURES / "tg_contract/v0.31.13/manifest.jsonl"
 CROSSWALK = FIXTURES / "management_api/tg-capability-crosswalk.tsv"
 PRODUCTION_OPERATIONS = FIXTURES / "management_api/production-operation-ids.txt"
+# Deliberately management-only; do not fabricate a Telegram entry in the frozen manifest.
+ANTIGRAVITY_MANAGEMENT_ONLY = {
+    "getOAuthAntigravityAccount", "refreshOAuthAntigravityStatus",
+    "planOAuthAntigravityReset", "executeOAuthAntigravityReset",
+}
 
 
 def _management_operation_ids() -> set[str]:
@@ -61,8 +66,9 @@ def test_all_53_tg_capabilities_map_to_the_complete_production_api_surface():
         PRODUCTION_OPERATIONS.read_text(encoding="utf-8").splitlines()
     )
     actual_operations = _management_operation_ids()
-    assert len(mapped_operations) == len(expected_operations) == len(actual_operations) == 296
-    assert mapped_operations == expected_operations == actual_operations
+    assert len(mapped_operations) == 296
+    assert not (mapped_operations & ANTIGRAVITY_MANAGEMENT_ONLY)
+    assert mapped_operations | ANTIGRAVITY_MANAGEMENT_ONLY == expected_operations == actual_operations
 
 
 def test_model_center_and_image_operations_have_explicit_capability_owners():

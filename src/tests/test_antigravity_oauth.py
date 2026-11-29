@@ -330,9 +330,16 @@ def test_responses_to_gemini_multiturn_and_tools(m):
     assert gemini["generationConfig"]["maxOutputTokens"] == 128
 
 
-def test_envelope_and_claude_tool_mode(m):
+@pytest.mark.parametrize("safety_key", [None, "safetySettings", "safety_settings"])
+def test_envelope_and_claude_tool_mode(m, safety_key):
     codec = m["codec"]
-    gemini = {"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "generationConfig": {"maxOutputTokens": 99}}
+    contents = [{"role": "user", "parts": [{"text": "hi"}]}]
+    # Removing the injected defaults does not enable passing caller safety
+    # overrides through the existing Cloud Code wrapper.
+    safety = {safety_key: [{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_LOW_AND_ABOVE"}]} if safety_key else {}
+    gemini = {
+        "contents": contents, "generationConfig": {"maxOutputTokens": 99, "temperature": 0.2}, **safety,
+    }
     env = codec.wrap_cloud_code(gemini, model="gemini-3.7-flash-high", project_id="proj-x")
     assert env["project"] == "proj-x"
     assert env["model"] == "gemini-3.7-flash-high"
@@ -340,26 +347,21 @@ def test_envelope_and_claude_tool_mode(m):
     assert env["requestType"] == "agent"
     assert env["requestId"].startswith("agent-")
     assert env["request"]["sessionId"].startswith("-")
-    assert "maxOutputTokens" not in (env["request"].get("generationConfig") or {})
-    assert env["request"]["safetySettings"] == [
-        {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF"},
-        {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "OFF"},
-        {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "OFF"},
-        {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "OFF"},
-        {"category": "HARM_CATEGORY_CIVIC_INTEGRITY", "threshold": "OFF"},
-    ]
+    assert env["request"]["contents"] == contents
+    assert env["request"]["generationConfig"] == {"temperature": 0.2}
+    assert not ({"safetySettings", "safety_settings"} & env["request"].keys())
 
     image = codec.wrap_cloud_code(gemini, model="gemini-3.1-flash-image", project_id="proj-x")
-    assert "safetySettings" not in image["request"]
+    assert not ({"safetySettings", "safety_settings"} & image["request"].keys())
     assert image["requestType"] == "image_gen"
     assert image["requestId"].startswith("image_gen/")
 
     claude = codec.wrap_cloud_code(
-        {"contents": [{"role": "user", "parts": [{"text": "hi"}]}], "tools": [{"functionDeclarations": [{"name": "x"}]}]},
+        {"contents": contents, "tools": [{"functionDeclarations": [{"name": "x"}]}], **safety},
         model="claude-sonnet-4-6",
         project_id="proj-x",
     )
-    assert "safetySettings" not in claude["request"]
+    assert not ({"safetySettings", "safety_settings"} & claude["request"].keys())
     assert claude["request"]["toolConfig"]["functionCallingConfig"]["mode"] == "VALIDATED"
 
     gpt_oss = codec.wrap_cloud_code(gemini, model="gpt-oss-120b-medium", project_id="proj-x")
@@ -599,12 +601,12 @@ def test_anthropic_thinking_maps_to_gemini_thinking_level(m):
     ch = m["AntigravityOAuthChannel"](om.get_account("antigravity:think@gmail.com:proj-think"))
     import asyncio
     low = asyncio.run(ch.build_upstream_request(thinking_body, "gemini-3-flash", ingress_protocol="anthropic"))
-    assert json.loads(low.body)["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "low"
+    assert json.loads(low.body)["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "LOW"
     high = asyncio.run(ch.build_upstream_request({
         **thinking_body,
         "thinking": {"type": "enabled", "budget_tokens": 20000},
     }, "gemini-3-flash", ingress_protocol="anthropic"))
-    assert json.loads(high.body)["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "high"
+    assert json.loads(high.body)["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "HIGH"
 
     claude = asyncio.run(ch.build_upstream_request({
         "model": "claude-sonnet-4-6",

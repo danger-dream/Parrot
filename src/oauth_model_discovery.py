@@ -450,7 +450,25 @@ def _antigravity_is_text(record: dict, image_model_ids: set[str], *, include_dis
     return True
 
 
-def discover_antigravity(account: dict, *, timeout: float = _TIMEOUT, proxy_channel: str = "") -> DiscoveryResult:
+def _retain_other_ag_sources(account: dict, base: str, models: dict, images: dict) -> None:
+    """An exact refresh replaces active-route evidence, not other route metadata."""
+    previous = account.get("account_model_catalog") or {}
+    for record in previous.get("models") or []:
+        if not isinstance(record, dict) or not record.get("id"):
+            continue
+        sources = [s for s in (record.get("antigravitySources") or [])
+                   if isinstance(s, dict) and s.get("baseUrl") and s["baseUrl"] != base]
+        if sources:
+            row = models.setdefault(record["id"], dict(record, antigravitySources=[]))
+            row["antigravitySources"] = [*sources, *row["antigravitySources"]]
+    for model, records in (previous.get("antigravityImageQuotaSources") or {}).items():
+        sources = [s for s in records if isinstance(s, dict) and s.get("baseUrl") and s["baseUrl"] != base]
+        if sources:
+            images[model] = [*sources, *images.get(model, [])]
+
+
+def discover_antigravity(account: dict, *, timeout: float = _TIMEOUT, proxy_channel: str = "",
+                         exact_base_url: str | None = None) -> DiscoveryResult:
     deadline = _Deadline(timeout)
     token = str(account.get("access_token") or "")
     project_id = str(account.get("project_id") or account.get("projectId") or "")
@@ -469,10 +487,13 @@ def discover_antigravity(account: dict, *, timeout: float = _TIMEOUT, proxy_chan
     merged: dict[str, dict[str, Any]] = {}
     last_error: Exception | None = None
     from .antigravity.quota import normalize_quota_info
-    active_base = antigravity_provider.effective_request_base_url(account)
+    active_base = exact_base_url or antigravity_provider.effective_request_base_url(account)
     endpoints = [("prod", antigravity_provider.api_base_url().rstrip("/")),
                  ("daily", antigravity_provider.daily_api_base_url().rstrip("/"))]
-    if active_base not in {base for _, base in endpoints}:
+    if exact_base_url is not None:
+        name = next((name for name, base in endpoints if base == exact_base_url), "custom")
+        endpoints = [(name, exact_base_url)]
+    elif active_base not in {base for _, base in endpoints}:
         endpoints = [("custom", active_base)]
     active_models: set[str] | None = None
     active_error: Exception | None = None
@@ -552,6 +573,8 @@ def discover_antigravity(account: dict, *, timeout: float = _TIMEOUT, proxy_chan
             if base == active_base:
                 active_error = exc
     if active_models is not None:
+        if exact_base_url is not None:
+            _retain_other_ag_sources(account, exact_base_url, merged, image_sources)
         for model_id, record in merged.items():
             record["antigravityAvailability"] = (
                 "generation" if model_id in active_models else

@@ -312,6 +312,7 @@ def provider_usage_save_error(account_id:str,adapter_id:str,error:str,retry_afte
 def provider_usage_delete(account_id:str)->None:_mut("api_provider_usage_cache",lambda d:d.pop(account_id,None))
 
 _QUOTA_COLUMNS = ("account_key","email","fetched_at","last_passive_update_at","five_hour_util","five_hour_reset","seven_day_util","seven_day_reset","thirty_day_util","thirty_day_reset","sonnet_util","sonnet_reset","opus_util","opus_reset","fable_util","fable_reset","extra_used","extra_limit","extra_util","raw_data","codex_primary_used_pct","codex_primary_reset_sec","codex_primary_reset_at","codex_primary_window_min","codex_secondary_used_pct","codex_secondary_reset_sec","codex_secondary_reset_at","codex_secondary_window_min","codex_primary_over_secondary_pct","codex_window_observations","codex_rate_limits","codex_credits_has_credits","codex_credits_unlimited","codex_credits_balance","codex_rate_limit_reached_type","codex_active_observed_at","codex_credits_observed_at","codex_rate_limit_reached_at","codex_usage_failed_at","codex_wham_reached_type","codex_wham_reached_at","codex_wham_gate_retired","claude_window_observations")
+_QUOTA_COLUMNS += ("antigravity_summary",)
 def _quota_defaults(row:dict[str,Any])->dict[str,Any]:return {column:row.get(column) for column in _QUOTA_COLUMNS}
 
 def _quota_display_email(account_key:str)->str:
@@ -404,10 +405,42 @@ def quota_retire_openai_wham_gate(account_key: str, expected: dict) -> bool:
     return bool(_quota_write(account_key, op))
 
 
-def quota_save(account_key:str,data:dict[str,Any],*,email:str|None=None,expected_state_key:str|None=None)->None:
+def quota_antigravity_summary(account_key: str) -> dict | None:
+    # No email fallback: another project/account cannot supply a reset observation.
+    return (_get("oauth_quota_cache", account_key) or {}).get("antigravity_summary")
+
+
+def _merge_antigravity_summary(row: dict, observed: dict, *, replaces_usage: bool = False) -> bool:
+    previous = row.get("antigravity_summary") or {}
+    if previous.get("started_ns", 0) > observed["started_ns"]:
+        return False
+    value = dict(observed)
+    value["usage_scope"] = value["scope"] if replaces_usage else previous.get("usage_scope")
+    if not value.get("snapshot") and previous.get("scope") == value["scope"]:
+        value["snapshot"] = previous.get("snapshot")
+    row["antigravity_summary"] = value
+    return True
+
+
+def quota_save_antigravity_status(account_key: str, observed: dict, *, expected_state_key: str, email: str) -> bool:
+    """Publish a reset observation without replacing routing/credit usage facts."""
+    def op(data, target):
+        row = dict(data.get(target) or {"account_key": target, "email": email})
+        if not _merge_antigravity_summary(row, observed):
+            return False
+        data[target] = row
+        return True
+    return bool(_quota_write(account_key, op, expected_state_key=expected_state_key))
+
+
+def quota_save(account_key:str,data:dict[str,Any],*,email:str|None=None,expected_state_key:str|None=None)->bool|None:
     cols=("five_hour_util","five_hour_reset","seven_day_util","seven_day_reset","thirty_day_util","thirty_day_reset","sonnet_util","sonnet_reset","opus_util","opus_reset","fable_util","fable_reset","extra_used","extra_limit","extra_util","raw_data")
     def op(d,target):
         row=_quota_defaults(dict(d.get(target) or {}))
+        if target.startswith("antigravity:") and (observed := data.get("antigravity_summary")):
+            # A delayed monitor read must not roll back groups or reset state.
+            if not _merge_antigravity_summary(row, observed, replaces_usage=True):
+                return False
         active_at = data.get("codex_active_observed_at")
         if active_at is None:
             active_at = data.get("fetched_at", now_ms())
@@ -469,7 +502,8 @@ def quota_save(account_key:str,data:dict[str,Any],*,email:str|None=None,expected
         if target.startswith("openai:"):
             row["codex_usage_failed_at"]=None
         d[target]=row
-    _quota_write(account_key,op,expected_state_key=expected_state_key)
+        return True if target.startswith("antigravity:") else None
+    return _quota_write(account_key,op,expected_state_key=expected_state_key)
 
 
 def quota_record_openai_usage_failure(account_key:str, *, started_at:int,
@@ -820,13 +854,31 @@ def zhipu_action_load(key: str):
     return _get("zhipu_actions", key)
 
 
-def zhipu_action_save(key: str, row: dict, *, expected: dict | None) -> bool:
+def _durable_action_cas(domain: str, key: str, row: dict, *, expected: dict | None) -> bool:
     def op(data):
         if data.get(key) != expected:
             return False
         data[key] = dict(row)
         return True
-    return _mut("zhipu_actions", op, strict=True)
+    return _mut(domain, op, strict=True)
+
+
+def zhipu_action_save(key: str, row: dict, *, expected: dict | None) -> bool:
+    return _durable_action_cas("zhipu_actions", key, row, expected=expected)
+
+
+def antigravity_reset_load(key: str) -> dict | None:
+    return _get("antigravity_reset_operations", key)
+
+
+def antigravity_reset_save(key: str, row: dict, *, expected: dict | None) -> bool:
+    return _durable_action_cas("antigravity_reset_operations", key, row, expected=expected)
+
+
+def antigravity_reset_history(owner: str) -> list[dict]:
+    rows = [action for row in _all("antigravity_reset_operations") if row.get("owner") == owner
+            for action in row.get("actions", [])]
+    return sorted(rows, key=lambda row: row["startedAt"], reverse=True)[:50]
 
 
 def zhipu_action_history(owner: str) -> list[dict]:

@@ -296,6 +296,22 @@ class OAuthBackend:
     def start_account_model_refresh(self, account_id: str):
         return oauth_manager.start_account_model_refresh(account_id)
 
+    def antigravity_reset_view(self, account: dict) -> dict:
+        from src.oauth import antigravity_reset
+        return antigravity_reset.view(account)
+
+    def antigravity_reset_refresh(self, account: dict) -> dict:
+        from src.oauth import antigravity_reset
+        return antigravity_reset.refresh_status(account)
+
+    def antigravity_reset_prepare(self, account: dict, reset_id: str, *, clock):
+        from src.oauth import antigravity_reset
+        return antigravity_reset.prepare(account, reset_id, clock=clock)
+
+    def antigravity_reset_execute(self, plan: dict, *, expires_at, clock) -> dict:
+        from src.oauth import antigravity_reset
+        return antigravity_reset.execute(plan, expires_at=expires_at, clock=clock)
+
     async def claude_reset_status(self, account_id: str, program: str) -> dict:
         from src.oauth import claude_reset
         try:

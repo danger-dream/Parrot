@@ -28,6 +28,7 @@ import os
 import re
 import secrets
 import time
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -98,7 +99,9 @@ def _ag_cfg() -> dict[str, Any]:
     return cfg if isinstance(cfg, dict) else {}
 
 
-def request_sync(method: str, url: str, **kwargs):
+def request_sync(method: str, url: str, *, single_attempt: bool = False, **kwargs):
+    if single_attempt:
+        kwargs["single_attempt"] = True
     fingerprint = _ag_cfg().get("tlsFingerprint") or {}
     if (
         isinstance(fingerprint, dict) and fingerprint.get("enabled")
@@ -604,7 +607,7 @@ async def fetch_userinfo(access_token: str) -> dict:
 
 
 @diagnose('antigravity', '', 'project_lookup', emit=False)
-def load_code_assist_sync(access_token: str, *, account_key: str = "") -> dict:
+def load_code_assist_sync(access_token: str, *, account_key: str = "", url: str = "") -> dict:
     if _mock_mode_enabled():
         return {
             "cloudaicompanionProject": f"mock-project-{secrets.token_hex(4)}",
@@ -621,7 +624,7 @@ def load_code_assist_sync(access_token: str, *, account_key: str = "") -> dict:
     if not token:
         raise ValueError("antigravity loadCodeAssist: missing access token")
     resp = request_sync("POST",
-        load_code_assist_url(),
+        url or load_code_assist_url(),
         json={"metadata": {"ideType": "ANTIGRAVITY"}},
         headers=_auth_headers(token),
         timeout=_API_HTTP_TIMEOUT,
@@ -946,6 +949,117 @@ def parse_quota_summary(summary_resp: Any) -> list[dict[str, Any]]:
     return groups_out
 
 
+class InvalidQuotaSummary(ValueError):
+    """A reply does not match the quota summary envelope."""
+
+
+def _proto_enum(value: Any) -> str | int | None:
+    return value if type(value) in (str, int) else None
+
+
+def _quota_text(value: Any) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _quota_timestamp(value: Any) -> str | None:
+    if not isinstance(value, str) or "T" not in value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if parsed.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def _scope_labels(summary: dict) -> dict[str, list[str]]:
+    """Only join exact IDs to official labels, retaining their group context."""
+    grouped: dict[str, list[str]] = {}
+    standalone: dict[str, list[str]] = {}
+    groups = summary.get("groups")
+    sources = groups if isinstance(groups, list) else []
+    for group in [*sources, {"buckets": summary.get("buckets")}]:
+        if not isinstance(group, dict) or not isinstance(group.get("buckets"), list):
+            continue
+        group_label = (_quota_text(group.get("displayName")) or "").strip()
+        for bucket in group["buckets"]:
+            bucket_id = bucket.get("bucketId") if isinstance(bucket, dict) else None
+            if not isinstance(bucket_id, str) or not bucket_id:
+                continue
+            bucket_label = (_quota_text(bucket.get("displayName")) or "").strip()
+            parts = list(dict.fromkeys(label for label in (group_label, bucket_label) if label))
+            if parts:
+                labels = grouped if group_label else standalone
+                labels.setdefault(bucket_id, []).append(" · ".join(parts))
+    return {**standalone, **grouped}
+
+
+def _parse_banked_resets(summary: dict) -> tuple[str, list[dict] | None]:
+    if "bankedResets" not in summary:
+        return "notSent", None
+    raw = summary["bankedResets"]
+    if not isinstance(raw, list):
+        return "invalid", None
+    if not raw:
+        return "empty", []
+    labels = _scope_labels(summary)
+    records: list[dict] = []
+    seen: set[str] = set()
+    malformed = False
+    for item in raw:
+        reset_id = item.get("resetId") if isinstance(item, dict) else None
+        if not isinstance(reset_id, str) or not reset_id.strip() or len(reset_id) > 1000 or reset_id in seen:
+            malformed = True
+            continue
+        seen.add(reset_id)
+        count = item.get("remainingCount")
+        if isinstance(count, str) and re.fullmatch(r"-?[0-9]{1,10}", count):
+            count = int(count)
+        raw_buckets = item.get("bucketIds", [])
+        if not isinstance(raw_buckets, list) or any(not isinstance(v, str) or not v for v in raw_buckets):
+            malformed = True
+        bucket_ids = [v for v in raw_buckets if isinstance(v, str) and v] if isinstance(raw_buckets, list) else []
+        records.append({
+            "resetId": reset_id,
+            "displayLabel": _quota_text(item.get("displayLabel")),
+            "expireTime": _quota_timestamp(item.get("expireTime")),
+            "claimable": item["claimable"] if type(item.get("claimable")) is bool else None,
+            "ineligibleReason": _proto_enum(item.get("ineligibleReason")),
+            "remainingCount": count if type(count) is int and -(2**31) <= count < 2**31 else None,
+            "bucketIds": bucket_ids,
+            "scopeLabels": list(dict.fromkeys(name for v in bucket_ids for name in labels.get(v, []))),
+            "unknownScopeCount": sum(v not in labels for v in bucket_ids),
+        })
+        if "remainingCount" in item and records[-1]["remainingCount"] is None:
+            malformed = True
+    return ("invalid" if malformed else "present"), records
+
+
+def parse_quota_summary_details(summary: Any) -> dict[str, Any]:
+    """Parse the full known response. Unknown fields/enum values are forward-compatible."""
+    if not isinstance(summary, dict) or "error" in summary:
+        raise InvalidQuotaSummary("invalid Antigravity quota summary")
+    reset_state, resets = _parse_banked_resets(summary)
+    availability = summary.get("modelAvailabilities")
+    return {
+        "description": _quota_text(summary.get("description")),
+        "groups": parse_quota_summary(summary),
+        "bankedResetsState": reset_state,
+        "bankedResets": resets,
+        "modelAvailabilities": {
+            model: {"state": _proto_enum(item.get("state")), "explanation": _quota_text(item.get("explanation"))}
+            for model, item in availability.items() if isinstance(model, str) and isinstance(item, dict)
+        } if isinstance(availability, dict) else None,
+    }
+
+
+class QuotaSummaryGroups(list[dict[str, Any]]):
+    """Legacy display list with the full parsed response available to new callers."""
+
+    def __init__(self, summary: dict[str, Any]) -> None:
+        super().__init__(summary["groups"])
+        self.summary = summary
+
+
 def _worst_window(groups: list[dict], window: str) -> tuple[float | None, str | None]:
     """Return (min remaining fraction, its reset time) across groups for a window."""
     worst: float | None = None
@@ -984,7 +1098,8 @@ def _safe_quota_error(exc: Exception) -> dict[str, Any]:
         http_status = code
     message = str(error.get("message") or "").strip()
     reasons: list[str] = []
-    for detail in error.get("details") or []:
+    details = error.get("details")
+    for detail in details if isinstance(details, list) else []:
         if not isinstance(detail, dict):
             continue
         for candidate in (detail.get("reason"), (detail.get("metadata") or {}).get("reason")
@@ -1010,6 +1125,8 @@ def _safe_quota_error(exc: Exception) -> dict[str, Any]:
         kind = "server_error"
     elif isinstance(exc, TimeoutError) or "timeout" in name:
         kind = "timeout"
+    elif isinstance(exc, ValueError):
+        kind = "invalid_response"
     elif http_status is not None:
         kind = "http_error"
     else:
@@ -1030,14 +1147,14 @@ def _safe_quota_error(exc: Exception) -> dict[str, Any]:
 
 
 def fetch_quota_summary_sync(
-    access_token: str, *, account_key: str = "", project_id: str = "",
-) -> list[dict[str, Any]]:
-    """Call v1internal:retrieveUserQuotaSummary. Empty list on failure-safe absence."""
+    access_token: str, *, account_key: str = "", project_id: str = "", base_url: str = "",
+) -> QuotaSummaryGroups:
+    """Call v1internal:retrieveUserQuotaSummary, retaining field presence."""
     token = str(access_token or "").strip()
     if not token:
         raise ValueError("antigravity retrieveUserQuotaSummary: missing access token")
     if _mock_mode_enabled():
-        return [{
+        return QuotaSummaryGroups({**parse_quota_summary_details({}), "groups": [{
             "display_name": "Gemini Models",
             "description": "Mock group",
             "buckets": [
@@ -1046,9 +1163,10 @@ def fetch_quota_summary_sync(
                 {"bucket_id": "gemini-weekly", "window": "weekly", "display_name": "Weekly Limit Remaining",
                  "reset_time": "2099-01-07T00:00:00Z", "remaining_fraction": 0.9, "description": "mock"},
             ],
-        }]
+        }]})
     resp = request_sync("POST",
-        retrieve_user_quota_summary_url(_quota_account(account_key)),
+        f"{base_url}/{API_VERSION}:retrieveUserQuotaSummary" if base_url
+        else retrieve_user_quota_summary_url(_quota_account(account_key)),
         json={"project": project_id} if project_id else {},
         headers=_auth_headers(token),
         timeout=_API_HTTP_TIMEOUT,
@@ -1056,8 +1174,25 @@ def fetch_quota_summary_sync(
         proxy_channel=f"oauth:{account_key}" if account_key else "",
     )
     resp.raise_for_status()
-    data = resp.json()
-    return parse_quota_summary(data if isinstance(data, dict) else {})
+    return QuotaSummaryGroups(parse_quota_summary_details(resp.json()))
+
+
+def claim_banked_quota_reset_sync(access_token: str, *, account_key: str, base_url: str,
+                                  project_id: str, reset_id: str, request_id: str) -> dict:
+    """Send one Claim to the already verified route. Never redirect or retry."""
+    if _mock_mode_enabled() or not all((access_token, base_url, project_id, reset_id, request_id)):
+        raise ValueError("Antigravity Claim route or credentials unavailable")
+    response = request_sync(
+        "POST", f"{base_url}/{API_VERSION}:claimBankedQuotaReset", single_attempt=True,
+        headers=_auth_headers(access_token),
+        json={"project": project_id, "resetId": reset_id, "requestId": request_id},
+        timeout=_API_HTTP_TIMEOUT, proxy_purpose="oauth_antigravity", proxy_channel=f"oauth:{account_key}",
+    )
+    response.raise_for_status()
+    data = response.json()
+    if not isinstance(data, dict) or "error" in data:
+        raise InvalidQuotaSummary("invalid Antigravity Claim response")
+    return parse_quota_summary_details(data.get("quotaSummary"))
 
 
 def _usage_from_credits(credits: dict) -> dict:
@@ -1077,26 +1212,15 @@ def _usage_from_credits(credits: dict) -> dict:
     return usage
 
 
-def fetch_usage_sync(access_token: str, *, account_key: str = "") -> dict:
-    load_resp = (
-        load_code_assist_sync(access_token, account_key=account_key)
-        if account_key else load_code_assist_sync(access_token)
-    )
-    usage = _usage_from_credits(parse_credits(load_resp))
-    # Best-effort quota summary; failure here must not break credits usage.
-    try:
-        quota_args = {}
-        if account_key:
-            quota_args["account_key"] = account_key
-        project_id = extract_project_id(load_resp)
-        if project_id:
-            quota_args["project_id"] = project_id
-        groups = fetch_quota_summary_sync(access_token, **quota_args)
-    except Exception as exc:
-        groups = []
-        usage["antigravity"]["quota_error"] = _safe_quota_error(exc)
+def apply_quota_groups(usage: dict, groups: list[dict]) -> None:
+    """Replace the legacy display projection without treating groups as routing gates."""
+    block = usage.setdefault("antigravity", {})
+    block.pop("quota_groups", None)
+    block.pop("quota_groups_stale", None)
+    usage["five_hour"] = {}
+    usage["seven_day"] = {}
     if groups:
-        usage["antigravity"]["quota_groups"] = groups
+        block["quota_groups"] = list(groups)
         # Display-only worst-window summary. QuotaSummaryGroup has no model
         # membership: this aggregate must never become an account routing gate.
         fh_frac, fh_reset = _worst_window(groups, "5h")
@@ -1113,10 +1237,28 @@ def fetch_usage_sync(access_token: str, *, account_key: str = "") -> dict:
                 "resets_at": wk_reset,
                 "remaining_fraction": wk_frac,
             }
+
+
+def fetch_usage_sync(access_token: str, *, account_key: str = "", base_url: str = "", load_url: str = "") -> dict:
+    quota_args = {"account_key": account_key} if account_key else {}
+    load_resp = load_code_assist_sync(access_token, **quota_args, **({"url": load_url} if load_url else {}))
+    usage = _usage_from_credits(parse_credits(load_resp))
+    # Best-effort quota summary; failure here must not break credits usage.
+    project_id = extract_project_id(load_resp)
+    if project_id:
+        quota_args["project_id"] = project_id
+    if base_url:
+        quota_args["base_url"] = base_url
+    usage["_ag_quota_project"] = project_id
+    try:
+        groups = fetch_quota_summary_sync(access_token, **quota_args)
+        if isinstance(groups, QuotaSummaryGroups):
+            usage["_ag_quota_summary"] = groups.summary
+        apply_quota_groups(usage, groups)
+    except Exception as exc:
+        usage["antigravity"]["quota_error"] = _safe_quota_error(exc)
     return usage
 
 
-async def fetch_usage(access_token: str, *, account_key: str = "") -> dict:
-    return await asyncio.to_thread(
-        fetch_usage_sync, access_token, account_key=account_key,
-    )
+async def fetch_usage(access_token: str, *, account_key: str = "", **quota_route) -> dict:
+    return await asyncio.to_thread(fetch_usage_sync, access_token, account_key=account_key, **quota_route)

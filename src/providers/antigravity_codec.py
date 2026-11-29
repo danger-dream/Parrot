@@ -416,46 +416,52 @@ def _is_zero_usage_placeholder(meta: Any, usage: dict[str, Any] | None) -> bool:
     )
 
 
-def _native_gemini_thinking_config(payload: dict) -> dict[str, Any] | None:
-    reasoning = payload.get("reasoning")
-    if not isinstance(reasoning, dict):
-        return None
-    effort = str(reasoning.get("effort") or "").strip().lower()
-    raw_budget = reasoning.get("budget_tokens")
-    model_low = str(payload.get("model") or "").strip().lower()
+def _thinking_include_thoughts(reasoning: dict) -> bool:
     summary = reasoning.get("summary")
-    include_thoughts = True if summary is None else (
+    return True if summary is None else (
         str(summary).strip().lower() in {"auto", "concise", "detailed"}
         if isinstance(summary, str)
         else False
     )
 
-    if "gemini-2.5" in model_low:
-        try:
-            budget = int(raw_budget) if raw_budget is not None else None
-        except (TypeError, ValueError):
-            budget = None
-        if budget is None:
-            if not effort:
-                return None
-            if effort == "none":
-                # gemini-2.5-pro cannot disable thinking via budget=0.
-                if "pro" in model_low:
-                    return None
-                return {"thinkingBudget": 0}
-            budget = {
-                "minimal": 1024,
-                "low": 2048,
-                "medium": 8192,
-                "high": 16384,
-                "xhigh": 24576,
-            }.get(effort)
-        if budget is None:
+
+def _gemini_25_thinking_budget(reasoning: dict, effort: str, *, pro: bool) -> dict[str, Any] | None:
+    raw_budget = reasoning.get("budget_tokens")
+    try:
+        budget = int(raw_budget) if raw_budget is not None else None
+    except (TypeError, ValueError):
+        budget = None
+    if budget is None:
+        if not effort:
             return None
-        cfg: dict[str, Any] = {"thinkingBudget": max(0, budget)}
-        if budget > 0:
-            cfg["includeThoughts"] = include_thoughts
-        return cfg
+        if effort == "none":
+            # gemini-2.5-pro cannot disable thinking via budget=0.
+            if pro:
+                return None
+            return {"thinkingBudget": 0}
+        budget = {
+            "minimal": 1024,
+            "low": 2048,
+            "medium": 8192,
+            "high": 16384,
+            "xhigh": 24576,
+        }.get(effort)
+    if budget is None:
+        return None
+    cfg: dict[str, Any] = {"thinkingBudget": max(0, budget)}
+    if budget > 0:
+        cfg["includeThoughts"] = _thinking_include_thoughts(reasoning)
+    return cfg
+
+
+def _native_gemini_thinking_config(payload: dict) -> dict[str, Any] | None:
+    reasoning = payload.get("reasoning")
+    if not isinstance(reasoning, dict):
+        return None
+    effort = str(reasoning.get("effort") or "").strip().lower()
+    model_low = str(payload.get("model") or "").strip().lower()
+    if "gemini-2.5" in model_low:
+        return _gemini_25_thinking_budget(reasoning, effort, pro="pro" in model_low)
 
     if not effort or effort == "none":
         return None
@@ -468,7 +474,7 @@ def _native_gemini_thinking_config(payload: dict) -> dict[str, Any] | None:
     }.get(effort)
     if not level:
         return None
-    return {"thinkingLevel": level, "includeThoughts": include_thoughts}
+    return {"thinkingLevel": level, "includeThoughts": _thinking_include_thoughts(reasoning)}
 
 
 def _thinking_config(payload: dict, *, antigravity_policy: bool = True) -> dict[str, Any] | None:
@@ -484,17 +490,19 @@ def _thinking_config(payload: dict, *, antigravity_policy: bool = True) -> dict[
     if not isinstance(reasoning, dict):
         return None
     effort = str(reasoning.get("effort") or "").strip().lower()
-    if not effort or effort == "none":
-        return None
-    model = str(payload.get("model") or "")
-    if "claude" in model.lower():
+    model_low = model.strip().lower()
+    if "claude" in model_low:
+        if not effort or effort == "none":
+            return None
         return _claude_thinking_budget(payload, reasoning, effort)
-    mapping = {
-        "minimal": "minimal",
-        "low": "low",
-        "medium": "medium",
-        "high": "high",
-    }
+    image = is_image_model(model_low)
+    if not image and (
+        model_low in {"gemini-2.5-flash", "gemini-2.5-pro"}
+        or model_low.startswith(("gemini-2.5-flash-", "gemini-2.5-pro-"))
+    ):
+        # Reuse the established token conversion, not Native's model matching
+        # or level handling. Do not infer an AG default budget without intent.
+        return _gemini_25_thinking_budget(reasoning, effort, pro=model_low.startswith("gemini-2.5-pro"))
     if effort == "xhigh":
         from ..openai.transform.guard import GuardError
         raise GuardError(
@@ -502,16 +510,12 @@ def _thinking_config(payload: dict, *, antigravity_policy: bool = True) -> dict[
             "This Antigravity model has no verified xhigh thinking mapping",
             param="reasoning", scope="candidate", code="antigravity_thinking_unsupported",
         )
-    level = mapping.get(effort)
-    if not level:
+    if effort not in {"minimal", "low", "medium", "high"}:
         return None
-    summary = reasoning.get("summary")
-    include_thoughts = True if summary is None else (
-        str(summary).strip().lower() in {"auto", "concise", "detailed"}
-        if isinstance(summary, str)
-        else False
-    )
-    return {"thinkingLevel": level, "includeThoughts": include_thoughts}
+    return {
+        "thinkingLevel": effort if image else effort.upper(),
+        "includeThoughts": _thinking_include_thoughts(reasoning),
+    }
 
 
 def _claude_thinking_budget(payload: dict, reasoning: dict, effort: str) -> dict[str, Any] | None:
@@ -938,15 +942,6 @@ def wrap_cloud_code(
     image = is_image_model(model)
     model_low = str(model or "").lower()
     claude = "claude" in model_low
-    gemini_model = "gemini" in model_low
-    if gemini_model and not image:
-        request["safetySettings"] = [
-            {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "OFF"},
-            {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "OFF"},
-            {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "OFF"},
-            {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "OFF"},
-            {"category": "HARM_CATEGORY_CIVIC_INTEGRITY", "threshold": "OFF"},
-        ]
     if claude:
         tool_config = request.setdefault("toolConfig", {})
         if isinstance(tool_config, dict):

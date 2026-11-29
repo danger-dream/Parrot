@@ -814,3 +814,5 @@ from .oauth_qoder import router as qoder_router
 router.include_router(qoder_router)
 from .oauth_extras import router as extras_router
 router.include_router(extras_router)
+from .oauth_antigravity import router as antigravity_router
+router.include_router(antigravity_router)

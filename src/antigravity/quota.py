@@ -290,7 +290,7 @@ def catalog_source(catalog: dict, base: str, model: str) -> dict:
     return next((s for s in sources if isinstance(s, dict) and s.get("baseUrl") == base), {}) if isinstance(sources, list) else {}
 
 
-def apply_fresh_catalog(account: dict, catalog: dict, *, expected_state_key: str) -> None:
+def apply_fresh_catalog(account: dict, catalog: dict, *, expected_state_key: str, allow_credits: bool = True) -> None:
     """Act only on exact model quota from the unchanged generation endpoint.
 
     No valid future reset => display only, matching existing scoped quota policy.
@@ -306,7 +306,7 @@ def apply_fresh_catalog(account: dict, catalog: dict, *, expected_state_key: str
         live = oauth_manager.get_account(key) or {}
         if not live.get("enabled", True) or live.get("disabled_reason"):
             return
-        credits_usable = oauth_manager.antigravity_credits_usable(key)
+        credits_usable = allow_credits and oauth_manager.antigravity_credits_usable(key)
         base = provider.effective_request_base_url(live)
         # Route changes during discovery invalidate quota applicability, not the
         # retained source metadata. Never choose a host from the catalog.

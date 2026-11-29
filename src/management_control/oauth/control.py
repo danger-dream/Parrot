@@ -65,6 +65,7 @@ from .workbuddy_control import WorkBuddyControlMixin
 from .qoder_control import QoderControlMixin
 from .zhipu_control import ZhipuControlMixin
 from .claude_reset_control import ClaudeResetControlMixin
+from .antigravity_control import AntigravityControlMixin
 from .webui_actions import OAuthWebUiActionsMixin
 from .account_card import OAuthAccountCardMixin, runtime_errors as legacy_runtime_errors
 
@@ -86,6 +87,7 @@ class OAuthControl(
     OAuthAccountCardMixin,
     OAuthWebUiActionsMixin,
     ClaudeResetControlMixin,
+    AntigravityControlMixin,
     WorkBuddyControlMixin,
     QoderControlMixin,
     ZhipuControlMixin,
@@ -127,6 +129,9 @@ class OAuthControl(
         )
         self._claude_reset_plans: OneShotPlanStore[dict] = OneShotPlanStore(
             prefix="clreset", ttl_seconds=600, clock=self._clock,
+        )
+        self._antigravity_reset_plans: OneShotPlanStore[dict] = OneShotPlanStore(
+            prefix="agreset", ttl_seconds=300, clock=self._clock,
         )
         self._zhipu_plans: OneShotPlanStore[dict] = OneShotPlanStore(prefix="zhaction", ttl_seconds=300, clock=self._clock)
         self._workbuddy_plans: OneShotPlanStore[dict] = OneShotPlanStore(

@@ -91,6 +91,10 @@ ROUTE_REQUESTS = [
     ("GET", f"/oauth/accounts/{ACCOUNT_ID}/openai/reset-credits", None, {}),
     ("POST", f"/oauth/accounts/{ACCOUNT_ID}/claude-reset/plans", {"program": "cedar_ember"}, {}),
     ("POST", f"/oauth/accounts/{ACCOUNT_ID}/claude-reset/execute", {"planToken": "claude_invalid.invalid"}, {}),
+    ("GET", f"/oauth/accounts/{ACCOUNT_ID}/antigravity", None, {}),
+    ("POST", f"/oauth/accounts/{ACCOUNT_ID}/antigravity/actions/refresh-status", None, {}),
+    ("POST", f"/oauth/accounts/{ACCOUNT_ID}/antigravity/reset/plans", {"resetId": "fixture-reset"}, {}),
+    ("POST", f"/oauth/accounts/{ACCOUNT_ID}/antigravity/reset/execute", {"planToken": "agreset_invalid.invalid"}, {}),
     ("POST", f"/oauth/accounts/{ACCOUNT_ID}/actions/clear-errors", None, {}),
     ("POST", f"/oauth/accounts/{ACCOUNT_ID}/actions/clear-affinity", None, {}),
     ("POST", "/oauth/actions/clear-errors", None, {}),
@@ -129,7 +133,7 @@ def test_oauth_openapi_matches_owned_manifest_and_declares_security_and_secrets(
         if line
     }
     assert set(operations) == manifested
-    assert len(operations) == len(ROUTE_REQUESTS) == 53
+    assert len(operations) == len(ROUTE_REQUESTS) == 57
     assert all(value.get("tags") == ["management-oauth"] for value in operations.values())
     assert all(value.get("security") == [{"ManagementSession": []}] for value in operations.values())
     no_content = {
@@ -157,6 +161,7 @@ def test_oauth_openapi_matches_owned_manifest_and_declares_security_and_secrets(
         "PreviewOAuthImportRequest": ("payload",),
         "CommitOAuthImportRequest": ("importSecret",),
         "CommitPlanRequest": ("planToken",),
+        "AntigravityExecuteRequest": ("planToken",),
     }
     for schema, fields in write_only.items():
         for field in fields:
@@ -167,6 +172,7 @@ def test_oauth_openapi_matches_owned_manifest_and_declares_security_and_secrets(
         "OAuthImportPreviewData": ("importSecret",),
         "OAuthDeletionPlanData": ("planToken",),
         "OAuthQuotaResetPlanData": ("planToken",),
+        "AntigravityPlanData": ("planToken",),
     }
     for schema, fields in one_time_responses.items():
         for field in fields:

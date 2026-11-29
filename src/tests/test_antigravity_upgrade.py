@@ -14,6 +14,9 @@ from src.management_control.oauth.models import CompleteOAuthLoginCommand, OAuth
 from src.tests.management_oauth_fakes import InMemoryOAuthBackend
 
 
+HUB_236_USER_AGENT = "antigravity/hub/2.36.0 (aidev_client; os_type=linux; arch=amd64; cl=1031268331)"
+
+
 def _flow(monkeypatch, *, official=False):
     backend = InMemoryOAuthBackend()
     if official:
@@ -39,11 +42,10 @@ def test_pkce_challenge_and_version_identity(monkeypatch):
     assert query["code_challenge_method"] == ["S256"]
     assert "https://www.googleapis.com/auth/aicode" in query["scope"][0].split()
     assert query["redirect_uri"] == [ag.REDIRECT_URI]
-    assert ag.DEFAULT_HUB_VERSION in ag.request_user_agent()
-    assert ag.DEFAULT_HUB_VERSION == "2.32.1"
-    assert "cl=1021296516" in ag.request_user_agent()
+    assert ag.DEFAULT_HUB_VERSION == "2.36.0"
+    assert ag.request_user_agent() == HUB_236_USER_AGENT
     from src import config
-    assert config.DEFAULT_CONFIG["antigravityOAuth"]["userAgent"] == ag.DEFAULT_USER_AGENT
+    assert config.DEFAULT_CONFIG["antigravityOAuth"]["userAgent"] == HUB_236_USER_AGENT
 
 
 def test_pkce_verifier_exchange_and_oauth_ua(monkeypatch):
@@ -279,30 +281,57 @@ def test_new_file_defaults_to_ls_but_existing_implicit_profile_stays_chrome(tmp_
     }
 
 
-@pytest.mark.parametrize("old_ua", [
-    "antigravity/hub/2.9.1 darwin/arm64",
-    "antigravity/hub/2.22.0 (aidev_client; os_type=linux; arch=amd64; cl=995734886)",
+@pytest.mark.parametrize("saved_ua, stock", [
+    pytest.param("antigravity/hub/2.9.1 darwin/arm64", True, id="stock-2.9.1"),
+    pytest.param("antigravity/hub/2.22.0 (aidev_client; os_type=linux; arch=amd64; cl=995734886)", True, id="stock-2.22.0"),
+    pytest.param("antigravity/hub/2.23.1 (aidev_client; os_type=linux; arch=amd64; cl=998881661)", True, id="stock-2.23.1"),
+    pytest.param("antigravity/hub/2.32.1 (aidev_client; os_type=linux; arch=amd64; cl=1021296516)", True, id="stock-2.32.1"),
+    pytest.param("custom-client", False, id="custom"),
+    pytest.param("antigravity/hub/2.23.1 (aidev_client; os_type=linux; arch=amd64; cl=998881662)", False, id="custom-build"),
+    pytest.param("antigravity/hub/2.32.1 (aidev_client; os_type=linux; arch=amd64; cl=1021296516) operator", False, id="custom-suffix"),
 ])
-def test_stock_identity_migration_preserves_accounts_and_operator_overrides(old_ua):
-    import copy
+def test_stock_identity_migration_preserves_accounts_and_operator_overrides(tmp_path, monkeypatch, saved_ua, stock):
+    import json
     from src import config
+
     old_scope = ag.SCOPES.removesuffix(" https://www.googleapis.com/auth/aicode")
+    # Exercise the existing scope migration on an older stock file alongside
+    # modern stock UAs that can coexist with an operator-specified scope.
+    migrate_scope = saved_ua == "antigravity/hub/2.9.1 darwin/arm64"
     account = {"access_token": "stored", "refresh_token": "stored-refresh", "scopes": old_scope}
-    cfg = {"antigravityOAuth": {
-        "userAgent": old_ua, "scope": old_scope,
-        "redirectUri": ag.REDIRECT_URI,
+    overrides = {
+        "redirectUri": "https://operator.example.invalid/callback",
+        "apiBaseUrl": "https://operator.example.invalid/prod",
+        "dailyApiBaseUrl": "https://operator.example.invalid/daily",
         "tlsFingerprint": {"enabled": False, "profile": "chrome131"},
-    }, "oauthAccounts": [copy.deepcopy(account)]}
-    assert config._migrate_antigravity_client_defaults(cfg)
-    assert cfg["antigravityOAuth"]["userAgent"] == ag.DEFAULT_USER_AGENT
-    assert cfg["antigravityOAuth"]["scope"] == ag.SCOPES
-    assert cfg["oauthAccounts"] == [account]
-    assert cfg["antigravityOAuth"]["tlsFingerprint"] == {"enabled": False, "profile": "chrome131"}
-    assert not config._migrate_antigravity_client_defaults(cfg)
-    for custom in ("custom-client", "antigravity/hub/2.23.1 (aidev_client; os_type=linux; arch=amd64; cl=998881661)"):
-        cfg["antigravityOAuth"].update(userAgent=custom, scope="custom-scope")
-        assert not config._migrate_antigravity_client_defaults(cfg)
-        assert cfg["antigravityOAuth"]["userAgent"] == custom
+    }
+    path = tmp_path / "existing.json"
+    monkeypatch.setattr(config, "CONFIG_PATH", str(path))
+    # Start with a fully initialized file so that UA-only migrations must
+    # trigger their own write, independent of the default backfill.
+    saved = config._load_from_disk()
+    saved["oauth"]["mockMode"] = True
+    saved["oauthAccounts"] = [account]
+    saved["antigravityOAuth"].update(
+        **overrides, userAgent=saved_ua, scope=old_scope if migrate_scope else "custom-scope",
+    )
+    path.write_text(json.dumps(saved), encoding="utf-8")
+    monkeypatch.setattr(config, "_cache", None)
+    monkeypatch.setattr(config, "_mtime", 0.0)
+    monkeypatch.setattr(config, "_reload_callbacks", [])
+    monkeypatch.setattr(config, "_rejected_rewrite_version", None)
+    expected_ua = HUB_236_USER_AGENT if stock else saved_ua
+    assert ag.request_user_agent() == expected_ua
+    loaded = config.get()
+    section = loaded["antigravityOAuth"]
+    assert section["userAgent"] == expected_ua
+    assert section["scope"] == (ag.SCOPES if migrate_scope else "custom-scope")
+    assert {key: section[key] for key in overrides} == overrides
+    assert loaded["oauthAccounts"] == [account]
+    assert json.loads(path.read_text(encoding="utf-8")) == loaded
+    serialized = path.read_bytes()
+    assert config.reload() == loaded
+    assert path.read_bytes() == serialized
 
 
 def test_generation_preserves_existing_credit_and_id_policy():

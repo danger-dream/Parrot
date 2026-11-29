@@ -1045,6 +1045,7 @@ def sync_client(*, timeout: Any = None, limits: httpx.Limits | None = None,
                 proxy_channel: str = "",
                 proxy_model: str = "",
                 proxy_provider: str = "",
+                single_attempt: bool = False,
                 **kwargs) -> httpx.Client:
     """Create a sync HTTP client through direct, SOCKS5, or SS2022 routes."""
     opts = dict(kwargs)
@@ -1064,7 +1065,7 @@ def sync_client(*, timeout: Any = None, limits: httpx.Limits | None = None,
         from .proxy.connector import ProxyConnectError
         clients: list[tuple[str, httpx.Client]] = []
         last_error = None
-        for pname, conn in chain:
+        for pname, conn in chain[:1] if single_attempt else chain:
             try:
                 candidate_opts = dict(opts)
                 if conn.type == "direct":
@@ -1079,6 +1080,8 @@ def sync_client(*, timeout: Any = None, limits: httpx.Limits | None = None,
                     client = conn.create_sync_httpx_client(**candidate_opts)
                 else:
                     continue
+                if single_attempt:
+                    return client
                 clients.append((pname, client))
             except Exception as exc:
                 last_error = exc
@@ -1115,9 +1118,13 @@ def post_sync(url: str, **kwargs) -> httpx.Response:
     proxy_channel = kwargs.pop("proxy_channel", "")
     proxy_model = kwargs.pop("proxy_model", "")
     proxy_provider = kwargs.pop("proxy_provider", "")
+    options = {}
+    if kwargs.pop("single_attempt", False):
+        options["single_attempt"] = True
+        kwargs["follow_redirects"] = False
     with sync_client(timeout=timeout, proxy_purpose=proxy_purpose,
                      proxy_channel=proxy_channel, proxy_model=proxy_model,
-                     proxy_provider=proxy_provider) as client:
+                     proxy_provider=proxy_provider, **options) as client:
         return client.post(url, **kwargs)
 
 

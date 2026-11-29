@@ -36,6 +36,7 @@ DURABLE_DOMAINS = (
     "model_reroute_mutes", "claude_reset_operations", "zhipu_actions", "qoder_checkins", "qoder_identities", "qoder_refresh", "model_registry",
     "notification_events", "notification_incidents", "notification_deliveries",
     "notification_refs", "notification_policy", "notification_feed", "claude_device_seed",
+    "antigravity_reset_operations",
 )
 
 

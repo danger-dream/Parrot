@@ -1659,7 +1659,21 @@ async def fetch_usage(account_key: str, *, fresh: bool = False) -> dict:
         # WHAM carries credits alongside quota windows for login/manual/automatic
         # refreshes; no extra inference or credits request is needed.
         return await _fetch_openai_usage(account_key)
-    access_token = await ensure_valid_token(account_key)
+    ag_target = None
+    if provider == "antigravity":
+        from .oauth import antigravity_summary_cache as ag_summary
+        before_token = get_account(account_key)
+        if before_token:
+            ag_target = ag_summary.QuotaTarget.from_account(before_token)
+            ag_generation = _quota_observation_generation(before_token)
+            ag_started = time.time_ns()
+    try:
+        access_token = await ensure_valid_token(account_key)
+    except Exception as exc:
+        if ag_target:
+            ag_summary.record_failure(ag_target, ag_started, ag_summary.safe_error(antigravity_provider._safe_quota_error(exc)),
+                                      generation=ag_generation)
+        raise
 
     account = copy.deepcopy(get_account(account_key) or {})
     _bind_usage_request(account_key, access_token if provider != "zhipu" else None, account=account)
@@ -1684,12 +1698,20 @@ async def fetch_usage(account_key: str, *, fresh: bool = False) -> dict:
         return await cursor_provider.fetch_usage(access_token, account_key=account_key)
 
     if provider == "antigravity":
-        generation = _quota_observation_generation(get_account(account_key))
-        usage = await antigravity_provider.fetch_usage(
-            access_token, account_key=account_key,
-        )
+        generation = _quota_observation_generation(account)
+        target = ag_summary.QuotaTarget.from_account(account)
+        started = time.time_ns()
+        try:
+            usage = await antigravity_provider.fetch_usage(
+                access_token, account_key=account_key,
+                **_compatible_kwargs(antigravity_provider.fetch_usage, **target.wire_route()),
+            )
+        except Exception as exc:
+            ag_summary.record_failure(target, started, ag_summary.safe_error(antigravity_provider._safe_quota_error(exc)),
+                                      generation=generation)
+            raise
         usage.setdefault("antigravity", {})["quota_observation_generation"] = generation
-        return usage
+        return ag_summary.attach_observation(usage, target, started)
 
     # OpenAI 路径：主动 quota 走 ChatGPT 私有 wham/usage。业务响应头里的
     # x-codex-* 仍由 failover/images/ws 实时采样，不在这里发最小 Codex 请求。
@@ -2000,6 +2022,10 @@ def preserve_antigravity_cached_summary(account_key: str, usage: dict) -> dict:
     if not isinstance(block, dict) or not block.get("quota_error") or block.get("quota_groups"):
         return usage
     row = state_db.quota_load(account_key)
+    observed = usage.get("_ag_query") or {}
+    cached = (row or {}).get("antigravity_summary") or {}
+    if cached and observed and cached.get("usage_scope") not in {None, observed.get("scope")}:
+        return usage
     raw = _raw_usage_from_flat(row) if isinstance(row, dict) else {}
     old = raw.get("antigravity") if isinstance(raw.get("antigravity"), dict) else {}
     groups = old.get("quota_groups")
@@ -2254,7 +2280,10 @@ def flatten_usage(usage: dict) -> dict:
         "extra_used": _safe_float(extra.get("used_credits")) / 100.0,
         "extra_limit": _safe_float(extra.get("monthly_limit")) / 100.0,
         "extra_util": _util_pct(extra),
-        "raw_data": json.dumps(usage, ensure_ascii=False),
+        "raw_data": json.dumps({k: v for k, v in usage.items() if k not in {
+            "_ag_query", "_ag_quota_summary", "_ag_quota_project",
+        }}, ensure_ascii=False),
+        **({"antigravity_summary": usage["_ag_query"]} if "_ag_query" in usage else {}),
     }
 
 
@@ -3345,6 +3374,13 @@ def _evaluate_antigravity_credits(
     previous = previous if isinstance(previous, dict) else {}
     source = previous.get("source")
     reason = acc.get("disabled_reason")
+    observed = usage.get("_ag_query") if isinstance(usage, dict) else None
+    if observed:
+        from .oauth.antigravity_summary_cache import QuotaTarget
+        cached = state_db.quota_antigravity_summary(account_key) or {}
+        if (observed["scope"] != QuotaTarget.from_account(acc).scope
+                or cached.get("started_ns", 0) > observed["started_ns"]):
+            return {**base, "action": "quota_observation_conflict"}
     observed_generation = block.get("quota_observation_generation")
     if "quota_observation_generation" in block and (
         type(observed_generation) is not int or observed_generation != expected_quota_generation
@@ -6241,6 +6277,12 @@ async def _discover_account_models_once(
             "source": result.source, "fetched_at": now,
         }
 
+    return _publish_model_discovery(canonical, account, generation, result, ag_state_key=ag_state_key)
+
+
+def _publish_model_discovery(canonical: str, account: dict, generation: str, result, *,
+                             ag_state_key: str | None = None, evaluate_ag: bool = True) -> dict:
+    provider = provider_of(account)
     models = list(dict.fromkeys(str(model).strip() for model in result.models if str(model).strip()))
     authoritative_empty = (
         provider == "antigravity"
@@ -6288,7 +6330,7 @@ async def _discover_account_models_once(
         with account_generation_guard(ag_state_key) as current:
             if current:
                 config.update(mutate, skip_if_unchanged=True)
-                if saved["value"]:
+                if saved["value"] and evaluate_ag:
                     from .antigravity.quota import apply_fresh_catalog
                     apply_fresh_catalog(account, result.catalog, expected_state_key=ag_state_key)
     else:
@@ -6298,6 +6340,51 @@ async def _discover_account_models_once(
         "account_key": canonical, "models": len(models), "source": result.source,
         "fetched_at": now,
     }
+
+
+async def refresh_antigravity_catalog_after_reset(account_key: str, account: dict, *, base_url: str,
+                                                  expected_state_key: str, conflict) -> dict:
+    """Request only the Claim route; never join an older multi-host flight."""
+    with account_generation_guard(expected_state_key) as current:
+        reason = conflict() if current else "identityChanged"
+        if reason:
+            return {"reason": reason}
+        generation = _discovery_generation(account)
+        if _discovery_generation(get_account(account_key) or {}) != generation:
+            return {"reason": "catalogRefreshFailed"}
+
+    def discover():
+        # An executor can queue behind regular discovery; recheck at the actual
+        # read boundary as well as at enqueue and commit.
+        with account_generation_guard(expected_state_key) as current:
+            reason = conflict() if current else "identityChanged"
+            if reason or mock_mode_enabled():
+                return None, reason or "catalogRefreshFailed"
+        return oauth_model_discovery.discover_antigravity(
+            account, timeout=OAUTH_MODEL_SYNC_REQUEST_TIMEOUT_SECONDS, proxy_channel=f"oauth:{account_key}",
+            exact_base_url=base_url,
+        ), None
+
+    try:
+        result, reason = await asyncio.get_running_loop().run_in_executor(_model_discovery_network_executor, discover)
+        if reason:
+            return {"reason": reason}
+    except Exception:
+        return {"reason": "catalogRefreshFailed"}
+    with account_generation_guard(expected_state_key) as current:
+        reason = conflict() if current else "identityChanged"
+        if reason:
+            return {"reason": reason}
+        saved = _publish_model_discovery(account_key, account, generation, result, ag_state_key=expected_state_key,
+                                         evaluate_ag=False)
+        if saved.get("action") != "updated":
+            return {"reason": "catalogRefreshFailed"}
+        try:
+            from .antigravity.quota import apply_fresh_catalog
+            apply_fresh_catalog(account, result.catalog, expected_state_key=expected_state_key, allow_credits=False)
+        except Exception:
+            return {"catalogUpdate": "updated", "reason": "recoveryFailed"}
+        return {"catalogUpdate": "updated", "recovery": "evaluated"}
 
 
 def _model_ids(account: dict | None) -> list[str]:
@@ -7404,7 +7491,13 @@ async def _monitor_quota_usage(ak: str, acc: dict, *, threshold: float,
                 # monitor's pre-dispatch boundary when no wire clock is supplied.
                 field = "claude_observed_at" if provider == "claude" else "codex_active_observed_at"
                 flat[field] = flat.get(field) or proof["started_at"]
-            state_db.quota_save(ak, flat, email=acc.get("email"), expected_state_key=expected)
+            if provider == "antigravity" and (observed := flat.get("antigravity_summary")):
+                from .oauth.antigravity_summary_cache import QuotaTarget
+                if observed["scope"] != QuotaTarget.from_account(live).scope:
+                    return {}, {"action": "skipped:newer_quota_state", "utils": []}
+            saved = state_db.quota_save(ak, flat, email=acc.get("email"), expected_state_key=expected)
+            if saved is False:
+                return {}, {"action": "skipped:newer_quota_state", "utils": []}
             fresh = (provider != "openai" or reason_before != "quota"
                      or _usage_has_any_quota_signal(usage) or openai_credits_usable(ak, usage))
             result = evaluate_and_toggle_by_usage(ak, usage, threshold=threshold, fresh=fresh,

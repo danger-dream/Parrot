@@ -146,9 +146,12 @@ async def test_changed_catalog_parameters_abort_prepared_request(m, monkeypatch)
         await channel.build_upstream_request({"model": model, "input": "hello"}, model)
 
 
-def test_unknown_xhigh_mapping_is_not_silently_downgraded(m):
+def test_unverified_ordinary_level_mapping_is_not_invented(m):
+    payload = {"model": "gemini-unknown", "input": "hello"}
     with pytest.raises(GuardError, match="no verified xhigh"):
-        m["codec"].responses_to_gemini({"model": "gemini-unknown", "input": "hello", "reasoning": {"effort": "xhigh"}})
+        m["codec"].responses_to_gemini({**payload, "reasoning": {"effort": "xhigh"}})
+    unsupported = m["codec"].responses_to_gemini({**payload, "reasoning": {"effort": "max"}})
+    assert "thinkingConfig" not in unsupported.get("generationConfig", {})
     claude = m["codec"].responses_to_gemini({"model": "claude-opus-5-5-high", "input": "hello", "reasoning": {"effort": "xhigh"}})
     assert claude["generationConfig"]["thinkingConfig"]["thinkingBudget"] == 32768
 
@@ -229,7 +232,7 @@ async def test_catalog_driven_dynamic_family_respects_claude_argon_and_non_varia
         _body("gemini-3-flash", "responses", "low"), "gemini-3-flash", ingress_protocol="responses",
     )
     flash_thinking = json.loads(flash_req.body)["request"]["generationConfig"]["thinkingConfig"]
-    assert flash_thinking == {"thinkingLevel": "low", "includeThoughts": True}
+    assert flash_thinking == {"thinkingLevel": "LOW", "includeThoughts": True}
 
 
 @pytest.mark.asyncio

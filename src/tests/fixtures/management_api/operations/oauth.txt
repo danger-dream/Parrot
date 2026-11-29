@@ -51,3 +51,7 @@ confirmOAuthQoderDevice
 listOAuthOpenAiResetCredits
 planOAuthClaudeReset
 executeOAuthClaudeReset
+getOAuthAntigravityAccount
+refreshOAuthAntigravityStatus
+planOAuthAntigravityReset
+executeOAuthAntigravityReset

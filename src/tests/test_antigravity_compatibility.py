@@ -354,7 +354,7 @@ async def test_argon_conflicts_budget_and_ambiguous_bare_fail_without_default(m,
 
 
 @pytest.mark.asyncio
-async def test_argon_no_summary_request_and_other_gemini_are_unchanged(m, monkeypatch):
+async def test_argon_preserves_summary_policy_and_plain_gemini_uses_proto_enums(m, monkeypatch):
     wire, _, _ = await _wire(m, monkeypatch, _body("responses", MODEL))
     assert wire["request"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "medium", "includeThoughts": True}
     explicit_none = _body("responses", MODEL)
@@ -366,11 +366,62 @@ async def test_argon_no_summary_request_and_other_gemini_are_unchanged(m, monkey
     wire_chat_none, _, _ = await _wire(m, monkeypatch, chat_none, "chat")
     assert wire_chat_none["request"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "medium", "includeThoughts": False}
     wire, _, _ = await _wire(m, monkeypatch, _body("responses", "gemini-3-pro", "minimal"))
-    assert wire["request"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "minimal", "includeThoughts": True}
+    assert wire["request"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL", "includeThoughts": True}
     pro_none = _body("responses", "gemini-3-pro", "minimal")
     pro_none["reasoning"]["summary"] = "none"
     wire_pro_none, _, _ = await _wire(m, monkeypatch, pro_none)
-    assert wire_pro_none["request"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "minimal", "includeThoughts": False}
+    assert wire_pro_none["request"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL", "includeThoughts": False}
+
+
+@pytest.mark.parametrize("ingress", ["responses", "chat", "anthropic"])
+@pytest.mark.asyncio
+async def test_gemini_25_uses_thinking_budget_on_the_wire(m, monkeypatch, ingress):
+    model = "gemini-2.5-flash"
+    body = _body(ingress, model, "medium")
+    budget = 8192
+    if ingress == "anthropic":
+        budget = 1234
+        body["thinking"] = {"type": "enabled", "budget_tokens": budget}
+    before = copy.deepcopy(body)
+    wire, _, _ = await _wire(m, monkeypatch, body, ingress)
+    assert wire["model"] == model
+    gen = wire["request"]["generationConfig"]
+    assert gen["thinkingConfig"] == {"thinkingBudget": budget, "includeThoughts": True}
+    assert gen["temperature"] == .4 and gen["topP"] == .7
+    assert body == before
+
+
+@pytest.mark.parametrize("model, reasoning, expected", [
+    pytest.param("gemini-2.5-flash", None, None, id="no-inferred-default"),
+    pytest.param("gemini-2.5-flash", {"effort": "none"}, {"thinkingBudget": 0}, id="flash-off"),
+    pytest.param("gemini-2.5-pro", {"effort": "none"}, None, id="pro-not-disabled"),
+    pytest.param("gemini-2.5-pro", {"effort": "high", "budget_tokens": 4096, "summary": "none"},
+                 {"thinkingBudget": 4096, "includeThoughts": False}, id="budget-beats-effort"),
+    pytest.param("gemini-2.5-flash", {"budget_tokens": 4096}, {"thinkingBudget": 4096, "includeThoughts": True},
+                 id="budget-only"),
+    pytest.param("gemini-2.5-flash-lite", {"effort": "xhigh"}, {"thinkingBudget": 24576, "includeThoughts": True},
+                 id="existing-token-map-not-enum"),
+    pytest.param("gemini-2.5-flash", {"effort": "max"}, None, id="no-guessed-max"),
+])
+def test_gemini_25_ag_reuses_native_budget_conversion(m, model, reasoning, expected):
+    from src.providers import gemini_codec
+
+    payload = {"model": model, "input": "hello"}
+    if reasoning is not None:
+        payload["reasoning"] = reasoning
+    for codec in (m["codec"], gemini_codec):
+        request = codec.responses_to_gemini(payload)
+        assert request.get("generationConfig", {}).get("thinkingConfig") == expected
+
+
+@pytest.mark.parametrize("model, level", [
+    ("gemini-3-flash", "MEDIUM"),
+    ("gemini-2.50-flash", "MEDIUM"),
+    ("gemini-2.5-flash-image", "medium"),
+])
+def test_ordinary_thinking_level_does_not_infer_other_budgets(m, model, level):
+    request = m["codec"].responses_to_gemini({"model": model, "input": "hello", "reasoning": {"effort": "medium"}})
+    assert request["generationConfig"]["thinkingConfig"] == {"thinkingLevel": level, "includeThoughts": True}
 
 
 def test_scheduler_resolves_before_cooldown_and_respects_selected_disabled_and_endpoint(m, monkeypatch):

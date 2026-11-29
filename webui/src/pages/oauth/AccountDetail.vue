@@ -24,6 +24,7 @@ import OpenAiCreditsPanel from './OpenAiCreditsPanel.vue'
 import UsageView from './UsageView.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
 import QoderPanel from './QoderPanel.vue'
+import AntigravityPanel from './AntigravityPanel.vue'
 import SettingRow from '@/components/SettingRow.vue'
 import SubBlock from '@/components/SubBlock.vue'
 import UsageTiles, { type UsageTile } from '@/components/UsageTiles.vue'
@@ -646,6 +647,7 @@ function onPanelChanged(): void {
       <OpenAiCreditsPanel v-if="provider === 'openai'" :account-id="id" :revision="acc.revision" :scope="scope" :tick="panelTick" :resetting="busy === 'reset'" @reset="quotaReset" />
       <WorkBuddyPanel v-if="provider === 'workbuddy'" :account-id="id" :revision="acc.revision" :scope="scope" :tick="panelTick" @changed="onPanelChanged" />
       <ZhipuPanel v-if="provider === 'zhipu'" :account-id="id" :revision="acc.revision" :scope="scope" :tick="panelTick" @changed="onPanelChanged" />
+      <AntigravityPanel v-if="provider === 'antigravity'" :account-id="id" :name="acc.displayName" :revision="acc.revision" :scope="scope" :tick="panelTick" @changed="onPanelChanged" />
       <QoderPanel v-if="provider === 'qoder'" :account-id="id" :revision="acc.revision" :scope="scope" :tick="panelTick" @changed="onPanelChanged" @relogin="startRelogin" />
 
       <AddAccountModal :open="Boolean(relogin)" :relogin="relogin" @close="relogin = null" @created="(relogin = null), load()" />
