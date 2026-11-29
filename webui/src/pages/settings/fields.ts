@@ -61,9 +61,9 @@ export const API_KEY_CONCURRENCY_FIELDS: FieldDef[] = [
 ]
 
 export const QUOTA_MONITOR_FIELDS: FieldDef[] = [
-  { key: 'enabled', label: '启用额度监控', type: 'bool', hint: '定时读取每个 OAuth 账号的用量，任一指标达到阈值就自动暂停该账号，额度重置后自动恢复。' },
+  { key: 'enabled', label: '启用额度监控', type: 'bool', hint: '定时读取 OAuth 额度，按提供商和适用窗口暂停对应账号或模型池；重置不代表已恢复。' },
   { key: 'intervalSeconds', label: '检查间隔', type: 'int', min: 10, max: 86400, unit: '秒', humanize: 'seconds', hint: '多久读取一次用量（10–86400 秒）。建议不少于 60 秒，过于频繁可能触发官方风控。' },
-  { key: 'thresholdPercent', label: '暂停阈值', type: 'float', min: 1, max: 100, unit: '%', hint: '5 小时、7 天等任一用量指标达到这个百分比就暂停账号（1–100）。常用 90 / 95 / 99。' },
+  { key: 'thresholdPercent', label: '暂停阈值', type: 'float', min: 1, max: 100, unit: '%', hint: '用于提供商支持的额度窗口或模型池（1–100）。常用 90 / 95 / 99。' },
 ]
 
 export const WEBSOCKET_FIELDS: FieldDef[] = [

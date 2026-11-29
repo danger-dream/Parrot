@@ -815,22 +815,14 @@ async def _redeem_locked(key, program, expected, org, grant_id, operation_id, jo
             return out
         flat = manager.flatten_usage(usage)
         previous = state_db.quota_load(key) or {}
-        try:
-            previous_raw = json.loads(previous.get("raw_data") or "{}")
-        except (TypeError, ValueError):
-            previous_raw = {}
-        prev_fable_util, _ = _fable_window(previous, previous_raw if isinstance(previous_raw, dict) else None)
-        curr_fable_util, _ = _fable_window(flat, usage)
         required = {"five_hour_util", "seven_day_util"}
         required.update(k for k in ("sonnet_util", "opus_util") if previous.get(k) is not None)
         known = all(isinstance(flat.get(k), (int, float)) and math.isfinite(flat[k]) for k in required)
-        if prev_fable_util is not None and curr_fable_util is None:
-            known = False
         out["usage"] = usage
+        state_db.quota_save(key, flat, expected_state_key=expected)
+        _patch_redeemed_status_in_db(key, program, grant_id, response, expected)
         if not known:
-            # A partial read cannot erase the prior evidence required to
-            # recover. Still show any new card status without touching limits.
-            state_db.quota_patch_claude_reset_status(key, usage, expected_state_key=expected)
+            # Save observed windows without treating omitted ones as recovered.
             out["quota_action"] = {"action": "quota_unknown_keep_disabled"}
         else:
             try:
@@ -839,8 +831,6 @@ async def _redeem_locked(key, program, expected, org, grant_id, operation_id, jo
                 out["quota_action"] = {"action": "resume_failed", "error_code": "runtime_state_clear_failed"}
                 out["state_error"] = type(exc).__name__
                 return out
-            state_db.quota_save(key, flat, expected_state_key=expected)
-            _patch_redeemed_status_in_db(key, program, grant_id, response, expected)
             out["quota_action"] = manager.evaluate_and_toggle_by_usage(key, usage, fresh=True, expected_state_key=expected)
             out["cleared_models"] = cleared
         # No blanket clear: Fable and unrelated/new restrictions retain their

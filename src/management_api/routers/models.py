@@ -132,6 +132,7 @@ def _source(source, facts: dict | None = None) -> ModelSourceData:
         effectiveRoutable=source.effective_routable,
         enabledOverride=source.enabled_override,
         unavailableReason=source.unavailable_reason,
+        restrictions=list(source.restrictions) if source.restrictions is not None else None,
         effectiveMetadata=dict(source.effective_metadata),
         valueSource=dict(source.value_source),
         constrainedBy={key: list(value) for key, value in source.constrained_by.items()},

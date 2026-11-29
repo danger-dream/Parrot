@@ -39,6 +39,8 @@ import httpx
 import websockets
 from fastapi import WebSocket
 from starlette.websockets import WebSocketDisconnect, WebSocketState
+
+from ..oauth import quota_recovery
 from websockets.exceptions import InvalidStatus, InvalidHandshake
 
 from .. import (
@@ -206,6 +208,7 @@ class _WsAttemptResult:
     upstream_protocol: str = "openai-responses"
     upstream_transport: str = "ws"
     translator_ctx: Optional[dict] = None
+    quota_trial_failed: bool = False
 
 
 @dataclass
@@ -215,11 +218,21 @@ class _WsTurnCapacity:
     api_key_lease: apikey_limiter.ApiKeyLease | None = None
     channel_key: str = ""
     channel_held: bool = False
+    quota_trial: quota_recovery.Trial | None = None
+
+    def claim_quota(self, ch: Channel, model: str, *, generates: bool) -> bool:
+        allowed, trial = quota_recovery.route(ch, model, claim=generates)
+        if not allowed or (trial is not None and not generates):
+            return False
+        self.quota_trial = trial
+        return True
 
     def release_channel(self) -> None:
         if not self.channel_held:
             return
         self.channel_held = False
+        quota_recovery.release(self.quota_trial)
+        self.quota_trial = None
         concurrency.release(self.channel_key)
 
     async def release_api_key(self) -> None:
@@ -238,10 +251,11 @@ class _WsTurnCapacity:
         self.api_key_lease = await apikey_limiter.acquire(api_key_name, None)
 
     async def acquire_channel(
-        self, channel_key: str, *, queue_wait_seconds: float,
+        self, channel: Channel, model: str, *, queue_wait_seconds: float, generates: bool,
     ) -> bool:
         if self.channel_held:
             raise RuntimeError("websocket turn already owns a channel slot")
+        channel_key = channel_state.effect_key(channel)
         selected = await concurrency.acquire_from_candidates(
             [(channel_key, channel_key)],
             max(0.0, float(queue_wait_seconds)),
@@ -250,6 +264,9 @@ class _WsTurnCapacity:
             return False
         self.channel_key = selected[0]
         self.channel_held = True
+        if not self.claim_quota(channel, model, generates=generates):
+            self.release_channel()
+            return False
         return True
 
     async def cleanup_after_attempt(
@@ -1388,6 +1405,8 @@ async def _run_ws_failover(
                 attempt_start_monotonic=attempt_started_monotonic,
                 turn_capacity=turn_capacity,
             )
+            if not result.ok and not result.request_finalized:
+                result.quota_trial_failed |= quota_recovery.failed(turn_capacity.quota_trial, ch, resolved_model, result)
         except asyncio.CancelledError:
             if not attempt_handed_off:
                 await await_ws_owned(_finish_cancelled_before_ws_attempt_handoff(
@@ -1494,7 +1513,8 @@ async def _run_ws_failover(
             return accepted
 
         if (
-            recovery_retry_allowed("oauthRefresh", cfg)
+            not result.quota_trial_failed
+            and recovery_retry_allowed("oauthRefresh", cfg)
             and os.environ.get("PARROT_NO_REFRESH") != "1"
             and ch.type == "oauth"
             and getattr(ch, "provider", "") != "zhipu"
@@ -1531,7 +1551,7 @@ async def _run_ws_failover(
 
         transient_kind = retryable_transient_error_kind(ch, result)
         if (
-            transient_retries_used < transient_limit
+            not result.quota_trial_failed and transient_retries_used < transient_limit
             and transient_retry_allowed(transient_kind, cfg)
         ):
             delay = await _wait_for_transient_retry(
@@ -1551,7 +1571,7 @@ async def _run_ws_failover(
                 continue
 
         from ..failover import _apply_codex_error_policy
-        codex_handled = _apply_codex_error_policy(ch, resolved_model, result)
+        codex_handled = result.quota_trial_failed or _apply_codex_error_policy(ch, resolved_model, result)
 
         # Same-candidate OAuth/transient retries reach this point only once, so
         # the terminal aggregate counts actual failed candidates rather than
@@ -1643,6 +1663,8 @@ async def _run_ws_failover(
                         attempt_start_monotonic=attempt_started_monotonic2,
                         turn_capacity=turn_capacity,
                     )
+                    if not result.ok and not result.request_finalized:
+                        result.quota_trial_failed |= quota_recovery.failed(turn_capacity.quota_trial, ch, resolved_model, result)
                 except asyncio.CancelledError:
                     if not attempt_handed_off2:
                         await await_ws_owned(_finish_cancelled_before_ws_attempt_handoff(
@@ -1840,6 +1862,11 @@ async def _try_ws_channel(
             upstream_protocol=ch_proto,
         )
 
+    generates = first_obj.get("generate") is not False and body.get("generate") is not False
+    if not turn_capacity.claim_quota(ch, resolved_model, generates=generates):
+        return _WsAttemptResult(outcome="candidate_guard", http_status=429,
+                                error_detail="OAuth quota pause is still active", upstream_protocol=ch_proto)
+
     cfg = config.get()
     timeouts = cfg.get("timeouts") or {}
     connect_timeout = int(timeouts.get("connect", 10))
@@ -1856,6 +1883,7 @@ async def _try_ws_channel(
             retry_attempt_id=retry_attempt_id,
             start_monotonic=start_monotonic,
             attempt_start_monotonic=attempt_start_monotonic,
+            quota_trial=turn_capacity.quota_trial,
         )
 
     try:
@@ -1943,7 +1971,7 @@ async def _try_ws_channel(
                 open_timeout=round_timeouts.connection + 0.5,
                 timing=timing,
                 round_timeouts=round_timeouts,
-                **({"reject_redirects": True} if (upstream_req.translator_ctx or {}).get(
+                **({"reject_redirects": True} if turn_capacity.quota_trial or (upstream_req.translator_ctx or {}).get(
                     "codex_workspace_routed") else {}),
             )
             if not timing.connection_complete:
@@ -1962,9 +1990,8 @@ async def _try_ws_channel(
                 connector.stats.last_latency_ms = int(connect_ms or 0)
             # Headers from a successful WS upgrade carry quota and per-turn state.
             ws_response = getattr(upstream_ws, "response", None)
-            _maybe_record_codex_ws_snapshot(
-                ch, ws_response, upstream_req.translator_ctx,
-            )
+            with quota_recovery.bound(turn_capacity.quota_trial):
+                _maybe_record_codex_ws_snapshot(ch, ws_response, upstream_req.translator_ctx)
             capture_turn_state(
                 upstream_req.translator_ctx,
                 getattr(ws_response, "headers", None),
@@ -2008,7 +2035,11 @@ async def _try_ws_channel(
                     close_downstream_on_terminal=False,
                     allow_failover_before_visible=(turn_number == 1),
                     identity_session=identity_session,
+                    quota_trial=turn_capacity.quota_trial,
+                    wire_url=upstream_req.url,
                 )
+                if not relay_result.ok and not relay_result.request_finalized:
+                    relay_result.quota_trial_failed |= quota_recovery.failed(turn_capacity.quota_trial, ch, resolved_model, relay_result)
                 if not timing.terminal:
                     await _persist_ws_route_round(
                         route_attempt_id,
@@ -2029,6 +2060,7 @@ async def _try_ws_channel(
                         and not relay_result.closed_after_accept):
                     full = None
                     if (turn_number not in recovered_turns
+                            and not relay_result.quota_trial_failed
                             and recovery_retry_allowed("codexWebsocketRecovery", cfg)):
                         full = rebuild_full_request(body, api_key_name=api_key_name,
                                                     channel_key=ch.key, model=resolved_model,
@@ -2083,13 +2115,14 @@ async def _try_ws_channel(
                             upstream_req.url, headers=upstream_req.headers, connector=connector,
                             proxy_bytes=proxy_bytes, open_timeout=round_timeouts.connection + 0.5,
                             timing=timing, round_timeouts=round_timeouts,
-                            **({"reject_redirects": True} if (upstream_req.translator_ctx or {}).get("codex_workspace_routed") else {}),
+                            **({"reject_redirects": True} if turn_capacity.quota_trial or (upstream_req.translator_ctx or {}).get("codex_workspace_routed") else {}),
                         )
                         if not timing.connection_complete:
                             timing.mark_handshake_complete()
                         connect_ms = timing.snapshot().connection_ms
                         ws_response = getattr(upstream_ws, "response", None)
-                        _maybe_record_codex_ws_snapshot(ch, ws_response, upstream_req.translator_ctx)
+                        with quota_recovery.bound(turn_capacity.quota_trial):
+                            _maybe_record_codex_ws_snapshot(ch, ws_response, upstream_req.translator_ctx)
                         capture_turn_state(upstream_req.translator_ctx, getattr(ws_response, "headers", None))
                         continue
                     # An opaque/expired history anchor belongs to the caller.
@@ -2272,8 +2305,8 @@ async def _try_ws_channel(
                 _sync_translated_body_to_ws_create(first_obj, body)
 
                 channel_acquired = await turn_capacity.acquire_channel(
-                    channel_state.effect_key(ch),
-                    queue_wait_seconds=queue_wait_s,
+                    ch, resolved_model, queue_wait_seconds=queue_wait_s,
+                    generates=first_obj.get("generate") is not False and body.get("generate") is not False,
                 )
                 if not channel_acquired:
                     await turn_capacity.release_api_key()
@@ -2669,6 +2702,7 @@ async def _run_codex_sse_fallback_session(
                 affinity_hit=affinity_hit, api_key_name=api_key_name, client_ip=client_ip,
                 fp_query=fp_query, client_key=client_key, retry_attempt_id=retry_attempt_id,
                 attempt_start_monotonic=attempt_start_monotonic,
+                quota_trial=turn_capacity.quota_trial,
             )
         finally:
             release_request_turn_serialization(body)
@@ -2742,7 +2776,7 @@ async def _run_codex_sse_fallback_session(
         except apikey_limiter.ApiKeyLimitError as exc:
             await _close_downstream(websocket, 4429, _trim_reason(exc.message))
             return first_result
-        acquired = await turn_capacity.acquire_channel(channel_state.effect_key(ch),
+        acquired = await turn_capacity.acquire_channel(ch, resolved_model, generates=True,
             queue_wait_seconds=float((cfg.get("concurrency") or {}).get("queueWaitSeconds", 30)))
         if not acquired:
             await turn_capacity.release_api_key()
@@ -2815,6 +2849,7 @@ async def _try_sse_channel(
     attempt_start_monotonic: float,
     keep_downstream_open: bool = False,
     on_terminal=None,
+    quota_trial: quota_recovery.Trial | None = None,
 ) -> _WsAttemptResult:
     ch_proto = getattr(ch, "protocol", "anthropic")
     if first_obj.get("generate") is False or body.get("generate") is False:
@@ -2845,8 +2880,10 @@ async def _try_sse_channel(
             api_key_name=api_key_name,
         )
         http_body = failover_runtime._candidate_budget_body(ch, resolved_model, http_body)
-        upstream_req = await ch.build_upstream_request(http_body, resolved_model, ingress_protocol="responses")
+        with quota_recovery.bound(quota_trial):
+            upstream_req = await ch.build_upstream_request(http_body, resolved_model, ingress_protocol="responses")
         oauth_manager.observe_request_credentials(ch, upstream_req)
+        quota_recovery.guard_http_dispatch(quota_trial, upstream_req)
         failover_runtime._validate_wire_payload_budget(
             ch,
             resolved_model,
@@ -2966,7 +3003,8 @@ async def _try_sse_channel(
 
     response = opened.response
     if isinstance(ch, OpenAIOAuthChannel):
-        failover_runtime._maybe_record_codex_snapshot(ch, response, upstream_req.translator_ctx)
+        with quota_recovery.bound(quota_trial):
+            failover_runtime._maybe_record_codex_snapshot(ch, response, upstream_req.translator_ctx)
         capture_turn_state(upstream_req.translator_ctx, response.headers)
     status = int(response.status_code)
     if isinstance(ch, GeminiApiChannel) and status != 401:
@@ -3220,6 +3258,8 @@ async def _try_sse_channel(
         request_elapsed_ms = int((time.monotonic() - start_monotonic) * 1000)
         if result.ok:
             total_ms = result.total_ms
+            if tracker.response_completed:
+                quota_recovery.successful(quota_trial, channel_state.effect_key(ch), resolved_model)
             finalize_policy.apply_success_health_effects(
                 finalize_policy.success_plan(),
                 scorer=scorer,
@@ -3272,6 +3312,7 @@ async def _try_sse_channel(
                 proxy_bytes_down=proxy_bytes.down,
             ))
         else:
+            result.quota_trial_failed |= quota_recovery.failed(quota_trial, ch, resolved_model, result)
             _apply_ws_error_health(result, ch, resolved_model)
             await await_ws_owned(asyncio.to_thread(
                 log_db.finish_error,
@@ -3398,7 +3439,7 @@ async def _try_sse_channel(
                 from .. import search_tool_wire
                 data = search_tool_wire.restore_object(data, upstream_req.dynamic_tool_map)
                 frame_text = _dump_frame(data)
-                _capture_codex_response_event(ch, upstream_req.translator_ctx, frame_text)
+                _capture_codex_response_event(ch, upstream_req.translator_ctx, frame_text, quota_trial=quota_trial)
                 tracker.feed_text(frame_text)
                 if repetition_error := upstream.output_repetition_error_event(tracker):
                     data = repetition_error
@@ -3743,6 +3784,8 @@ async def _relay_ws_session(
     close_downstream_on_terminal: bool = True,
     allow_failover_before_visible: bool = True,
     identity_session: dict[str, Any] | None = None,
+    quota_trial: quota_recovery.Trial | None = None,
+    wire_url: str = "",
 ) -> _WsAttemptResult:
     tracker = _WsTracker()
     result = _WsAttemptResult(
@@ -3862,6 +3905,8 @@ async def _relay_ws_session(
         request_elapsed_ms = int((time.monotonic() - start_monotonic) * 1000)
 
         if result.ok:
+            if tracker.response_completed:
+                quota_recovery.successful(quota_trial, channel_state.effect_key(ch), resolved_model)
             finalize_policy.apply_success_health_effects(
                 finalize_policy.success_plan(),
                 scorer=scorer,
@@ -3914,6 +3959,7 @@ async def _relay_ws_session(
                 proxy_bytes_down=proxy_bytes.down,
             ))
         else:
+            result.quota_trial_failed |= quota_recovery.failed(quota_trial, ch, resolved_model, result)
             _apply_ws_error_health(result, ch, resolved_model)
             await await_ws_owned(asyncio.to_thread(
                 log_db.finish_error,
@@ -4000,6 +4046,7 @@ async def _relay_ws_session(
         payload_to_send: str | bytes = _dump_frame(
             order_codex_ws_frame(first_upstream_obj, channel=ch)
         )
+        quota_recovery.guard_dispatch(quota_trial, translator_ctx, wire_url=wire_url)
         on_dispatch()
         proxy_bytes.count(up=_frame_size(payload_to_send))
         await wait_ws_round_io(
@@ -4084,6 +4131,7 @@ async def _relay_ws_session(
             timing=timing, round_timeouts=round_timeouts,
             timeout_label_seconds=first_byte_timeout,
             commit_retryable_errors=not allow_failover_before_visible,
+            quota_trial=quota_trial,
         ))
         active_downstream_task = asyncio.create_task(downstream_to_upstream())
         owned_tasks.update((first_read_task, active_downstream_task))
@@ -4216,7 +4264,7 @@ async def _relay_ws_session(
                     skip_event_types=(),
                     blacklist_before_error=True,
                     on_text_frame=lambda frame: _capture_codex_response_event(
-                        ch, translator_ctx, frame
+                        ch, translator_ctx, frame, quota_trial=quota_trial,
                     ),
                     timing=timing,
                     round_timeouts=round_timeouts,
@@ -4695,7 +4743,8 @@ def _maybe_record_codex_ws_snapshot(
 
 
 def _capture_codex_response_event(
-    ch: Channel | None, translator_ctx: dict | None, frame: str | bytes,
+    ch: Channel | None, translator_ctx: dict | None, frame: str | bytes, *,
+    quota_trial: quota_recovery.Trial | None = None,
 ) -> bool:
     captured = capture_turn_state_event(translator_ctx, frame)
     if isinstance(ch, OpenAIOAuthChannel):
@@ -4711,14 +4760,15 @@ def _capture_codex_response_event(
             event = None
         if isinstance(event, dict) and event.get("type") == "codex.rate_limits":
             from .. import failover
-            failover._maybe_record_codex_rate_limits_event(ch, event)
+            with quota_recovery.bound(quota_trial):
+                failover._maybe_record_codex_rate_limits_event(ch, event)
     return captured
 
 
 def _apply_ws_error_health(result, ch, resolved_model) -> None:
     from ..failover import _apply_codex_error_policy
     capture_error_advice(result, codex=isinstance(ch, OpenAIOAuthChannel))
-    if _apply_codex_error_policy(ch, resolved_model, result):
+    if getattr(result, "quota_trial_failed", False) or _apply_codex_error_policy(ch, resolved_model, result):
         return
     if result.error_code in WS_RESET_CODES:
         result.outcome = "connection_lifecycle"
@@ -4985,6 +5035,7 @@ async def _recv_until_first_visible_ws_event(
     round_timeouts: RoundTimeouts,
     timeout_label_seconds: float | int | None = None,
     commit_retryable_errors: bool = False,
+    quota_trial: quota_recovery.Trial | None = None,
 ) -> str | bytes | None:
     step = await read_until_first_responses_ws_visible_event(
         upstream_ws,
@@ -5000,7 +5051,7 @@ async def _recv_until_first_visible_ws_event(
         timeout_label_seconds=timeout_label_seconds if timeout_label_seconds is not None else first_wait,
         use_tracker_error_detail=True,
         on_text_frame=lambda frame: _capture_codex_response_event(
-            channel, translator_ctx, frame,
+            channel, translator_ctx, frame, quota_trial=quota_trial,
         ),
         timing=timing,
         round_timeouts=round_timeouts,

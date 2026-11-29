@@ -4732,6 +4732,7 @@ export interface components {
             quota: boolean;
             /** Message */
             message?: string | null;
+            restriction?: components["schemas"]["OAuthRestrictionData"] | null;
         };
         /** ChannelData */
         ChannelData: {
@@ -5178,6 +5179,8 @@ export interface components {
             cooldowns: components["schemas"]["ChannelCooldownData"][];
             /** Problemreasons */
             problemReasons: string[];
+            /** Restrictions */
+            restrictions?: components["schemas"]["OAuthRestrictionData"][] | null;
             /** Weakmodels */
             weakModels?: components["schemas"]["WeakModelData"][];
         };
@@ -5484,6 +5487,7 @@ export interface components {
             until?: string | null;
             /** Message */
             message?: string | null;
+            restriction?: components["schemas"]["OAuthRestrictionData"] | null;
             /** Revision */
             revision: string;
         };
@@ -6919,6 +6923,8 @@ export interface components {
             effectiveAvailable: boolean;
             /** Unavailablereason */
             unavailableReason?: string | null;
+            /** Restrictions */
+            restrictions?: components["schemas"]["OAuthRestrictionData"][];
         };
         /** ImageAccountStatePatch */
         ImageAccountStatePatch: {
@@ -7925,6 +7931,8 @@ export interface components {
             unavailableReason: string | null;
             /** Revision */
             revision: string;
+            /** Restrictions */
+            restrictions?: components["schemas"]["OAuthRestrictionData"][] | null;
         };
         /** MediaSourcePatch */
         MediaSourcePatch: {
@@ -8428,6 +8436,8 @@ export interface components {
             channel?: {
                 [key: string]: unknown;
             } | null;
+            /** Restrictions */
+            restrictions?: components["schemas"]["OAuthRestrictionData"][] | null;
         };
         /** ModelSourceRequest */
         ModelSourceRequest: {
@@ -9075,6 +9085,8 @@ export interface components {
             /** Revision */
             revision: string;
             card?: components["schemas"]["OAuthAccountCardData"] | null;
+            /** Restrictions */
+            restrictions?: components["schemas"]["OAuthRestrictionData"][];
         };
         /** OAuthClearedCountData */
         OAuthClearedCountData: {
@@ -9390,6 +9402,8 @@ export interface components {
              * @default false
              */
             globallyDisabled: boolean;
+            /** Restrictions */
+            restrictions?: components["schemas"]["OAuthRestrictionData"][];
         };
         /** OAuthModelListData */
         OAuthModelListData: {
@@ -9429,6 +9443,13 @@ export interface components {
             total: number;
             /** Hasnext */
             hasNext: boolean;
+        };
+        /** OAuthPauseWindowData */
+        OAuthPauseWindowData: {
+            /** Id */
+            id: string;
+            /** Upstreamresetat */
+            upstreamResetAt?: string | null;
         };
         /**
          * OAuthPlanFactsData
@@ -9543,6 +9564,48 @@ export interface components {
             /** Requestid */
             requestId: string;
         };
+        /** OAuthRestrictionData */
+        OAuthRestrictionData: {
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "account" | "pool" | "model" | "media";
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "quota" | "cooldown" | "frozen" | "rate_limit" | "validation_required" | "plan_excluded" | "provider_restriction" | "account_pause" | "rule_pause" | "manual_disabled" | "auth_error" | "provider_disabled" | "rule_disabled" | "account_disabled";
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "enable_account" | "update_key" | "relogin" | "resolve_and_enable" | "review_account" | "verify_quota" | "manual_clear" | "contact_provider" | "retry" | "check_plan";
+            /** Reasoncode */
+            reasonCode?: string | null;
+            /** Poolid */
+            poolId?: string | null;
+            /** Modelid */
+            modelId?: string | null;
+            /** Modelcount */
+            modelCount?: number | null;
+            /** Windows */
+            windows?: components["schemas"]["OAuthPauseWindowData"][];
+            /** Purpose */
+            purpose?: ("image" | "video") | null;
+            /** Ruleid */
+            ruleId?: string | null;
+            /** Rulename */
+            ruleName?: string | null;
+            /** Rulecategory */
+            ruleCategory?: string | null;
+            /** Upstreamresetat */
+            upstreamResetAt?: string | null;
+            /** Localretryat */
+            localRetryAt?: string | null;
+            /** Timingvaries */
+            timingVaries?: boolean | null;
+        };
         /** OAuthRevisionData */
         OAuthRevisionData: {
             /** Revision */
@@ -9576,6 +9639,7 @@ export interface components {
             ruleName?: string | null;
             /** Category */
             category?: string | null;
+            restriction?: components["schemas"]["OAuthRestrictionData"] | null;
         };
         /** OAuthSettingsData */
         OAuthSettingsData: {

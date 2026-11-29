@@ -9,6 +9,7 @@ from typing import Annotated
 from pydantic import Field, model_validator
 
 from .base import StrictSchema
+from .oauth_pause import OAuthRestrictionData
 
 
 class ImageSettingsData(StrictSchema):
@@ -47,6 +48,7 @@ class ImageAccountStateData(StrictSchema):
     independentAllowed: bool = False
     effectiveAvailable: bool = False
     unavailableReason: str | None = None
+    restrictions: list[OAuthRestrictionData] = Field(default_factory=list)
 
 
 class ImageAccountStatePatch(StrictSchema):
@@ -157,6 +159,7 @@ class MediaSourceData(StrictSchema):
     canEnable: bool
     unavailableReason: str | None
     revision: str
+    restrictions: list[OAuthRestrictionData] | None = None
 
 
 class MediaSourcesData(StrictSchema):

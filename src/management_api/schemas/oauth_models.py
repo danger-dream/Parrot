@@ -7,6 +7,7 @@ from datetime import datetime
 from pydantic import Field
 
 from .base import StrictSchema
+from .oauth_pause import OAuthRestrictionData
 from .oauth import OAuthPageMeta
 
 
@@ -26,6 +27,7 @@ class OAuthModelData(StrictSchema):
     reasoningEfforts: list[str] = Field(default_factory=list)
     # Disabled in the model center and not re-enabled for this account.
     globallyDisabled: bool = False
+    restrictions: list[OAuthRestrictionData] = Field(default_factory=list)
 
 
 class OAuthModelListData(StrictSchema):

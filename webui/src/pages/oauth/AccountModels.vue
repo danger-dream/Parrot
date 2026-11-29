@@ -4,6 +4,7 @@ import { ListChecks, RefreshCw } from '@lucide/vue'
 import { api, ApiError } from '@/api/client'
 import { toast } from '@/stores/ui'
 import { capacity, dateTime } from '@/utils/format'
+import { pauseLabel, pauseTitle, pauseTone } from '@/utils/oauthPause'
 import Badge from '@/components/ui/Badge.vue'
 import Btn from '@/components/ui/Btn.vue'
 import CheckList from '@/components/ui/CheckList.vue'
@@ -13,7 +14,7 @@ import Switch from '@/components/ui/Switch.vue'
 import DetailSection from '@/components/DetailSection.vue'
 import ModelList from '@/components/ModelList.vue'
 import ModelListRow from '@/components/ModelListRow.vue'
-import { accountPath, errorToast, fetchAllPages, notifyChanged, runOperation } from './oauthApi'
+import { accountPath, errorToast, fetchAllPages, notifyChanged, oauthBus, runOperation } from './oauthApi'
 import { effortText, metadataSourceLabel, TIER_LABEL, type ModelData } from './meta'
 import { errorTitle } from '@/utils/errors'
 
@@ -46,6 +47,9 @@ async function load(): Promise<void> {
   }
 }
 watch(() => props.accountId, load, { immediate: true })
+watch(() => oauthBus.version, () => {
+  if (!oauthBus.changed || oauthBus.changed === props.accountId) void load()
+})
 
 const unusable = (m: ModelData) => m.disabled || Boolean(m.globallyDisabled)
 const cooling = (m: ModelData) => m.cooldownPermanent || Boolean(m.cooldownUntil && Date.parse(m.cooldownUntil) > Date.now())
@@ -59,10 +63,6 @@ const sorted = computed(() =>
     || Number(cooling(b)) - Number(cooling(a))
     || a.modelId.localeCompare(b.modelId)),
 )
-function coolText(m: ModelData): string {
-  const t = dateTime(m.cooldownUntil!)
-  return new Date(m.cooldownUntil!).toDateString() === new Date().toDateString() ? t.slice(6) : t
-}
 const filtered = computed(() => {
   const s = q.value.trim().toLowerCase()
   return s ? sorted.value.filter((m) => m.modelId.toLowerCase().includes(s) || m.name.toLowerCase().includes(s)) : sorted.value
@@ -178,7 +178,7 @@ const hasMaxCtx = (m: ModelData) => Boolean(m.maxContextWindow && m.contextWindo
 </script>
 
 <template>
-  <DetailSection title="模型" :note="items.length ? `${enabledCount}/${items.length} 可用` : ''">
+  <DetailSection title="模型" :note="items.length ? `${enabledCount}/${items.length} 配置启用` : ''">
     <template #actions>
       <Btn v-if="items.length && !editing" variant="ghost" size="sm" @click="startBulk"><ListChecks /> 批量</Btn>
       <Btn variant="ghost" size="sm" :loading="syncing" @click="sync"><RefreshCw /> 同步模型</Btn>
@@ -211,8 +211,10 @@ const hasMaxCtx = (m: ModelData) => Boolean(m.maxContextWindow && m.contextWindo
         >
           <template #badges>
             <Badge v-if="m.globallyDisabled" tone="neutral" title="模型中心已全局停用这个模型，这里的开关只决定账号自己是否提供它">全局停用</Badge>
-            <Badge v-if="m.cooldownPermanent" tone="red">永久冻结</Badge>
-            <Badge v-else-if="cooling(m)" tone="orange">冷却至 {{ coolText(m) }}</Badge>
+            <Badge v-if="m.disabled" tone="neutral">本账号停用</Badge>
+            <Badge v-for="(fact, i) in m.restrictions" :key="i" :tone="pauseTone(fact)" :title="pauseTitle([fact])">
+              {{ fact.scope === 'account' && fact.kind === 'quota' ? '受账号额度限制' : pauseLabel(fact) }}
+            </Badge>
           </template>
           <button v-if="hasMaxCtx(m)" type="button" class="maxctx" :disabled="busyId === m.modelId" @click="setMaxContext(m, !m.maxContextDefault)">
             默认最大上下文：<b :class="m.maxContextDefault ? 'c-green' : ''">{{ m.maxContextDefault ? '开' : '关' }}</b>

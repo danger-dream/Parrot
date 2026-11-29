@@ -11,6 +11,7 @@ import { compact, integer } from '@/utils/format'
 import type { OutcomeItem } from '@/utils/outcomes'
 import { ov } from './data'
 import { promptOf } from './metrics'
+import { channelRestrictions, compactPause, pauseTitle } from '@/utils/oauthPause'
 
 defineProps<{ ready: boolean }>()
 
@@ -40,9 +41,15 @@ function briefError(raw: string | null | undefined): string {
  * What is wrong, naming the models: cooldowns first, then today's failed attempts with the latest
  * error. Both come from the same attempts as the strip and the failure count on the right.
  */
-function problemOf(c: Status, failures: Failure[], tone: string): { label: string; tone: string } | null {
+function problemOf(c: Status, failures: Failure[], tone: string): { label: string; tone: string; title?: string } | null {
+  const oauth = c.type === 'oauth' || c.id.startsWith('oauth:')
+  if (oauth) {
+    const restrictions = channelRestrictions(c)
+    const status = compactPause(restrictions)
+    if (status) return { label: `${status.reason} · ${status.timing}`, tone: status.tone === 'red' ? 'r' : status.tone === 'orange' ? 'o' : 'muted', title: pauseTitle(restrictions) }
+  }
   const cool = c.cooldowns || []
-  if (cool.length) {
+  if (!oauth && cool.length) {
     const permanent = cool.some((x) => x.state === 'permanent')
     const kind = permanent ? '永久冷却' : cool.every((x) => x.quota) ? '额度冷却' : '冷却中'
     const names = cool.map((x) => (x.model === '__account__' ? '全部模型' : x.model)).filter(Boolean)
@@ -69,7 +76,7 @@ function latestFailure(failures: Failure[]): string | null {
 const all = computed(() => {
   const today = new Map(ov.channels.map((r) => [r.key, r.metrics]))
   return (catalog.status?.channels || [])
-    .filter((c) => c.enabled)
+    .filter((c) => c.enabled || (c.id.startsWith('oauth:') && channelRestrictions(c).length && (ov.outcomes?.items[c.id]?.total || 0) > 0))
     .map((c) => {
       const o = ov.outcomes?.items[c.id]
       const m = today.get(c.id)
@@ -143,7 +150,7 @@ function openRow(r: { id: string; failedRequest: string | null }): void {
         <ProviderIcon :provider="channelProvider(r.id)" :size="22" />
         <div class="main">
           <span class="name truncate">{{ r.name }}</span>
-          <span v-if="r.health" class="sub truncate" :class="r.health.tone" :title="r.health.label">{{ r.health.label }}</span>
+          <span v-if="r.health" class="sub truncate" :class="r.health.tone" :title="r.health.title || r.health.label">{{ r.health.label }}</span>
           <span v-else class="sub">今日 {{ integer(r.today) }} 次 · {{ compact(r.tokens) }} Token</span>
         </div>
         <OutcomeStrip :item="r.outcome" :from="ov.outcomes?.from" :count="24" :elapsed="elapsed" :width="3" :gap="1" :height="16" />

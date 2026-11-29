@@ -11,6 +11,8 @@ import Empty from '@/components/ui/Empty.vue'
 import Skeleton from '@/components/ui/Skeleton.vue'
 import Switch from '@/components/ui/Switch.vue'
 import { PROVIDER_NAME } from './labels'
+import OAuthPauseSummary from '@/components/OAuthPauseSummary.vue'
+import { compactPause, pauseTitle } from '@/utils/oauthPause'
 
 type Source = Schemas['MediaSourceData']
 
@@ -51,6 +53,9 @@ async function toggle(s: Source, v: boolean): Promise<void> {
 function kindOf(id: string): string {
   return id.startsWith('api:') ? 'API 渠道' : 'OAuth 账号'
 }
+function pause(s: Source) {
+  return s.sourceId.startsWith('oauth:') ? compactPause(s.restrictions || []) : null
+}
 </script>
 
 <template>
@@ -65,11 +70,13 @@ function kindOf(id: string): string {
           <p class="n">
             <button type="button" class="lk truncate" :title="s.sourceId" @click="openChannel(s.sourceId)">{{ s.label }}</button>
             <Badge tone="purple">{{ PROVIDER_NAME[s.provider] || s.provider }}</Badge>
-            <Badge v-if="s.enabled && s.effectiveAvailable" tone="green" dot>可用</Badge>
+            <Badge v-if="s.enabled && s.effectiveAvailable && pause(s)" tone="orange" dot>部分模型受限</Badge>
+            <Badge v-else-if="s.enabled && s.effectiveAvailable" tone="green" dot>可用</Badge>
             <Badge v-else-if="s.enabled" tone="orange" dot>暂不可用</Badge>
             <Badge v-else dot>已停用</Badge>
           </p>
           <p class="sub">{{ kindOf(s.sourceId) }}<template v-if="s.unavailableReason && !s.effectiveAvailable"> · {{ s.unavailableReason }}</template></p>
+          <OAuthPauseSummary v-if="pause(s)" :status="pause(s)!" :title="pauseTitle(s.restrictions || [], Date.now(), kind)" />
         </div>
         <Switch
           :model-value="s.enabled"

@@ -3,11 +3,13 @@ import { computed } from 'vue'
 import { ChevronRight, GripVertical, RefreshCw } from '@lucide/vue'
 import { compact, dateTime, pctValue, usd } from '@/utils/format'
 import ProviderIcon from '@/components/ProviderIcon.vue'
+import OAuthPauseSummary from '@/components/OAuthPauseSummary.vue'
 import OutcomeStrip from '@/components/ui/OutcomeStrip.vue'
 import type { OutcomeItem } from '@/utils/outcomes'
 import Switch from '@/components/ui/Switch.vue'
 import { cacheShare, localUsageLine, promptTokens, tps } from './channelStats'
-import { accountAlerts, hitWindowKeys, planFacts, planText } from './facts'
+import { accountPauseSummary, planFacts, planText } from './facts'
+import { usageTimeText, usageTimeTitle } from '@/utils/oauthPause'
 import { accountState, countdown, noteLabel, num, providerMeta, quotaLabel, remainingAmount, usageValue, type AccountSummary } from './meta'
 
 const props = defineProps<{
@@ -27,9 +29,7 @@ const a = computed(() => props.account)
 const card = computed(() => a.value.card || null)
 const state = computed(() => accountState(a.value))
 const plan = computed(() => planText(a.value, card.value?.plan, card.value?.usageSections))
-const alerts = computed(() => accountAlerts(a.value, card.value, { now: props.now }))
-const quotaPaused = computed(() => a.value.disabledReason === 'quota' || a.value.quotaLimited || card.value?.statusTag === 'quotaDisabled')
-const hitKeys = computed(() => hitWindowKeys(card.value?.usageSections, { quotaPaused: quotaPaused.value, disabledUntil: a.value.disabledUntil }))
+const pause = computed(() => accountPauseSummary(a.value, props.now))
 const QUOTA_FACT_LABELS = new Set(['积分', '官方重置', '重置卡'])
 const quotaFacts = computed(() =>
   planFacts(a.value, card.value?.plan, card.value?.usageSections).filter((f) => QUOTA_FACT_LABELS.has(f.label)),
@@ -45,13 +45,8 @@ function remaining(i: Item): number | null {
   const used = num(i.usedPercent)
   return used == null ? null : 100 - used
 }
-function isExpiry(it: Item): boolean {
-  return it.label === '套餐' || it.note === 'resetsAt=最近到期'
-}
 function itemReset(it: Item): string {
-  if (!it.resetsAt) return ''
-  if (isExpiry(it)) return it.resetsAt.startsWith('9999') ? '' : `${dateTime(it.resetsAt)} 到期`
-  return countdown(it.resetsAt, props.now)
+  return usageTimeText(it, at => countdown(at, props.now))
 }
 function itemNote(it: Item): string {
   if (it.note === 'resetsAt=最近到期') return '最近到期'
@@ -61,7 +56,7 @@ const quotas = computed(() => {
   const items = (card.value?.usageSections || [])
     .filter((s) => s.id !== 'credits' && s.id !== 'antigravityCredits' && s.id !== 'claudeReset')
     .map((s) => (s.id === 'qoderCredits' ? { ...s, items: s.items.filter((i) => i.label !== '套餐') } : s))
-    .flatMap((s) => s.items.map((it) => ({ ...it, label: quotaLabel(s, it), hit: hitKeys.value.has(`${s.id}:${it.label}`) })))
+    .flatMap((s) => s.items.map((it) => ({ ...it, label: quotaLabel(s, it) })))
   const bars = items.filter((i) => remaining(i) != null).slice(0, 6)
   const values = items.filter((i) => remaining(i) == null && (usageValue(i) || i.note)).slice(0, Math.max(1, 5 - bars.length))
   return { bars, values }
@@ -96,7 +91,7 @@ function tone(left: number | null): string {
     </div>
 
     <div class="c-state">
-      <span class="badge" :class="`b-${state.tone}`">{{ state.label }}</span>
+      <span class="badge" :class="`b-${state.tone}`">{{ state.key === 'quota' ? '额度暂停' : state.label }}</span>
       <p class="sub">优先级 #{{ priority }}</p>
     </div>
 
@@ -124,16 +119,13 @@ function tone(left: number | null): string {
     </div>
 
     <div class="c-quota">
-      <div v-if="alerts.length" class="alerts">
-        <p v-for="(al, i) in alerts" :key="i" class="alert" :class="`t-${al.tone}`">{{ al.text }}</p>
-      </div>
+      <OAuthPauseSummary v-if="pause" :status="pause" />
       <div v-for="(q, i) in quotas.bars" :key="i" class="q">
         <div class="qh">
           <span class="ql-wrap">
-            <span class="ql" :class="{ hit: q.hit }">{{ q.label }}</span>
-            <span v-if="q.hit" class="hit-tag">已撞限</span>
+            <span class="ql">{{ q.label }}</span>
           </span>
-          <span class="qv">剩余 <b class="num" :class="tone(remaining(q))">{{ pctValue(remaining(q) ?? 0) }}</b><template v-if="remainingAmount(q)"> · {{ remainingAmount(q) }}</template><template v-if="itemReset(q)"> · {{ itemReset(q) }}</template></span>
+          <span class="qv" :title="usageTimeTitle(q)">剩余 <b class="num" :class="tone(remaining(q))">{{ pctValue(remaining(q) ?? 0) }}</b><template v-if="remainingAmount(q)"> · {{ remainingAmount(q) }}</template><template v-if="itemReset(q)"> · {{ itemReset(q) }}</template></span>
         </div>
         <div class="bar"><span :class="tone(remaining(q))" :style="{ width: `${Math.max(0, Math.min(100, remaining(q) ?? 0))}%` }" /></div>
         <p v-if="localUsageLine(q.local, q)" class="qf num">{{ localUsageLine(q.local, q) }}</p>
@@ -150,7 +142,7 @@ function tone(left: number | null): string {
           <dd :class="[f.tone ? `c-${f.tone === 'neutral' ? 'muted' : f.tone}` : '', { mono: f.mono }]">{{ f.value }}</dd>
         </div>
       </dl>
-      <p v-if="!quotas.bars.length && !quotas.values.length && !quotaFacts.length && !alerts.length" class="sub">尚未获取额度数据</p>
+      <p v-if="!quotas.bars.length && !quotas.values.length && !quotaFacts.length && !pause" class="sub">尚未获取额度数据</p>
     </div>
 
     <div class="c-act" @click.stop @pointerdown.stop>
@@ -308,11 +300,6 @@ function tone(left: number | null): string {
   flex-direction: column;
   gap: 7px;
 }
-.alerts {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
 .q {
   display: flex;
   flex-direction: column;
@@ -339,23 +326,6 @@ function tone(left: number | null): string {
   color: var(--text-2);
   background: var(--fill-2);
   white-space: nowrap;
-}
-.ql.hit {
-  color: var(--text-red);
-  background: color-mix(in srgb, var(--red) 12%, transparent);
-  font-weight: 600;
-}
-.hit-tag {
-  display: inline-block;
-  padding: 0 5px;
-  border-radius: 4px;
-  font-size: 10.5px;
-  font-weight: 650;
-  line-height: 16px;
-  color: var(--text-red);
-  background: color-mix(in srgb, var(--red) 12%, transparent);
-  white-space: nowrap;
-  flex-shrink: 0;
 }
 .qv {
   margin-left: auto;
@@ -421,25 +391,7 @@ function tone(left: number | null): string {
 .c-muted {
   color: var(--text-2);
 }
-.alert {
-  padding: 4px 8px;
-  border-radius: 6px;
-  font-size: 11.5px;
-  line-height: 1.4;
-}
-.t-red {
-  color: var(--text-red);
-  background: color-mix(in srgb, var(--red) 8%, transparent);
-}
-.t-orange {
-  color: var(--text-orange);
-  background: color-mix(in srgb, var(--orange) 9%, transparent);
-}
 .t-neutral,
-.t-blue {
-  color: var(--text-2);
-  background: var(--fill-2);
-}
 .c-act {
   display: flex;
   flex-direction: column;

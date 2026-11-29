@@ -54,7 +54,7 @@ function close(): void {
         @reset="settings.reset()"
       >
         <template v-if="s">
-          <Field label="额度监控" hint="开启后按间隔拉取每个账号的用量；任一额度窗口达到阈值就暂停该账号，重置后低于阈值会自动恢复。" inline>
+          <Field label="额度监控" hint="定时读取账号用量；支持的额度达到阈值时会暂停对应账号或模型池，后续根据可确认的用量和调度状态处理。" inline>
             <Switch v-model="s.quotaMonitor.enabled" label="额度监控" />
           </Field>
           <Field label="检查间隔" hint="10 ~ 86400 秒。建议不少于 60 秒，过于频繁可能触发上游风控。" inline>

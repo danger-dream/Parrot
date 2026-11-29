@@ -190,12 +190,13 @@ class OAuthBackend:
         return await oauth_manager.force_refresh(account_id)
 
     async def fetch_usage(self, account_id: str) -> dict:
+        if oauth_manager.provider_of(account_id) == "claude":
+            return await oauth_manager.fetch_usage(account_id, fresh=True)
         return await oauth_manager.fetch_usage(account_id)
 
     async def fetch_usage_snapshot(self, account_id: str) -> dict:
-        # The authoritative domain function always performs a real refresh and
-        # accepts only timeout keywords.  Keep this wrapper signature strict so
-        # tests cannot hide a production-only unexpected ``force`` TypeError.
+        if oauth_manager.provider_of(account_id) == "claude":
+            return await oauth_manager.fetch_usage_snapshot(account_id, fresh=True)
         return await oauth_manager.fetch_usage_snapshot(account_id)
 
     def flatten_usage(self, usage: dict) -> dict:

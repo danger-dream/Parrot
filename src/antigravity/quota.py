@@ -1,8 +1,8 @@
 """Antigravity exact-model quota gates, separate from display-only quota groups.
 
-Catalog observations are consumed only by the successful discovery commit, never
-by scheduling or usage-cache reads. Request refusals own a different marker and
-cannot be recovered by a model listing. No group/family mapping is inferred.
+Only a successful discovery commit supplies catalog evidence. A request
+refusal can be verified by one real request, not lifted by a model listing.
+No group/family mapping is inferred.
 """
 from __future__ import annotations
 
@@ -117,8 +117,13 @@ def should_inject_credits(
     - injects only when the model's normal quota is exhausted (either ``force=True``
       on a 429 retry or an active quota_exhausted window / catalog 0% observation).
     """
-    from .. import oauth_manager
+    from .. import oauth_manager, channel_state
+    from ..oauth import quota_recovery
 
+    trial = quota_recovery.current_trial()
+    if (trial and trial.provider == "antigravity" and trial.attempt_model == model
+            and channel_state.resolve(trial.state_key) == f"oauth:{account_key}"):
+        return False  # Trial is evidence about included quota only.
     if not oauth_manager.antigravity_credits_usable(account_key):
         return False
     if force:
@@ -193,6 +198,7 @@ def apply_request_429(
     channel_key: str, model: str, raw: Any, *, account_key: str,
     expected_state_key: str | None = None, retry_after: Any = None,
     used_credits: bool = False, http_status: int = 429,
+    base_url: str | None = None, allow_credit_retry: bool = True,
 ) -> bool:
     """Shared text/image 429 and validation-challenge policy.
 
@@ -205,6 +211,7 @@ def apply_request_429(
     next candidate.
     """
     from .. import channel_state, config, cooldown, oauth_manager
+    from ..oauth import antigravity as provider
 
     signal = parse_antigravity_error(raw, http_status=http_status)
     if signal["stop_failover"]:
@@ -214,6 +221,10 @@ def apply_request_429(
             return False
         if expected_state_key is not None:
             account_key = channel_state.resolve(expected_state_key).removeprefix("oauth:")
+        account = oauth_manager.get_account(account_key)
+        base = provider.effective_request_base_url(account) if account else None
+        if base_url is not None and base != base_url:
+            return False  # A result from the old route cannot pause a new route.
         if signal["account_quota_exhausted"]:
             try:
                 oauth_manager.set_disabled_by_quota(account_key, None, observation={
@@ -239,7 +250,8 @@ def apply_request_429(
                 # start at the shortest finite window instead of locking 15m.
                 delay = min(MAX_RESET_SECONDS, min(windows, default=1) * 60)
         until = int((time.time() + delay) * 1000)
-        if signal["quota_exhausted"] and not used_credits and oauth_manager.antigravity_credits_usable(account_key):
+        if (allow_credit_retry and signal["quota_exhausted"] and not used_credits
+                and oauth_manager.antigravity_credits_usable(account_key)):
             _record_model_quota_exhausted_until(account_key, model, until)
             return True
         state = cooldown.get_state(channel_state.resolve(channel_key), model) or {}
@@ -252,17 +264,30 @@ def apply_request_429(
         if (cooldown.is_blocked(channel_key, model)
                 and _marker(state).get("code") not in {CATALOG_PAUSE, REQUEST_PAUSE}):
             return False
-        if isinstance(previous_until, int):
+        if isinstance(previous_until, int) and (allow_credit_retry or _marker(state).get("code") != REQUEST_PAUSE):
             until = max(until, previous_until)
         code = REQUEST_PAUSE if signal["classification"] in {
             "quota_exhausted", "rate_limit",
         } else "antigravity_request_rejection"
         message = json.dumps({"error": {
-            "code": code, "classification": signal["classification"],
+            "code": code, "classification": signal["classification"], "baseUrl": base,
             "diagnostic": signal["diagnostic"],
         }}, separators=(",", ":"))
         cooldown.record_error(channel_key, model, message, cooldown_until=until)
         return False
+
+
+def catalog_source(catalog: dict, base: str, model: str) -> dict:
+    if catalog.get("antigravityGenerationBaseUrl") != base:
+        return {}
+    image_sources = catalog.get("antigravityImageQuotaSources") or {}
+    sources = image_sources.get(model) if isinstance(image_sources, dict) else None
+    if sources is None:
+        for record in catalog.get("models") or []:
+            if isinstance(record, dict) and record.get("id") == model:
+                sources = record.get("antigravitySources")
+                break
+    return next((s for s in sources if isinstance(s, dict) and s.get("baseUrl") == base), {}) if isinstance(sources, list) else {}
 
 
 def apply_fresh_catalog(account: dict, catalog: dict, *, expected_state_key: str) -> None:
@@ -271,15 +296,15 @@ def apply_fresh_catalog(account: dict, catalog: dict, *, expected_state_key: str
     No valid future reset => display only, matching existing scoped quota policy.
     Endpoint presence alone (including a missing quotaInfo) proves no recovery.
     """
-    from .. import channel_state, cooldown, oauth_manager
-    from ..oauth import antigravity as provider
+    from .. import channel_state, cooldown, media_config, oauth_manager
+    from ..oauth import antigravity as provider, quota_recovery
 
     with oauth_manager.account_generation_guard(expected_state_key) as current:
         if not current:
             return
         key = channel_state.resolve(expected_state_key).removeprefix("oauth:")
         live = oauth_manager.get_account(key) or {}
-        if live.get("disabled_reason") in {"user", "auth_error"}:
+        if not live.get("enabled", True) or live.get("disabled_reason"):
             return
         credits_usable = oauth_manager.antigravity_credits_usable(key)
         base = provider.effective_request_base_url(live)
@@ -288,17 +313,13 @@ def apply_fresh_catalog(account: dict, catalog: dict, *, expected_state_key: str
         if base != provider.effective_request_base_url(account) or catalog.get("antigravityGenerationBaseUrl") != base:
             return
         now = int(time.time() * 1000)
-        records = catalog.get("models")
-        for record in records if isinstance(records, list) else []:
-            if not isinstance(record, dict):
+        models = set(live.get("models") or [])
+        if media_config.oauth_state(live, "image")["enabled"]:
+            models.update(media_config.account_models(live, "image"))
+        for model in models.difference(live.get("disabledModels") or []):
+            source = catalog_source(catalog, base, model)
+            if source.get("disabled"):
                 continue
-            model = record.get("id")
-            if not isinstance(model, str) or model not in live.get("models", []):
-                continue
-            sources = record.get("antigravitySources")
-            if not isinstance(sources, list):
-                continue
-            source = next((s for s in sources if isinstance(s, dict) and s.get("baseUrl") == base), {})
             observed = source.get("observedAt")
             if type(observed) is not int or not 0 <= now - observed <= CATALOG_FRESH_MS:
                 continue
@@ -306,22 +327,37 @@ def apply_fresh_catalog(account: dict, catalog: dict, *, expected_state_key: str
             fraction = quota.get("remainingFraction")
             if fraction is None:
                 continue
-            state = cooldown.get_state(channel_state.resolve(expected_state_key), model) or {}
-            if state.get("cooldown_until") == -1:
-                continue  # We never create permanent pauses, even with our old marker.
+            if cooldown.is_blocked(expected_state_key, cooldown.ACCOUNT_SCOPE):
+                continue
+            state = cooldown.get_exact_state(expected_state_key, model) or {}
+            if state.get("cooldown_until") == -1 or state.get("rule_id"):
+                continue
+            last_error_at = state.get("last_error_at")
+            if type(last_error_at) is int and last_error_at >= observed:
+                continue  # Even a same-ms refusal wins over a listing.
             marker = _marker(state)
             owned = marker.get("code") == CATALOG_PAUSE and marker.get("baseUrl") == base
-            if fraction > 0 or credits_usable:
-                if owned or (credits_usable and marker.get("code") == REQUEST_PAUSE):
-                    cooldown.clear(expected_state_key, model, notify_recovered=False)
-                continue
-            if cooldown.is_blocked(expected_state_key, model) and not owned:
-                continue
             reset = quota.get("resetTime")
-            if not reset:
+            until = int(datetime.fromisoformat(reset.replace("Z", "+00:00")).timestamp() * 1000) if reset else 0
+            valid_window = 0 < until - now <= MAX_RESET_SECONDS * 1000
+            if fraction > 0 or credits_usable:
+                if owned and (valid_window or credits_usable):
+                    cooldown.clear(expected_state_key, model, notify_recovered=False)
+                elif (fraction > 0 and valid_window and isinstance(last_error_at, int)
+                      and marker.get("code") == REQUEST_PAUSE and marker.get("classification") == "quota_exhausted"
+                      and cooldown.is_blocked(expected_state_key, model)):
+                    # Older markers did not record their route. Require a
+                    # preceding successful catalog for this exact route/model;
+                    # a first listing after a route change cannot retarget it.
+                    old_source = catalog_source(account.get("account_model_catalog") or {}, base, model)
+                    same_route = marker.get("baseUrl") == base or (
+                        not marker.get("baseUrl") and type(old_source.get("observedAt")) is int
+                        and old_source["observedAt"] <= last_error_at)
+                    if same_route:
+                        quota_recovery.offer(live, model=model, observed_at=observed,
+                                             revisions={model: state["revision"]})
                 continue
-            until = int(datetime.fromisoformat(reset.replace("Z", "+00:00")).timestamp() * 1000)
-            if not 0 < until - now <= MAX_RESET_SECONDS * 1000:
+            if (cooldown.is_blocked(expected_state_key, model) and not owned) or not valid_window:
                 continue
             message = json.dumps({"error": {"code": CATALOG_PAUSE, "baseUrl": base}}, separators=(",", ":"))
             cooldown.record_quota_pause(expected_state_key, model, message, cooldown_until=until)

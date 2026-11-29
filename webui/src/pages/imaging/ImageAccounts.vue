@@ -3,7 +3,8 @@ import { onMounted, ref } from 'vue'
 import { ShieldCheck } from '@lucide/vue'
 import { api, enc, type Schemas } from '@/api/client'
 import { toast } from '@/stores/ui'
-import { dateTime } from '@/utils/format'
+import { compactPause, pauseTitle } from '@/utils/oauthPause'
+import OAuthPauseSummary from '@/components/OAuthPauseSummary.vue'
 import { errorDetail, errorTitle } from '@/utils/errors'
 import { openAccount } from '@/links'
 import Badge from '@/components/ui/Badge.vue'
@@ -57,9 +58,7 @@ async function patch(s: State, body: { enabled?: boolean; independentEnabled?: b
   }
 }
 
-function cooling(s: State): boolean {
-  return Boolean(s.imageCooldownUntil && new Date(s.imageCooldownUntil).getTime() > Date.now())
-}
+function pause(s: State) { return compactPause(s.restrictions || []) }
 </script>
 
 <template>
@@ -73,12 +72,13 @@ function cooling(s: State): boolean {
         <div class="m">
           <p class="n">
             <button type="button" class="lk truncate" :title="s.accountId" @click="openAccount(s.accountId, s.email)">{{ s.email || s.accountId }}</button>
-            <Badge v-if="s.effectiveAvailable" tone="green" dot>可生图</Badge>
+            <Badge v-if="s.effectiveAvailable && pause(s)" tone="orange" dot>部分模型受限</Badge>
+            <Badge v-else-if="s.effectiveAvailable" tone="green" dot>可生图</Badge>
             <Badge v-else tone="orange" dot>不可生图</Badge>
             <Badge v-if="!s.oauthEnabled">对话已停用</Badge>
-            <Badge v-if="cooling(s)" tone="orange">冷却至 {{ dateTime(s.imageCooldownUntil) }}</Badge>
             <Badge v-if="s.missingAccountId" tone="red">缺少账号 ID</Badge>
           </p>
+          <OAuthPauseSummary v-if="pause(s)" :status="pause(s)!" :title="pauseTitle(s.restrictions || [], Date.now(), 'image')" />
           <p v-if="s.unavailableReason && !s.effectiveAvailable" class="sub">{{ s.unavailableReason }}</p>
         </div>
         <div class="sw">

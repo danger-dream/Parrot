@@ -19,8 +19,9 @@ from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
-from src import quota_errors
+from src import model_state, quota_errors
 from src.cooldown import ACCOUNT_SCOPE, describe_account_pause
+from src.oauth import pause_display
 from src.oauth.plan_labels import openai_plan_label, xai_plan_label
 
 from .usage_sections import _time, build_usage_sections
@@ -320,24 +321,52 @@ def runtime_errors(provider: str, account_id: str, account: dict, entries: list,
 class OAuthAccountCardMixin:
     """Adds ``card`` to summaries (list page items and the detail's account)."""
 
-    def _with_cards(self, summaries, context=None, *, blocking: bool = False):
+    def _with_cards(self, summaries, context=None, *, blocking: bool = False, cooldowns=None):
         from src.management_auth import AuthMethod
         if context is not None and context.actor.auth_method is AuthMethod.TELEGRAM_ADMIN:
             return list(summaries)  # Telegram renders from its own caches
-        try:
-            cooldowns = list(self.backend.cooldown_entries())
-        except Exception:
-            cooldowns = []
+        if cooldowns is None:
+            try:
+                cooldowns = list(self.backend.cooldown_entries())
+            except Exception:
+                cooldowns = []
+        entries = {}
+        for entry in cooldowns:
+            if isinstance(entry, dict):
+                entries.setdefault(entry.get("channel_key"), []).append(entry)
         out = []
         for summary in summaries:
-            try:
-                account = self.backend.get_account_exact(summary.account_id) or {}
-                card = self._account_card(summary.account_id, summary.provider.value, account, cooldowns,
-                                          blocking=blocking)
-            except Exception:
-                card = None  # presentation only; never fail the list
-            out.append(replace(summary, card=card))
+            account = self.backend.get_account_exact(summary.account_id)
+            key = f"oauth:{summary.account_id}"
+            restrictions, card = summary.restrictions, None
+            if account is not None:
+                try:
+                    restrictions = self._display_restrictions(summary, account, key, entries.get(key, ()))
+                except Exception:
+                    pass  # Keep the account gates even when catalogue/config reads fail.
+                try:
+                    card = self._account_card(summary.account_id, summary.provider.value, account, cooldowns,
+                                              blocking=blocking)
+                except Exception:
+                    pass  # presentation only; never fail the list
+            out.append(replace(summary, card=card, restrictions=restrictions))
         return out
+
+    def _display_restrictions(self, summary, account, key, entries):
+        from src.model_registry import runtime as model_registry
+
+        provider = summary.provider.value
+        facts = [pause_display.account_restriction(provider, account)]
+        selection = self.backend.account_model_selection(account)
+        models = set(selection.get("models") or ()) | set(selection.get("hidden_models") or ())
+        models -= set(selection.get("disabled_models") or ())
+        now_ms = self.backend.now_ms()
+        for model, entry in pause_display.exact_entries(provider, entries).items():
+            if model != ACCOUNT_SCOPE and (model not in models or not model_state.is_global_enabled(
+                    model_registry.model_of(key, model) or model, source_key=key)):
+                continue
+            facts.append(pause_display.runtime_restriction(provider, entry, now_ms=now_ms))
+        return pause_display.summarize(fact for fact in facts if fact)
 
     def warm_card_stats(self) -> None:
         """Compute every account's list-card statistics once, off the request path."""
@@ -653,20 +682,6 @@ class OAuthAccountCardMixin:
         card = detail.account.card or {}
         period = card.get("local_period") or {}
         stats = period.get("stats")
-        facts = runtime_errors(detail.account.provider.value, detail.account.account_id, account,
-                               list(self.backend.cooldown_entries()), self.backend)
-        errors = tuple(
-            replace(
-                error,
-                kind=fact["kind"],
-                pool=fact["pool"],
-                error_count=fact["error_count"],
-                rule_id=fact.get("rule_id"),
-                rule_name=fact.get("rule_name"),
-                category=fact.get("category"),
-            )
-            for error, fact in zip(detail.runtime_errors, facts)
-        )
         local = detail.local_stats
         if stats:
             from src.model_pricing import TICKS_PER_USD
@@ -677,7 +692,7 @@ class OAuthAccountCardMixin:
                          "money_label": period.get("money_label"), "since": period.get("since")},
             )
         return replace(
-            detail, runtime_errors=errors, local_stats=local,
+            detail, local_stats=local,
             usage_sections=card.get("usage_sections", detail.usage_sections),
             plan=card.get("plan"), weekly_projection=card.get("weekly_projection"),
             window_stats=card.get("window_stats"), last_refresh_at=_time(account.get("last_refresh")),

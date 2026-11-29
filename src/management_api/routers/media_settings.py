@@ -142,6 +142,7 @@ def _account(value) -> ImageAccountStateData:
         independentAllowed=value.independent_allowed,
         effectiveAvailable=value.effective_available,
         unavailableReason=value.unavailable_reason,
+        restrictions=list(value.restrictions),
         revision=value.revision,
     )
 
@@ -416,7 +417,8 @@ _SOURCE_EXAMPLE = {'data': {'sourceId': 'oauth:xai:example', 'label': 'account@e
 def _source(value):
     return MediaSourceData(sourceId=value['source_id'], label=value['label'], provider=value['provider'],
         enabled=value['enabled'], effectiveAvailable=value['effective_available'], canEnable=value['can_enable'],
-        unavailableReason=value['unavailable_reason'], revision=value['revision'])
+        unavailableReason=value['unavailable_reason'], revision=value['revision'],
+        restrictions=list(value['restrictions']) if 'restrictions' in value else None)
 
 
 @router.get('/media/{kind}/sources', operation_id='listMediaSources', tags=['media'],

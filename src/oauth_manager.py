@@ -35,7 +35,7 @@ import secrets
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
@@ -1386,7 +1386,7 @@ def _usage_sync(access_token: str, *, account_key: str = "", timeout: float = 30
     return resp.json()
 
 
-async def _fetch_claude_usage(account_key: str) -> dict:
+async def _fetch_claude_usage(account_key: str, *, fresh: bool = False) -> dict:
     """Retry same-incarnation credential races within one usage request budget."""
     import httpx
     from . import channel_state
@@ -1427,11 +1427,14 @@ async def _fetch_claude_usage(account_key: str) -> dict:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("Claude usage deadline exhausted")
-                return _usage_sync(access_token, account_key=account_key, timeout=remaining)
+                observed_at = state_db.now_ms()
+                value = _usage_sync(access_token, account_key=account_key, timeout=remaining)
+                value["claude_usage_query"] = {"observed_at": observed_at}
+                return value
 
             try:
                 usage, stamp, cached = await asyncio.to_thread(
-                    claude_usage_queries.read, expected, access_token, "usage", fetch)
+                    claude_usage_queries.read, expected, access_token, "usage", fetch, fresh=fresh)
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code != 401:
                     raise
@@ -1455,7 +1458,8 @@ async def _fetch_claude_usage(account_key: str) -> dict:
                 account_key = channel_state.resolve(expected).removeprefix("oauth:")
                 if credential_fingerprint(get_account(account_key)) != request_fingerprint:
                     continue
-            usage["claude_usage_query"] = {"fetched_at": int(stamp * 1000), "cached": cached}
+            usage["claude_usage_query"] = {**(usage.get("claude_usage_query") or {}),
+                                           "fetched_at": int(stamp * 1000), "cached": cached}
             enriched = await claude_reset.enrich_usage(access_token, account_key, usage, expected=expected)
             with account_generation_guard(expected) as current:
                 if not current:
@@ -1634,7 +1638,7 @@ async def _fetch_openai_usage(account_key: str, *, access_token: str | None = No
         raise
 
 
-async def fetch_usage(account_key: str) -> dict:
+async def fetch_usage(account_key: str, *, fresh: bool = False) -> dict:
     """统一 usage 拉取门面。按 provider 分派到具体实现：
 
       - Claude / Anthropic: 调 /api/oauth/usage（零 token 成本，JSON body）
@@ -1650,7 +1654,7 @@ async def fetch_usage(account_key: str) -> dict:
     provider = provider_of(account_key)
 
     if provider == "claude":
-        return await _fetch_claude_usage(account_key)
+        return await _fetch_claude_usage(account_key, fresh=fresh)
     if provider == "openai":
         # WHAM carries credits alongside quota windows for login/manual/automatic
         # refreshes; no extra inference or credits request is needed.
@@ -1826,7 +1830,8 @@ async def enrich_openai_reset_credit_details(account_key: str, usage: dict) -> d
 
 async def fetch_usage_snapshot(account_key: str, *,
                                usage_timeout_s: float | None = None,
-                               detail_timeout_s: float | None = None) -> dict:
+                               detail_timeout_s: float | None = None,
+                               fresh: bool = False) -> dict:
     """Fetch usage plus provider-specific detail data for one cache snapshot.
 
     OpenAI exposes reset-card rows through a second endpoint. All routine
@@ -1836,7 +1841,7 @@ async def fetch_usage_snapshot(account_key: str, *,
     account_key = _resolve_existing_account_key_or_raise(account_key)
     expected_state_key = account_state_key(get_account(account_key) or {})
     started_at = state_db.now_ms()
-    usage_coro = fetch_usage(account_key)
+    usage_coro = fetch_usage(account_key, fresh=True) if fresh else fetch_usage(account_key)
     try:
         usage = (
             await asyncio.wait_for(usage_coro, timeout=usage_timeout_s)
@@ -2166,6 +2171,8 @@ def fable_from_quota_row(row: dict | None) -> tuple[float | None, str | None]:
                 value = None
             else:
                 return max(0.0, min(100.0, value)), row.get("fable_reset")
+    if (row.get("claude_window_observations") or {}).get("fable"):
+        return None, None
     return _fable_util_from_block(fable_usage_block(_raw_usage_from_flat(row)))
 
 
@@ -2176,6 +2183,9 @@ def fable_display_from_quota_row(row: dict | None) -> tuple[float | None, str | 
     active_util, active_reset = fable_from_quota_row(row)
     if active_util is not None:
         return active_util, active_reset
+    clock = (row.get("claude_window_observations") or {}).get("fable") or {}
+    if clock.get("source") == "passive":
+        return None, None
     return _fable_util_from_block(fable_display_block(_raw_usage_from_flat(row)))
 
 
@@ -2227,6 +2237,8 @@ def flatten_usage(usage: dict) -> dict:
     return {
         "fetched_at": (usage.get("claude_usage_query") or {}).get("fetched_at", int(datetime.now(timezone.utc).timestamp() * 1000)),
         "codex_active_observed_at": (usage.get("openai") or {}).get("quota_observed_at"),
+        "claude_observed_at": (usage.get("claude_usage_query") or {}).get("observed_at"),
+        "fable_inactive": not sdf and bool(fable_display_block(usage)),
         "five_hour_util": _util_pct(fh),
         "five_hour_reset": fh.get("resets_at"),
         "seven_day_util": _util_pct(sd),
@@ -2997,13 +3009,14 @@ def _cached_openai_codex_quota_hit(account_key: str, threshold: float,
     row = state_db.quota_load(account_key) or {}
 
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    usage_ms = _ms_timestamp(
-        row.get("codex_active_observed_at")
-        if row.get("codex_active_observed_at") is not None else row.get("fetched_at")
-    )
-    wham_windows = _fresh_wham_window_utils(usage)
+    active_ms = _ms_timestamp(row.get("codex_active_observed_at") or row.get("fetched_at"))
+    usage_ms = _ms_timestamp(((usage or {}).get("openai") or {}).get("quota_observed_at")) or active_ms
+    wham_windows = _fresh_wham_window_utils(usage) if not (active_ms and usage_ms and active_ms > usage_ms) else {}
     hits: list[str] = []
     resets: list[str | None] = []
+    covered_windows: set[str] = set()
+    conflicting_windows: set[str] = set()
+    unsafe_conflict = False
 
     # An explicit primary-family refusal is evidence even when no percentage
     # window was supplied. Do not invent a primary/secondary utilization for it.
@@ -3034,6 +3047,7 @@ def _cached_openai_codex_quota_hit(account_key: str, threshold: float,
             superseded or {"primary", "secondary"} <= fresh_low_windows
         )
         if not superseded:
+            unsafe_conflict = True  # A real request denial is not a header-only conflict.
             hits.append(f"codex {limit_error.get('code') or 'usage_limit_reached'}")
             resets.append(_iso_from_ms(error_until))
 
@@ -3048,15 +3062,15 @@ def _cached_openai_codex_quota_hit(account_key: str, threshold: float,
 
             observed_ms = candidate["observed_ms"]
             wham_pct = wham_windows.get(semantic)
-            superseded = bool(
-                observed_ms is not None
-                and usage_ms is not None
-                and usage_ms - observed_ms >= _CODEX_SNAPSHOT_SUPERSEDED_BY_USAGE_MS
-                and wham_pct is not None
-                and wham_pct < threshold
-            )
-            if superseded:
-                continue
+            matched = (observed_ms is not None and usage_ms is not None and usage_ms > observed_ms
+                       and wham_pct is not None and wham_pct < threshold)
+            if matched:
+                covered_windows.add(semantic)
+                if usage_ms - observed_ms >= _CODEX_SNAPSHOT_SUPERSEDED_BY_USAGE_MS:
+                    continue
+                conflicting_windows.add(semantic)
+            else:
+                unsafe_conflict = True
 
             label = f"codex {candidate['raw_name']} {pct:.0f}%"
             if label not in hits:
@@ -3067,6 +3081,8 @@ def _cached_openai_codex_quota_hit(account_key: str, threshold: float,
         "any_over": bool(hits),
         "hit_windows": hits,
         "latest_reset": _latest_iso(*resets),
+        "covered_windows": covered_windows,
+        "header_conflict": bool(conflicting_windows) and not unsafe_conflict,
     }
 
 
@@ -3219,6 +3235,12 @@ def _evaluate_claude_fable_pool(
     flat = flatten_usage(usage)
     utilization = flat.get("fable_util")
     reset_iso = str(block.get("resets_at") or "") or None
+    row = state_db.quota_load(account_key) or {}
+    clock = (row.get("claude_window_observations") or {}).get("fable") or {}
+    observed = flat.get("claude_observed_at") or flat["fetched_at"]
+    if observed < clock.get("at", 0) or (observed == clock.get("at") and clock.get("source") == "passive"):
+        utilization, reset_iso = fable_from_quota_row(row)
+        fresh = False
     reset_dt = _parse_iso(reset_iso)
     reset_ms = int(reset_dt.timestamp() * 1000) if reset_dt is not None else None
     now_ms = int(time.time() * 1000)
@@ -3233,18 +3255,18 @@ def _evaluate_claude_fable_pool(
     cooled_list, recovered_list = [], []
 
     for model in models:
-        state = cooldown.get_state(channel_key, model) or {}
-        previous_message = str(state.get("last_error_message") or "")
-        owned = (
-            '"code":"claude_fable_quota"' in previous_message
-            or "claude_fable_quota" in previous_message
-        )
+        from .oauth import quota_recovery
+        state = cooldown.get_exact_state(channel_key, model) or {}
+        owned = quota_recovery.claude_window(state) == "fable"
+        if (cooldown.is_blocked(channel_key, cooldown.ACCOUNT_SCOPE)
+                or state.get("cooldown_until") == -1 or state.get("rule_id")):
+            continue
         if over:
             # A scoped percentage without a bounded reset remains visible and
             # alertable, but must not create an indefinite model freeze.
             if reset_ms is None:
                 continue
-            if owned and cooldown.is_blocked(channel_key, model):
+            if cooldown.is_blocked(channel_key, model):
                 continue
             message = json.dumps({
                 "error": {
@@ -3260,7 +3282,9 @@ def _evaluate_claude_fable_pool(
             )
             cooled += 1
             cooled_list.append(model)
-        elif utilization is not None and fresh and owned:
+        elif (utilization is not None and fresh and owned
+              and model not in (account.get("disabledModels") or [])
+              and (state.get("last_error_at") or 0) <= observed):
             cooldown.clear(
                 channel_key, model=model, notify_recovered=False,
             )
@@ -3409,14 +3433,16 @@ def _evaluate_antigravity_credits(
 
 def evaluate_and_toggle_by_usage(account_key: str, usage: dict, *,
                                  threshold: float | None = None, fresh: bool = True,
-                                 expected_state_key: str | None = None) -> dict:
+                                 expected_state_key: str | None = None,
+                                 recovery: dict | None = None) -> dict:
     with account_generation_guard(expected_state_key) as current:
         if not current:
             return {"action": "noop_stale", "utils": extract_utils_percent(usage),
                     "any_over": False, "hit_windows": [], "disabled_until": None}
         if provider_of(account_key) == "claude" and (usage.get("claude_usage_query") or {}).get("cached"):
             fresh = False
-        result = _evaluate_and_toggle_by_usage_current(account_key, usage, threshold=threshold, fresh=fresh)
+        result = _evaluate_and_toggle_by_usage_current(account_key, usage, threshold=threshold, fresh=fresh,
+                                                        recovery=recovery)
         if fresh and provider_of(account_key) == "openai":
             from .openai import credit_notifications
             credit_notifications.observe(account_key, usage=usage)
@@ -3425,7 +3451,7 @@ def evaluate_and_toggle_by_usage(account_key: str, usage: dict, *,
 
 def _evaluate_and_toggle_by_usage_current(account_key: str, usage: dict,
                                  *, threshold: float | None = None,
-                                 fresh: bool = True) -> dict:
+                                 fresh: bool = True, recovery: dict | None = None) -> dict:
     """核心策略：拿到新鲜 usage 后评估禁用/恢复，并执行状态切换。
 
     规则：
@@ -3495,15 +3521,53 @@ def _evaluate_and_toggle_by_usage_current(account_key: str, usage: dict,
                 "hit_windows": hit_windows,
                 "disabled_until": acc.get("disabled_until")}
 
+    from . import cooldown
+    from .oauth import quota_recovery
+
+    runtime_state = None
     fable_pool_result = None
+    recovery = recovery or {}
+    row = state_db.quota_load(account_key) or {} if provider in {"claude", "openai"} else {}
+    previous = recovery.get("previous", row)
+    now_ms = state_db.now_ms()
+    observed_at = _ms_timestamp((usage.get("claude_usage_query") or {}).get("observed_at")
+                                if provider == "claude" else (usage.get("openai") or {}).get("quota_observed_at"))
+    observed_at = observed_at or recovery.get("started_at")
+    can_recover = fresh and (observed_at is None or 0 <= now_ms - observed_at <= quota_recovery.FRESH_MS)
+    known_windows = quota_recovery.account_windows(acc, previous, threshold, now_ms) if provider in {"claude", "openai"} else set()
     if provider == "claude":
+        if observed_at is not None:
+            current_windows = quota_recovery.claude_current_windows(usage, row, observed_at)
+            known_windows |= quota_recovery.account_windows(acc, row, threshold, now_ms)
+            if reason == "quota" and not known_windows:
+                known_windows = {"five_hour", "seven_day"}  # Unscoped legacy quota blocks.
+            external = acc.get(_QUOTA_OBSERVATION_FIELD) or {}
+            if external.get("source") in {"claude_response_headers", "usage_windows"}:
+                for window, item in (external.get("windows") or {}).items():
+                    if isinstance(item, dict) and ((item.get("observed_at") or 0) > observed_at
+                            or (item.get("observed_at") == observed_at and not recovery)):
+                        current_windows.pop(window, None)
+            missing = known_windows - current_windows.keys()
+        else:
+            current_windows, missing = {}, set()
+        if (can_recover and observed_at is not None
+                and not cooldown.is_blocked(f"oauth:{account_key}", cooldown.ACCOUNT_SCOPE)):
+            try:
+                quota_recovery.recovered_claude_models(account_key, acc, previous, current_windows,
+                    recovery.get("models", {}), observed_at, threshold)
+            except Exception as exc:
+                safe_diagnostics.report(exc, operation="claude_quota_recovery")
+                if reason == "quota" and not any_over:
+                    return {"action": "resume_failed", "utils": utils, "any_over": False,
+                            "hit_windows": [], "disabled_until": acc.get("disabled_until"),
+                            "error_code": "runtime_state_clear_failed"}
         fable_pool_result = _evaluate_claude_fable_pool(
-            account_key,
-            acc,
-            usage,
-            threshold=float(threshold),
-            fresh=fresh,
+            account_key, acc, usage, threshold=float(threshold), fresh=can_recover,
         )
+        if reason == "quota" and missing and not any_over:
+            return {"action": "quota_unknown_keep_disabled", "utils": utils, "any_over": False,
+                    "hit_windows": [], "missing_windows": sorted(missing),
+                    "disabled_until": acc.get("disabled_until")}
 
     if provider == "cursor":
         return _evaluate_cursor_model_pools(
@@ -3582,6 +3646,16 @@ def _evaluate_and_toggle_by_usage_current(account_key: str, usage: dict,
         cached_codex_hit = _cached_openai_codex_quota_hit(
             account_key, threshold, usage if fresh else None, ignore_windows=use_credits,
         )
+        if (cached_codex_hit.get("header_conflict") and reason == "quota" and not any_over
+                and not use_credits and can_recover and observed_at is not None
+                and quota_recovery.openai_wham_corresponds(acc)):
+            low = {w for w, pct in _fresh_wham_window_utils(usage).items() if pct is not None and pct < threshold}
+            windows = known_windows | cached_codex_hit["covered_windows"]
+            if windows <= low:
+                revisions = quota_recovery.old_codex_models(account_key, acc, previous,
+                    recovery.get("models", {}), usage, observed_at, threshold, windows)
+                quota_recovery.offer(acc, model=None, observed_at=observed_at,
+                                     revisions=revisions, windows=windows)
         if cached_codex_hit.get("any_over"):
             any_over = True
             for _hit in cached_codex_hit.get("hit_windows") or []:
@@ -3598,7 +3672,15 @@ def _evaluate_and_toggle_by_usage_current(account_key: str, usage: dict,
             (cached_codex_hit or {}).get("latest_reset"),
         )
         try:
-            disable_result = set_disabled_by_quota(account_key, latest_reset)
+            observation = None
+            if provider in {"claude", "openai"} and not (cached_codex_hit or {}).get("any_over"):
+                flat = flatten_usage(usage)
+                observation = {"source": "usage_windows", "windows": {
+                    w: {"observed_at": observed_at or now_ms, "reset": flat.get(f"{w}_reset")}
+                    for w in quota_recovery.ACCOUNT_WINDOWS
+                    if flat.get(f"{w}_util") is not None and flat[f"{w}_util"] >= threshold
+                }}
+            disable_result = set_disabled_by_quota(account_key, latest_reset, observation=observation)
         except Exception as exc:
             safe_diagnostics.report(exc, operation="evaluate_and_toggle_by_usage_current")
             return {"action": "disable_failed", "utils": utils,
@@ -3624,6 +3706,14 @@ def _evaluate_and_toggle_by_usage_current(account_key: str, usage: dict,
     # 活动的 Codex 超限快照，前面的 any_over 分支已经保持禁用；否则新鲜
     # WHAM 低用量应覆盖旧 disabled_until，因为后者只是上次超限时的预测。
     if reason == "quota":
+        if (provider == "openai" and not use_credits and not recovery.get("explicit_reset")
+                and not quota_recovery.openai_wham_corresponds(acc)):
+            return {"action": "quota_unknown_keep_disabled", "utils": utils, "any_over": False,
+                    "hit_windows": [], "disabled_until": acc.get("disabled_until")}
+        if (provider in {"openai", "claude"} and cooldown.is_blocked(f"oauth:{account_key}", cooldown.ACCOUNT_SCOPE)
+                and not recovery.get("explicit_reset")):
+            return {"action": "account_pause_keep_disabled", "utils": utils, "any_over": False,
+                    "hit_windows": [], "disabled_until": acc.get("disabled_until")}
         if provider in ("openai", "claude") and not use_credits:
             # quota_save preserves omitted windows. A low unrelated window (or
             # spend_control=false) cannot discharge a known weekly/monthly cap.
@@ -3642,7 +3732,10 @@ def _evaluate_and_toggle_by_usage_current(account_key: str, usage: dict,
                 return {"action": "quota_unknown_keep_disabled", "utils": utils,
                         "any_over": False, "hit_windows": [],
                         "disabled_until": acc.get("disabled_until")}
-            if not fresh:
+            if (provider == "openai" and observed_at is not None
+                    and (_ms_timestamp(row.get("codex_active_observed_at")) or 0) > observed_at):
+                can_recover = False
+            if not can_recover:
                 return {"action": "quota_stale_keep_disabled", "utils": utils,
                         "any_over": False, "hit_windows": [],
                         "disabled_until": acc.get("disabled_until")}
@@ -3651,23 +3744,28 @@ def _evaluate_and_toggle_by_usage_current(account_key: str, usage: dict,
                     "any_over": False, "hit_windows": [],
                     "disabled_until": acc.get("disabled_until"),
                     "error_code": "quota_observation_generation_invalid"}
-        runtime_state = None
-        if provider == "openai" and fresh and not use_credits:
-            # Credit recovery only lifts the account's included-quota gate;
-            # it must not clear independent model entitlement/rate cooldowns.
-            # Clear persistent/runtime routing blockers before enabling. The
-            # cooldown clear itself is DB-first, so a failed delete leaves the
-            # current process and a restarted process consistently blocked.
-            runtime_state = _clear_oauth_runtime_state(
-                account_key,
-                clear_quota_cache=False,
-                notify_recovered=False,
-            )
+        if provider == "openai" and can_recover and not use_credits and recovery.get("explicit_reset"):
+            # Preserve the independently authorized reset-card workflow.
+            runtime_state = _clear_oauth_runtime_state(account_key, clear_quota_cache=False, notify_recovered=False)
             if not runtime_state.get("required_state_cleared"):
-                print(
-                    f"[oauth] evaluate resume blocked by runtime state for "
-                    f"{account_key}: {runtime_state}"
-                )
+                return {"action": "resume_failed", "utils": utils, "any_over": False,
+                        "hit_windows": [], "disabled_until": acc.get("disabled_until"),
+                        "error_code": "runtime_state_clear_failed", "runtime_state": runtime_state}
+        elif provider == "openai" and can_recover and not use_credits:
+            runtime_state = {"cooldown_cleared": False, "quota_cache_cleared": False,
+                             "required_state_cleared": False}
+            try:
+                observed = observed_at or now_ms
+                windows = (cached_codex_hit or {}).get("covered_windows", set())
+                revisions = quota_recovery.old_codex_models(account_key, acc, previous,
+                    recovery.get("models", {}), usage, observed, threshold, windows)
+                quota_recovery.clear_codex_models(account_key, revisions)
+                if windows and observed_at is not None and not cooldown.is_blocked(f"oauth:{account_key}", cooldown.ACCOUNT_SCOPE):
+                    state_db.quota_invalidate_openai_reset_observations(account_key, before_ms=observed_at - 1,
+                        refreshed_windows=windows, expected_state_key=account_state_key(acc))
+                runtime_state.update(cooldown_cleared=True, required_state_cleared=True)
+            except Exception as exc:
+                safe_diagnostics.report(exc, operation="openai_quota_recovery")
                 return {"action": "resume_failed", "utils": utils,
                         "any_over": False, "hit_windows": [],
                         "disabled_until": acc.get("disabled_until"),
@@ -3707,6 +3805,12 @@ def _evaluate_and_toggle_by_usage_current(account_key: str, usage: dict,
                 "disabled_reason": (enable_result or {}).get("disabled_reason"),
                 "error_code": "account_state_conflict",
                 "runtime_state": runtime_state}
+    if (provider == "openai" and reason is None and can_recover and not use_credits
+            and observed_at is not None and quota_recovery.openai_wham_corresponds(acc)
+            and not cooldown.is_blocked(f"oauth:{account_key}", cooldown.ACCOUNT_SCOPE)):
+        revisions = quota_recovery.old_codex_models(account_key, acc, previous, recovery.get("models", {}),
+            usage, observed_at, threshold, (cached_codex_hit or {}).get("covered_windows", set()))
+        quota_recovery.clear_codex_models(account_key, revisions)
     if fable_pool_result and (
         fable_pool_result.get("any_over")
         or fable_pool_result.get("cooled_models")
@@ -5301,13 +5405,16 @@ def set_disabled_by_quota(account_key: str, resets_at: str | None, *,
             next_generation = (current_generation if current_generation is not None else 0) + 1
             acc[_QUOTA_OBSERVATION_GENERATION_FIELD] = next_generation
             if isinstance(observation, dict):
-                merged_observation = _merge_codex_quota_observations(
-                    acc.get(_QUOTA_OBSERVATION_FIELD),
-                    observation,
-                )
-                acc[_QUOTA_OBSERVATION_FIELD] = copy.deepcopy(
-                    merged_observation or observation,
-                )
+                previous = acc.get(_QUOTA_OBSERVATION_FIELD) or {}
+                merged_observation = _merge_codex_quota_observations(previous, observation)
+                if (_acc_provider(acc) == "claude" and previous.get("source") in {"usage_windows", "claude_response_headers"}
+                        and observation.get("source") == "claude_response_headers"):
+                    windows = dict(previous.get("windows") or {})
+                    for window, item in observation["windows"].items():
+                        if item["observed_at"] >= (windows.get(window) or {}).get("observed_at", 0):
+                            windows[window] = item
+                    merged_observation = {**observation, "windows": windows}
+                acc[_QUOTA_OBSERVATION_FIELD] = copy.deepcopy(merged_observation or observation)
 
             if current_enabled:
                 acc["enabled"] = False
@@ -5579,7 +5686,8 @@ async def redeem_openai_rate_limit_reset_credit(account_key: str,
             out["available_count"] = reset_credits.get("available_count")
 
         eval_result = evaluate_and_toggle_by_usage(canonical, usage, fresh=True,
-                                                   expected_state_key=expected_state_key)
+                                                   expected_state_key=expected_state_key,
+                                                   recovery={"explicit_reset": True})
         out["quota_action"] = eval_result
         if eval_result.get("action") == "resumed":
             out["runtime_clear"] = eval_result.get("runtime_state")
@@ -5960,7 +6068,8 @@ def _discovery_generation(account: dict) -> str:
             profile.profile_id, profile.client_version, codex_backend_base_url(),
         ))
     elif provider == "antigravity":
-        client_identity = antigravity_provider.effective_request_base_url(account)
+        from .management_control.oauth.contracts import credential_fingerprint
+        client_identity = antigravity_provider.effective_request_base_url(account) + "\0" + credential_fingerprint(account)
     else:
         client_identity = ""
     raw = "\0".join((
@@ -7250,7 +7359,60 @@ async def proactive_refresh_once(refresh_threshold_seconds: int = 600) -> dict:
     return out
 
 
-async def quota_monitor_once() -> dict:
+async def _monitor_quota_usage(ak: str, acc: dict, *, threshold: float,
+                               fresh_claude: bool = False) -> tuple[dict, dict]:
+    """Fetch and commit using the same credential/generation witness as management."""
+    from .oauth import quota_recovery
+
+    provider = provider_of(acc)
+    expected = account_state_key(acc)
+    guarded = provider in quota_recovery.PROVIDERS
+    proof = None
+    with account_generation_guard(expected) as current:
+        if not current:
+            return {}, {"action": "skipped:deleted_generation", "utils": []}
+        acc = copy.deepcopy(get_account(ak))
+        if not acc or acc.get("disabled_reason") in {"user", "auth_error"}:
+            return {}, {"action": "skipped:unavailable", "utils": []}
+        reason_before = acc.get("disabled_reason")
+        if guarded:
+            generation = _quota_observation_generation(acc)
+            route = quota_recovery.endpoint(acc)
+            proof = {"models": quota_recovery.quota_entries(ak, provider),
+                     "previous": state_db.quota_load(ak) or {}, "started_at": state_db.now_ms()}
+
+    kwargs = (_compatible_kwargs(fetch_usage_snapshot, fresh=True)
+              if provider == "claude" and fresh_claude else {})
+    with (usage_commit_observation(acc) if guarded else nullcontext()):
+        usage = await fetch_usage_snapshot(ak, **kwargs)
+        with account_generation_guard(expected) as current:
+            if not current:
+                return {}, {"action": "skipped:deleted_generation", "utils": []}
+            if guarded:
+                try:
+                    validate_usage_commit(ak)
+                except ValueError:
+                    return {}, {"action": "skipped:credentials_changed", "utils": []}
+                live = get_account(ak)
+                if (quota_recovery.endpoint(live) != route or live.get("disabled_reason") != reason_before
+                        or _quota_observation_generation(live) != generation):
+                    return {}, {"action": "skipped:newer_quota_state", "utils": []}
+            usage = preserve_antigravity_cached_summary(ak, usage)
+            flat = flatten_usage(usage)
+            if proof and provider in {"claude", "openai"}:
+                # Keep the original payload; order compatible adapters by the
+                # monitor's pre-dispatch boundary when no wire clock is supplied.
+                field = "claude_observed_at" if provider == "claude" else "codex_active_observed_at"
+                flat[field] = flat.get(field) or proof["started_at"]
+            state_db.quota_save(ak, flat, email=acc.get("email"), expected_state_key=expected)
+            fresh = (provider != "openai" or reason_before != "quota"
+                     or _usage_has_any_quota_signal(usage) or openai_credits_usable(ak, usage))
+            result = evaluate_and_toggle_by_usage(ak, usage, threshold=threshold, fresh=fresh,
+                                                  expected_state_key=expected, recovery=proof)
+            return usage, result
+
+
+async def quota_monitor_once(*, scheduled: bool = False) -> dict:
     """遍历所有账户，按 usage 判断是否需要按配额禁用/恢复。
 
     返回 {email: outcome}。outcome 可能是：
@@ -7260,6 +7422,8 @@ async def quota_monitor_once() -> dict:
       - "resumed"
       - "fetch_failed:<reason>"
     """
+    from .oauth import quota_recovery
+
     cfg = config.get()
     monitor_cfg = cfg.get("quotaMonitor") or {}
     threshold = float(monitor_cfg.get("disableThresholdPercent", 95))
@@ -7275,8 +7439,12 @@ async def quota_monitor_once() -> dict:
             out[email] = f"skipped:{acc['disabled_reason']}"
             continue
 
-        reason_before = acc.get("disabled_reason")
         expected_state_key = account_state_key(acc)
+        paused = (provider in quota_recovery.PROVIDERS
+                  and quota_recovery.needs_recheck(acc, ak, quota_recovery.quota_entries(ak, provider)))
+        if scheduled and paused and not _due_quota_attempt(expected_state_key, time.monotonic(), 60.0):
+            out[email] = "throttled"
+            continue
         notification_observation = reporting.observation(ak)
         if provider == "zhipu" and acc.get("credential_mode") == "oauth":
             # Cards and automatic grants share the existing monitor. Neither
@@ -7290,29 +7458,12 @@ async def quota_monitor_once() -> dict:
             except Exception as exc:
                 safe_diagnostics.report(exc, operation="quota_monitor_once")
         try:
-            usage = await fetch_usage_snapshot(ak)
+            if provider == "antigravity" and paused:
+                await refresh_account_models(ak, expected_state_key=expected_state_key)
+            usage, result = await _monitor_quota_usage(ak, acc, threshold=threshold, fresh_claude=paused)
         except Exception as exc:
             out[email] = f"fetch_failed:{exc}"
             continue
-
-        with account_generation_guard(expected_state_key) as current:
-            if not current:
-                out[email] = "skipped:deleted_generation"
-                continue
-            usage = preserve_antigravity_cached_summary(ak, usage)
-            state_db.quota_save(ak, flatten_usage(usage), email=email)
-
-        # OpenAI quota 恢复必须有本轮主动 fetch_usage 拿到的窗口数据；空 usage
-        # 不足以证明恢复。不要用 last_passive_update_at 判定这里的新鲜度：旧的
-        # 业务响应头采样时间戳可能早于本轮 wham/usage 主动刷新，误把新数据当 stale。
-        # Claude 仍沿用真实 usage API。
-        fresh_for_resume = True
-        if provider == "openai" and reason_before == "quota":
-            fresh_for_resume = (_usage_has_any_quota_signal(usage)
-                                or openai_credits_usable(ak, usage))
-
-        result = evaluate_and_toggle_by_usage(ak, usage, threshold=threshold, fresh=fresh_for_resume,
-                                             expected_state_key=expected_state_key)
         utils = result["utils"]
         action = result["action"]
 
@@ -7406,6 +7557,14 @@ async def proactive_refresh_loop() -> None:
 _DUE_QUOTA_REFRESH_AT: dict[str, float] = {}
 
 
+def _due_quota_attempt(state_key: str, now: float, interval: float) -> bool:
+    # The generation key keeps a replacement account from inheriting throttles.
+    if now - _DUE_QUOTA_REFRESH_AT.get(state_key, float("-inf")) < interval:
+        return False
+    _DUE_QUOTA_REFRESH_AT[state_key] = now
+    return True
+
+
 def has_due_quota_window_reset(account_key: str, row: dict | None = None, *,
                                now_s: float | None = None) -> bool:
     """Return True when a cached quota window with used_percent > 0 has reached its reset_time
@@ -7428,7 +7587,10 @@ def has_due_quota_window_reset(account_key: str, row: dict | None = None, *,
     ):
         if prov == "openai" and util_key == "five_hour_util" and openai_provider.is_bogus_zero_min_openai_5h(row):
             continue
-        util_val = row.get(util_key)
+        util_val, reset_val = row.get(util_key), row.get(reset_key)
+        is_fable = prov == "claude" and util_key == "fable_util"
+        if is_fable:
+            util_val, reset_val = fable_display_from_quota_row(row)
         if util_val is None or isinstance(util_val, bool):
             continue
         try:
@@ -7436,11 +7598,11 @@ def has_due_quota_window_reset(account_key: str, row: dict | None = None, *,
                 continue
         except (TypeError, ValueError):
             continue
-        reset_dt = _parse_iso(row.get(reset_key))
+        reset_dt = _parse_iso(reset_val)
         if reset_dt is None:
             continue
         reset_ts = reset_dt.timestamp()
-        if fetched_s < reset_ts <= now_ts:
+        if reset_ts <= now_ts and (is_fable or fetched_s < reset_ts):
             return True
     if prov == "antigravity":
         raw = _raw_usage_from_flat(row)
@@ -7470,11 +7632,14 @@ def has_due_quota_window_reset(account_key: str, row: dict | None = None, *,
 
 async def refresh_due_quota_windows_once(*, min_retry_interval_s: float = 60.0,
                                          now_s: float | None = None) -> dict[str, str]:
-    """Refresh only accounts whose consumed quota window has just passed its reset timestamp."""
+    """Recheck quota-paused routes and the existing scheduled-window refreshes."""
+    from .oauth import quota_recovery
+
     cfg = config.get()
     monitor_cfg = cfg.get("quotaMonitor") or {}
     threshold = float(monitor_cfg.get("disableThresholdPercent", 95))
     now_ts = float(now_s if now_s is not None else time.time())
+    retry_clock = now_ts if now_s is not None else time.monotonic()
     out: dict[str, str] = {}
     for acc in list_accounts()[:]:
         email = acc.get("email") or (account_key_to_email(_account_key(acc)) if provider_of(acc) in {"workbuddy", "zhipu", "qoder"} else "")
@@ -7483,34 +7648,28 @@ async def refresh_due_quota_windows_once(*, min_retry_interval_s: float = 60.0,
         ak = _account_key(acc)
         if acc.get("disabled_reason") in ("user", "auth_error"):
             continue
+        provider = provider_of(acc)
+        paused = (provider in quota_recovery.PROVIDERS
+                  and quota_recovery.needs_recheck(acc, ak, quota_recovery.quota_entries(ak, provider)))
         row = state_db.quota_load(ak)
-        if not has_due_quota_window_reset(ak, row, now_s=now_ts):
+        reset_due = has_due_quota_window_reset(ak, row, now_s=now_ts)
+        if not paused and not reset_due:
             continue
-        if now_ts - _DUE_QUOTA_REFRESH_AT.get(ak, 0.0) < min_retry_interval_s:
+        expected_state_key = account_state_key(acc)
+        if not _due_quota_attempt(expected_state_key, retry_clock, min_retry_interval_s):
             out[email] = "throttled"
             continue
-        _DUE_QUOTA_REFRESH_AT[ak] = now_ts
-        provider = provider_of(acc)
-        reason_before = acc.get("disabled_reason")
-        expected_state_key = account_state_key(acc)
         notification_observation = reporting.observation(ak)
         try:
-            usage = await fetch_usage_snapshot(ak)
+            if provider == "antigravity" and paused:
+                catalog = await refresh_account_models(ak, expected_state_key=expected_state_key)
+                if not reset_due:
+                    out[email] = catalog["action"]
+                    continue  # Group/credit data is not model recovery evidence.
+            usage, result = await _monitor_quota_usage(ak, acc, threshold=threshold, fresh_claude=True)
         except Exception as exc:
             out[email] = f"fetch_failed:{exc}"
             continue
-        with account_generation_guard(expected_state_key) as current:
-            if not current:
-                out[email] = "skipped:deleted_generation"
-                continue
-            usage = preserve_antigravity_cached_summary(ak, usage)
-            state_db.quota_save(ak, flatten_usage(usage), email=email)
-        fresh_for_resume = True
-        if provider == "openai" and reason_before == "quota":
-            fresh_for_resume = (_usage_has_any_quota_signal(usage)
-                                or openai_credits_usable(ak, usage))
-        result = evaluate_and_toggle_by_usage(ak, usage, threshold=threshold, fresh=fresh_for_resume,
-                                             expected_state_key=expected_state_key)
         action = result["action"]
         if action == "resumed":
             reporting.quota(ak, recovered=True, usage=usage, observation=notification_observation)
@@ -7548,7 +7707,7 @@ async def quota_monitor_loop() -> None:
         job_telemetry.started("quotaMonitor")
         quota_error = None
         try:
-            await quota_monitor_once()
+            await quota_monitor_once(scheduled=True)
         except Exception as exc:
             quota_error = type(exc).__name__
             safe_diagnostics.report(exc, operation="quota_monitor_loop")
@@ -7560,7 +7719,7 @@ async def quota_monitor_loop() -> None:
             step = min(15.0, remaining)
             await asyncio.sleep(step)
             remaining -= step
-            if remaining > 0:
+            if remaining > 0 and (config.get().get("quotaMonitor") or {}).get("enabled", True):
                 try:
                     await refresh_due_quota_windows_once()
                 except asyncio.CancelledError:

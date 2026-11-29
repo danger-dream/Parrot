@@ -10,7 +10,8 @@ from urllib.parse import urlsplit
 import httpx
 from fastapi.responses import JSONResponse
 from .. import auth, channel_state, concurrency, config, cooldown, image_artifacts, image_catalog, load_balancing, media_cache, network, oauth_manager, scorer
-from ..antigravity import images as antigravity_images
+from ..antigravity import DispatchGuardError, images as antigravity_images
+from ..oauth import quota_recovery
 from ..channel import registry
 from ..async_owned import await_owned
 from ..channel.url_utils import resolve_api_endpoint
@@ -192,10 +193,21 @@ async def _send(source, parsed, *, action: str, n: int, cfg: dict) -> httpx.Resp
         return await client.post(url, headers=headers, json=payload)
 
 
+def _ag_reply_base(response: httpx.Response) -> str | None:
+    try:
+        url = response.request.url
+    except RuntimeError:  # A synthetic response has no wire endpoint to check.
+        return None
+    path, marker, _ = url.path.rpartition("/v1internal:")
+    return str(url.copy_with(path=path, query=None, fragment=None)).rstrip("/") if marker else None
+
+
 async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> JSONResponse:
     sources = [s for s in image_catalog.sources() if s.model == parsed.model and s.available_for(getattr(parsed, 'requested_model', None))
                and auth.channel_allowed(key_name, s.key)
-               and not cooldown.is_blocked(channel_state.effect_key(s), s.upstream)]
+               and (quota_recovery.route(s, s.upstream, manual_media=True)[0]
+                    if s.key.startswith('oauth:antigravity:')
+                    else not cooldown.is_blocked(channel_state.effect_key(s), s.upstream))]
     if not sources:
         return JSONResponse({'error': {'message': 'no available image source for this model', 'type':'model_not_available'}}, status_code=503)
     pairs = [(registry.get_channel(s.key), s.upstream) for s in sources]
@@ -307,6 +319,15 @@ async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> 
     source = sources[0]
     log_source = source  # Last actually attempted source, not a skipped candidate.
     max_calls = parsed.requested_n + len(sources) - 1
+    image_trial = None  # Hold the normal slot through the validated image terminal.
+
+    def release_image_trial():
+        nonlocal image_trial
+        if image_trial is not None:
+            quota_recovery.release(image_trial)
+            concurrency.release(image_trial.state_key)
+            image_trial = None
+
     try:
         log_id = await await_owned(log_task)
         while len(data) < parsed.requested_n:
@@ -318,6 +339,10 @@ async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> 
                 if calls >= max_calls: raise ValueError('image upstream attempt budget exhausted; not regenerated')
                 effect_key = channel_state.effect_key(source)
                 if not await concurrency.try_acquire(effect_key): continue
+                allowed, trial = quota_recovery.route(source, source.upstream, claim=True, manual_media=True)
+                if not allowed:
+                    concurrency.release(effect_key)
+                    continue
                 try:
                     log_source = source
                     n = 1 if (
@@ -331,9 +356,29 @@ async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> 
                         if antigravity_images.is_source(source) and ag_parsed is not None
                         else parsed
                     )
-                    response = await _send(source, attempt_parsed, action=action, n=n, cfg=cfg)
+                    with quota_recovery.bound(trial):
+                        response = await _send(source, attempt_parsed, action=action, n=n, cfg=cfg)
+                    if trial is not None:
+                        if 200 <= response.status_code < 300:
+                            image_trial = trial
+                        else:
+                            from ..protocols.runtime import AttemptResult
+                            channel = registry.get_channel(source.key)
+                            if channel is not None:
+                                quota_recovery.failed(trial, channel, source.upstream, AttemptResult(
+                                    outcome='http_error', http_status=response.status_code,
+                                    full_response_text=response.text, retry_after_seconds=response.headers.get('retry-after')))
+                except DispatchGuardError as exc:
+                    if trial is None or exc.code != 'oauth_quota_trial_unavailable':
+                        raise
+                    calls -= 1
+                    usages.pop()
+                    sources.remove(source)
+                    continue
                 finally:
-                    concurrency.release(effect_key)
+                    if trial is None or image_trial is not trial:
+                        quota_recovery.release(trial)
+                        concurrency.release(effect_key)
                 if source.key.startswith('oauth:xai:'):
                     # Preserve Imagine's existing health policy, with the frozen
                     # generation so late results cannot affect a replacement.
@@ -341,7 +386,7 @@ async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> 
                         cooldown.clear_on_success(effect_key, source.upstream)
                     elif response.status_code in imagine._EXPLICIT_SAFE_FAILOVER_STATUSES or response.status_code >= 500:
                         cooldown.record_error(effect_key, source.upstream, f'xAI Imagine HTTP {response.status_code}')
-                elif antigravity_images.is_source(source):
+                elif antigravity_images.is_source(source) and trial is None:
                     ag_signal = parse_antigravity_error(response.text, http_status=response.status_code)
                     if 200 <= response.status_code < 300:
                         cooldown.clear_on_success(effect_key, source.upstream)
@@ -354,6 +399,7 @@ async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> 
                             expected_state_key=getattr(source, 'state_key', None),
                             retry_after=response.headers.get('retry-after'),
                             used_credits=used_credits, http_status=response.status_code,
+                            base_url=_ag_reply_base(response),
                         )
                         if should_retry_credits and not used_credits and calls < max_calls:
                             if await concurrency.try_acquire(effect_key):
@@ -377,6 +423,7 @@ async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> 
                                         expected_state_key=getattr(source, 'state_key', None),
                                         retry_after=response.headers.get('retry-after'),
                                         used_credits=True, http_status=response.status_code,
+                                        base_url=_ag_reply_base(response),
                                     )
                 if antigravity_images.is_source(source):
                     ag_signal = parse_antigravity_error(response.text, http_status=response.status_code)
@@ -429,6 +476,9 @@ async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> 
                 failure = {'type': 'image_count_mismatch', 'message': f'upstream returned {len(batch)} images for n={n}; not automatically regenerated'}
             for item in batch[:parsed.requested_n-len(data)]:
                 raw, meta, notes = await image_artifacts.normalize_item(item, parsed=parsed, mask=mask)
+                if image_trial is not None:
+                    quota_recovery.successful(image_trial, image_trial.state_key, source.upstream)
+                    release_image_trial()
                 warnings.extend(notes)
                 out = {k:v for k,v in item.items() if k in ('generation_id', 'revised_prompt')}
                 out.update(meta)
@@ -480,6 +530,8 @@ async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> 
     except Exception as exc:
         ag_exception_code = 'transport_error' if isinstance(exc, httpx.TransportError) else 'image_result_error'
         status = 502; failure = {'type':'image_result_error', 'message': str(exc) if isinstance(exc, ValueError) else 'image upstream failed; outcome may be unknown; not retried'}
+    finally:
+        release_image_trial()
     if failure and antigravity_images.is_source(source) and 'diagnostic' not in failure and failure['type'] in {'outcome_unknown', 'image_result_error'}:
         code = ('timeout' if status == 504 else ag_exception_code)
         signal = present_error(parse_antigravity_error({}, http_status=response.status_code if response is not None else None), local_code=code)

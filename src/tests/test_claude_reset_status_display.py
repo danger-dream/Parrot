@@ -27,13 +27,15 @@ def test_regular_refresh_does_not_fan_out_and_reuses_explicit_status(env, monkey
         assert raw["five_hour"] == env.usage["five_hour"]
         assert raw["extra_usage"] == env.usage["extra_usage"]
         assert "cedar_ember" not in raw
-    assert len(calls) == 1
+    assert calls == [om.OAUTH_USAGE_URL, om.OAUTH_USAGE_URL]
     env.control.refresh_claude_reset_status(env.ctx, env.key)
     env.control.refresh_usage_now(env.ctx, env.key)
     raw = json.loads(state_db.quota_load(env.key)["raw_data"])
     assert raw["cedar_ember"] == env.usage["cedar_ember"]
     assert raw["claude_reset_queries"]["cedar_ember"]["state"] == "cached"
-    assert len(calls) == 2 and not env.posts
+    assert calls == [om.OAUTH_USAGE_URL, om.OAUTH_USAGE_URL,
+                     om.OAUTH_USAGE_URL + "?cedar_ember=1&skip_spend=1", om.OAUTH_USAGE_URL]
+    assert not env.posts
 
 
 @pytest.mark.parametrize("value,state,word", [({}, "not_provided", "官方未返回"),

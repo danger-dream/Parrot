@@ -4,6 +4,7 @@ import { api, type Schemas } from '@/api/client'
 import { catalog, channelName } from '@/stores/catalog'
 import { channelProvider } from '@/utils/providers'
 import { capacity as tokens, pctValue, price } from '@/utils/format'
+import { channelRestrictions, compactPause, pauseLabel, pauseTitle, pauseTone, type Restriction } from '@/utils/oauthPause'
 export { tokens, price }
 
 // Shared state and Chinese labels for the model center and routing pages.
@@ -295,11 +296,24 @@ const STATE: Record<string, { label: string; tone: Tone }> = {
   configured: { label: '已配置', tone: 'neutral' },
 }
 
-/** One concise list state (TG `_list_model_state`, served as `stateCode`). */
-export function modelStatus(m: ModelData): { label: string; tone: Tone } {
+type DisplayStatus = { label: string; tone: Tone; title?: string }
+
+export function sourceReady(source: ModelSource): boolean {
+  return source.effectiveRoutable && (source.type !== 'oauth' || !source.restrictions?.length)
+}
+
+export function sourceRestrictions(sources: readonly ModelSource[]): Restriction[] {
+  const uniq = new Map<string, Restriction>()
+  for (const s of sources) if (s.type === 'oauth') {
+    for (const f of s.restrictions || []) uniq.set(JSON.stringify(f), f)
+  }
+  return [...uniq.values()]
+}
+
+/** Preserve existing model config status/sort semantics; overlay only the presentation. */
+function configuredStatus(m: ModelData): DisplayStatus {
   if (m.stateCode === null) return { label: '可用', tone: 'green' }
   if (m.stateCode && STATE[m.stateCode]) return STATE[m.stateCode]
-  // Older payloads without stateCode.
   const live = (m.sources || []).some((s) => s.effectiveRoutable)
   if (m.identity.type === 'video') return STATE.configured
   if (m.globalEnabled === false) return live ? STATE.sourceOverride : STATE.globalDisabled
@@ -307,22 +321,38 @@ export function modelStatus(m: ModelData): { label: string; tone: Tone } {
   return live ? { label: '可用', tone: 'green' } : STATE.unavailable
 }
 
-/** The state a list row shows: the model's own, or with a source filter that source's. */
-export function displayStatus(m: ModelData, source?: ModelSource): { label: string; tone: Tone } {
-  if (source) {
-    if (source.effectiveRoutable) return { label: '本来源可用', tone: 'green' }
-    if (!source.sourceEnabled) return { label: '本来源停用', tone: 'neutral' }
-    return { label: '本来源不可用', tone: 'orange' }
+function configuredSourceStatus(m: ModelData, source?: ModelSource): DisplayStatus {
+  if (!source) return configuredStatus(m)
+  if (source.effectiveRoutable) return { label: '本来源可用', tone: 'green' }
+  if (!source.sourceEnabled) return { label: '本来源停用', tone: 'neutral' }
+  return { label: '本来源不可用', tone: 'orange' }
+}
+
+export function modelStatus(m: ModelData): DisplayStatus { return displayStatus(m) }
+
+export function displayStatus(m: ModelData, source?: ModelSource): DisplayStatus {
+  const base = configuredSourceStatus(m, source)
+  if (source?.type === 'api') return base
+  const sources = source ? (m.sources || []).filter(s => s.type === source.type && s.id === source.id) : m.sources || []
+  const facts = sourceRestrictions(sources)
+  if (!facts.length) return base
+  const title = sources.filter(s => s.type === 'oauth' && s.restrictions?.length)
+    .map(s => `${sourceName(s)}\n${pauseTitle(s.restrictions!, Date.now(), m.identity.type)}`).join('\n\n')
+  if ((m.globalEnabled === false && !sources.some(s => s.enabledOverride)) || (source && sources.every(s => !s.sourceEnabled))) {
+    return { ...base, title }
   }
-  return modelStatus(m)
+  if (sources.some(sourceReady)) return { label: source ? '本来源部分路线受限' : '部分来源受限', tone: 'orange', title }
+  const kind = facts.every(f => f.kind === facts[0]!.kind) ? facts[0] : null
+  return { label: kind ? pauseLabel(kind) : '来源受限', tone: kind ? pauseTone(kind) : 'orange', title }
 }
 
 const TONE_RANK: Record<string, number> = { green: 0, orange: 2, red: 3, neutral: 4 }
-/** List order (and filter order): usable, configured, usable through an exception, broken, switched off. */
+/** Keep ordering and tie-breaks independent from current runtime restrictions. */
 export function statusRank(m: ModelData, source?: ModelSource): number {
   if (!source && (m.stateCode === 'configured' || (m.stateCode === undefined && m.identity.type === 'video'))) return 1
-  return TONE_RANK[displayStatus(m, source).tone] ?? 4
+  return TONE_RANK[configuredSourceStatus(m, source).tone] ?? 4
 }
+export function statusSortLabel(m: ModelData, source?: ModelSource): string { return configuredSourceStatus(m, source).label }
 
 // ---- channel status (from runtime status) ----
 
@@ -348,9 +378,21 @@ const HEALTH_LABEL: Record<string, string> = {
   disabled: '已停用',
 }
 
-export function channelState(id: string): { label: string; tone: Tone; exists: boolean; title: string } {
+export function channelState(id: string, model?: string): { label: string; tone: Tone; exists: boolean; title: string } {
   const ch = catalog.status?.channels.find((c) => c.id === id)
   if (!ch) return { label: catalog.status ? '已不存在' : '—', tone: catalog.status ? 'red' : 'neutral', exists: !catalog.status, title: '' }
+  if (ch.type === 'oauth' || id.startsWith('oauth:')) {
+    const all = channelRestrictions(ch)
+    const sources = model ? findModel(model)?.sources?.filter(s => s.type === 'oauth' && sourceChannelId(s) === id) : undefined
+    const byModel = sources?.length ? sourceRestrictions(sources) : all.filter(f => f.scope === 'account')
+    const facts = model ? byModel : all
+    const weak = (ch.weakModels || []).filter(w => !model || w.model === model || sources?.some(s => s.outboundModel === w.model))
+      .map(w => `${w.model} 最近 ${w.recentRequests} 次成功 ${pctValue(w.successRate)}`).join('\n')
+    const status = compactPause(facts)
+    if (status) return { label: sources?.some(sourceReady) ? '此来源部分路线受限' : status.reason, tone: status.tone,
+      exists: true, title: [pauseTitle(facts), weak].filter(Boolean).join('\n') }
+    if (model && all.length && ch.enabled) return { label: '此模型无已知暂停', tone: 'neutral', exists: true, title: weak }
+  }
   if (!ch.enabled) return { label: DISABLED_REASON[ch.disabledReason || ''] || '已停用', tone: ch.disabledReason === 'user' || !ch.disabledReason ? 'neutral' : 'red', exists: true, title: '' }
   const tone: Tone =
     ch.health === 'healthy' ? 'green' : ch.health === 'unknown' ? 'neutral' : ch.health === 'unhealthy' || ch.health === 'permanentCooldown' ? 'red' : 'orange'

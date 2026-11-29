@@ -10,6 +10,7 @@ from pydantic import Field, model_validator
 from src.management_control.models import ModelKind, ModelSourceType, ModelStatus
 
 from .base import ResponseMeta, StrictSchema
+from .oauth_pause import OAuthRestrictionData
 
 
 class ModelOwnerData(StrictSchema):
@@ -86,6 +87,7 @@ class ModelSourceData(StrictSchema):
                                 "globalDisabled", "unavailable"] | None = None
     account: OAuthSourceAccountData | None = None
     channel: dict[str, Any] | None = None
+    restrictions: list[OAuthRestrictionData] | None = None
 
 
 class ModelData(StrictSchema):

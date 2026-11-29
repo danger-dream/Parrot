@@ -4,9 +4,10 @@ import { ChevronDown, ChevronUp, GripVertical } from '@lucide/vue'
 import { compact, pctValue, usd } from '@/utils/format'
 import Badge from '@/components/ui/Badge.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
+import OAuthPauseSummary from '@/components/OAuthPauseSummary.vue'
 import UsageView from './UsageView.vue'
 import { cacheShare, promptTokens, tps } from './channelStats'
-import { accountAlerts, planFacts, planText } from './facts'
+import { accountPauseSummary, planFacts, planText } from './facts'
 import { accountState, num, providerMeta, usageValue, type AccountSummary } from './meta'
 
 /** Everything shown comes from `account.card` (server-built, TG _format_account_block). */
@@ -34,9 +35,7 @@ const sections = computed(() =>
     .filter((s) => s.items.length),
 )
 const hasUsage = computed(() => sections.value.some((s) => s.items.some((it) => num(it.usedPercent) !== null || usageValue(it) || it.note)))
-const quotaPaused = computed(() => a.value.disabledReason === 'quota' || a.value.quotaLimited || card.value?.statusTag === 'quotaDisabled')
-
-const alerts = computed(() => accountAlerts(a.value, card.value, { now: props.now }))
+const pause = computed(() => accountPauseSummary(a.value, props.now))
 
 const period = computed(() => card.value?.localPeriod || null)
 const stats = computed(() => period.value?.stats || null)
@@ -62,9 +61,7 @@ const projection = computed(() => card.value?.weeklyProjection || null)
       <Badge :tone="state.tone" dot>{{ state.label }}</Badge>
     </header>
 
-    <ul v-if="alerts.length" class="alerts">
-      <li v-for="(al, i) in alerts" :key="i" :class="`t-${al.tone}`">{{ al.text }}</li>
-    </ul>
+    <OAuthPauseSummary v-if="pause" :status="pause" />
 
     <dl v-if="facts.length" class="facts">
       <div v-for="f in facts" :key="f.label" class="fact">
@@ -74,8 +71,8 @@ const projection = computed(() => card.value?.weeklyProjection || null)
     </dl>
 
     <div class="usage">
-      <UsageView v-if="hasUsage" :sections="sections" compact :limit="5" :now="now" :quota-paused="quotaPaused" :disabled-until="account.disabledUntil" />
-      <p v-else-if="!alerts.length" class="none">尚未获取额度数据</p>
+      <UsageView v-if="hasUsage" :sections="sections" compact :limit="5" :now="now" />
+      <p v-else-if="!pause" class="none">尚未获取额度数据</p>
     </div>
 
     <div v-if="period" class="local">
@@ -142,6 +139,32 @@ const projection = computed(() => card.value?.weeklyProjection || null)
 .ac.dim .top,
 .ac.dim .usage,
 .ac.dim .facts {
+  opacity: 0.72;
+}
+.top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.who {
+  flex: 1;
+  min-width: 0;
+}
+.name {
+  font-size: 13px;
+  font-weight: 600;
+}
+.sub {
+  margin-top: 1px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.sub b {
+  font-weight: 600;
+  color: var(--text-2);
+}
+.facts {
   opacity: 0.72;
 }
 .top {

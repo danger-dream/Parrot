@@ -17,6 +17,7 @@ from src.management_control.oauth.models import (
 
 from .base import ErrorDetailSchema, StrictSchema
 from .operations import ManagementOperationData
+from .oauth_pause import OAuthRestrictionData
 
 
 class OAuthPageMeta(StrictSchema):
@@ -151,6 +152,7 @@ class OAuthAccountSummaryData(StrictSchema):
     revision: str
     # Round 3: TG list-card facts (null for Telegram-internal reads only).
     card: OAuthAccountCardData | None = None
+    restrictions: list[OAuthRestrictionData] = Field(default_factory=list)
 
 
 class OAuthAccountListData(StrictSchema):
@@ -213,6 +215,7 @@ class OAuthRuntimeErrorData(StrictSchema):
     ruleId: str | None = None
     ruleName: str | None = None
     category: str | None = None
+    restriction: OAuthRestrictionData | None = None
 
 
 class OAuthUsageItemData(StrictSchema):

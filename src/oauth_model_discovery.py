@@ -463,7 +463,9 @@ def discover_antigravity(account: dict, *, timeout: float = _TIMEOUT, proxy_chan
         "user-agent": antigravity_provider.request_user_agent(),
     }
     body = {"project": project_id}
-    image_model_ids = set(antigravity_provider.image_models())
+    from . import media_config
+    image_model_ids = set(antigravity_provider.image_models()) | set(media_config.account_models(account, "image"))
+    image_sources: dict[str, list[dict]] = {}
     merged: dict[str, dict[str, Any]] = {}
     last_error: Exception | None = None
     from .antigravity.quota import normalize_quota_info
@@ -476,6 +478,7 @@ def discover_antigravity(account: dict, *, timeout: float = _TIMEOUT, proxy_chan
     active_error: Exception | None = None
     for endpoint, base in endpoints:
         try:
+            observed_at = int(time.time() * 1000)
             payload = _json_object(antigravity_provider.request_sync(
                 "POST", base.rstrip("/") + "/v1internal:fetchAvailableModels",
                 headers=headers, json=body, timeout=deadline.remaining(),
@@ -490,6 +493,14 @@ def discover_antigravity(account: dict, *, timeout: float = _TIMEOUT, proxy_chan
                     raise ValueError("Antigravity model catalog has incomplete model records")
                 record = dict(value)
                 record["id"] = model_id.strip()
+                if record["id"] in image_model_ids and record.get("isInternal") is not True:
+                    # Keep only quota/route evidence: image models must not
+                    # re-enter the chat inventory or change image availability.
+                    image_sources.setdefault(record["id"], []).append({
+                        "baseUrl": base, "observedAt": observed_at,
+                        "disabled": ag_catalog.disabled(record["id"], record),
+                        "quotaInfo": normalize_quota_info(record.get("quotaInfo")),
+                    })
                 records.append(record)
             records = [item for item in records
                        if _antigravity_is_text(item, image_model_ids, include_disabled=True)]
@@ -503,7 +514,7 @@ def discover_antigravity(account: dict, *, timeout: float = _TIMEOUT, proxy_chan
                 # dict assignment preserves the model's first-seen position.
                 sources = list(merged.get(model_id, {}).get("antigravitySources", []))
                 source = {"endpoint": endpoint, "baseUrl": base.rstrip("/"),
-                          "observedAt": int(time.time() * 1000)}
+                          "observedAt": observed_at}
                 if ag_catalog.disabled(model_id, item):
                     source["disabled"] = True
                 enum = ag_catalog.model_enum(item.get("model"))
@@ -547,6 +558,8 @@ def discover_antigravity(account: dict, *, timeout: float = _TIMEOUT, proxy_chan
                 "disabled" if record.get("disabled") is True else "discovery_only"
             )
         catalog = _catalog(list(merged.values()))
+        if image_sources:
+            catalog["antigravityImageQuotaSources"] = image_sources
         catalog["antigravityGenerationBaseUrl"] = active_base
         catalog["antigravityCatalogComplete"] = True
         return DiscoveryResult([model for model in merged if model in active_models], catalog, "upstream:antigravity")

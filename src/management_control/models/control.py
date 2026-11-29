@@ -23,6 +23,7 @@ from src.management_control.auxiliary.media import (
     ImageControl,
     VideoControl,
     XaiMediaControl,
+    oauth_media_restrictions,
 )
 from src.management_control.channels.service import ChannelControl
 from src.management_control.context import AuditSink, ManagementContext
@@ -31,6 +32,7 @@ from src.management_control.mapping.control import MappingControl
 from src.management_control.oauth.control import OAuthControl
 from src.management_control.operations import ManagementOperation, OperationStore
 from src.management_control.routing_account_ids import oauth_channel_key_from_account_id
+from src.oauth import pause_display
 
 from .upstream_sync import UpstreamSync
 from .common import (
@@ -86,6 +88,7 @@ class ModelSourceView:
     constrained_by: Mapping[str, tuple[str, ...]]
     unavailable_reason: str | None = None
     enabled_override: bool = False
+    restrictions: tuple[dict, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -318,6 +321,12 @@ class ModelCenterControl(DomainControl):
                     constrained_by=constrained,
                 ))
 
+        entries = {}
+        for row in self._oauth.backend.cooldown_entries():
+            key = str(row.get("channel_key") or "")
+            if key.startswith("oauth:"):
+                entries.setdefault(key, []).append(row)
+        now_ms = self._oauth.backend.now_ms()
         for account in self._oauth.backend.list_accounts():
             if not isinstance(account, dict):
                 continue
@@ -345,6 +354,9 @@ class ModelCenterControl(DomainControl):
             pause_active = bool(pause and (pause.get("cooldown_until") or 0) > self._oauth.backend.now_ms())
             account_restricted = pause_active and is_account_restriction(provider, pause)
             account_paused = pause_active and not account_restricted
+            exact = pause_display.exact_entries(provider, entries.get(scope_key, ()))
+            account_gates = (pause_display.account_restriction(provider, account),
+                             pause_display.runtime_restriction(provider, exact.get(ACCOUNT_SCOPE) or {}, now_ms=now_ms))
             for outbound in selection.get("models") or ():
                 outbound = str(outbound or "").strip()
                 if not outbound:
@@ -365,6 +377,9 @@ class ModelCenterControl(DomainControl):
                     enabled_override=model_state.has_source_enable_override(scope_key, model_id, cfg),
                     effective_metadata=metadata, value_source=value_source,
                     constrained_by=constrained,
+                    restrictions=tuple(fact for fact in (*account_gates, pause_display.runtime_restriction(
+                        provider, exact.get(model_names.canonical_id(provider, outbound)) or {}, now_ms=now_ms,
+                    )) if fact),
                     unavailable_reason="account_restricted" if account_restricted else (
                         "account_paused" if account_paused else (
                             "model_key_missing" if not (account.get("model_key") or account.get("project_key_id")) else
@@ -404,7 +419,16 @@ class ModelCenterControl(DomainControl):
 
     def _media_views(self, cfg: Mapping[str, Any]) -> list[ModelView]:
         views: list[ModelView] = []
-        from src import image_catalog
+        from src import image_catalog, oauth_manager
+        accounts = {oauth_manager.get_account_key(a): a for a in cfg.get("oauthAccounts") or ()}
+        facts_by_source = {}
+
+        def media_facts(id, kind, model):
+            key = id, kind, model
+            if key not in facts_by_source:
+                facts_by_source[key] = (oauth_media_restrictions(accounts[id], kind, dict(cfg), model=model) if id in accounts else ())
+            return facts_by_source[key]
+
         by_model = {}
         for row in image_catalog.sources(dict(cfg)):
             source_type = ModelSourceType.API if row.key.startswith("api:") else ModelSourceType.OAUTH
@@ -417,6 +441,7 @@ class ModelCenterControl(DomainControl):
                 outbound_model=row.upstream, source_enabled=row.source_enabled,
                 container_enabled=row.enabled, effective_routable=row.available,
                 enabled_override=model_state.has_source_enable_override(row.key, row.model, cfg),
+                restrictions=media_facts(source_id, "image", row.upstream) if source_type is ModelSourceType.OAUTH else None,
                 unavailable_reason=row.unavailable_reason or (
                     '图片模型或本来源已停用，请在模型中心启用。' if not row.available else None),
                 effective_metadata=metadata, value_source=value_source, constrained_by=constrained,
@@ -445,6 +470,7 @@ class ModelCenterControl(DomainControl):
                 type=ModelSourceType.OAUTH, id=row.key[6:], label=row.label, provider=row.provider,
                 outbound_model=row.upstream, source_enabled=row.source_enabled, container_enabled=row.enabled,
                 effective_routable=row.available, unavailable_reason=row.unavailable_reason,
+                restrictions=media_facts(row.key[6:], 'video', row.upstream),
                 enabled_override=model_state.has_source_enable_override(row.key, row.model, cfg),
                 effective_metadata={}, value_source={}, constrained_by={}))
         for model, (provider, sources) in videos.items():

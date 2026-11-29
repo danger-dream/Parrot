@@ -113,9 +113,9 @@ def read(generation, token, query, fetch, *, fresh=False):
             flight = account.flights[key] = Future()
     if not leader:
         value, stamp, cached = copy.deepcopy(flight.result())
-        # Reused ordinary evidence must not recover a restriction learned after
-        # the original reader completed. Redeem still uses its fresh-only flight.
-        return value, stamp, cached if fresh else True
+        # Reused usage evidence must not recover a restriction learned after
+        # the original reader completed, including manual fresh-only flights.
+        return value, stamp, cached if fresh and query != "usage" else True
     try:
         result = _read(generation, token, query, fetch, fresh=fresh)
         flight.set_result(result)

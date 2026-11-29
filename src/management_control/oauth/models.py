@@ -82,6 +82,7 @@ class OAuthAccountSummary:
     revision: str
     # Round 3: TG list-card facts (account_card.py); filled for returned items.
     card: dict | None = None
+    restrictions: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +122,7 @@ class OAuthRuntimeError:
     rule_id: str | None = None
     rule_name: str | None = None
     category: str | None = None
+    restriction: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,6 +316,7 @@ class OAuthModel:
     max_output_tokens: int | None = None
     reasoning_efforts: tuple[str, ...] = ()
     globally_disabled: bool = False
+    restrictions: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

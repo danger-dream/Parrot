@@ -9,6 +9,7 @@ from typing import Annotated, Generic, Literal, TypeVar
 from pydantic import BeforeValidator, ConfigDict, Field, JsonValue
 
 from .base import ResponseMeta, StrictSchema
+from .oauth_pause import OAuthRestrictionData
 
 
 class PagedResponseMeta(ResponseMeta):
@@ -120,6 +121,7 @@ class ChannelCooldownData(StrictSchema):
     until: datetime | None = None
     quota: bool
     message: str | None = None
+    restriction: OAuthRestrictionData | None = None
 
 
 class WeakModelData(StrictSchema):
@@ -145,6 +147,7 @@ class ChannelStatusData(StrictSchema):
     permanentCooldownCount: int = Field(ge=0)
     cooldowns: list[ChannelCooldownData]
     problemReasons: list[str]
+    restrictions: list[OAuthRestrictionData] | None = None
     # Models still in use whose recent success rate is below 80 %, lowest first.
     weakModels: list[WeakModelData] = Field(default_factory=list)
 
@@ -257,6 +260,7 @@ class CooldownData(StrictSchema):
     state: Literal["active", "permanent"]
     until: datetime | None = None
     message: str | None = None
+    restriction: OAuthRestrictionData | None = None
     revision: str
     model_config = ConfigDict(extra="forbid", json_schema_extra={"examples": [{
         "channelId": "api:example", "model": "example-model", "errorCount": 2,

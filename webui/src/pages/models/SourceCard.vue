@@ -5,6 +5,8 @@ import { openAccount, openChannel } from '@/links'
 import Badge from '@/components/ui/Badge.vue'
 import Switch from '@/components/ui/Switch.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
+import OAuthPauseSummary from '@/components/OAuthPauseSummary.vue'
+import { compactPause, pauseTitle } from '@/utils/oauthPause'
 import {
   META_FIELDS,
   effortLabel,
@@ -14,6 +16,8 @@ import {
   sourceName,
   sourceProvider,
   sourceRate,
+  sourceReady,
+  sourceRestrictions,
   tokens,
   unavailableReason,
   type MetaField,
@@ -49,7 +53,16 @@ const name = computed(() => sourceName(first.value))
 const provider = computed(() => sourceProvider(first.value))
 const wires = computed(() => [...new Set(props.group.items.map((s) => s.outboundModel))])
 const rate = computed(() => [...new Set(props.group.items.map(sourceRate).filter(Boolean))].join(' / '))
+const restrictions = computed(() => sourceRestrictions(props.group.items))
+const ready = computed(() => props.group.items.some(sourceReady))
+const pause = computed(() => compactPause(restrictions.value))
+const pauseTooltip = computed(() => pauseTitle(restrictions.value, Date.now(), props.model.identity.type))
 const reason = computed(() => {
+  if (restrictions.value.length) {
+    if (!props.group.sourceEnabled) return '本来源已停用这个模型'
+    if (props.model.globalEnabled === false && !props.group.enabledOverride) return '模型已全局停用'
+    return ''
+  }
   if (props.group.live) return ''
   const r = unavailableReason(props.model, first.value)
   return props.group.containerEnabled ? r : `${r}，请到${props.group.type === 'oauth' ? '账户' : '渠道'}管理里处理`
@@ -84,7 +97,7 @@ const diffs = computed(() => {
 </script>
 
 <template>
-  <article class="src" :class="{ off: !group.live, movable: draggable, dragging }" @pointerdown="onPointerDown">
+  <article class="src" :class="{ off: !ready, movable: draggable, dragging }" @pointerdown="onPointerDown">
     <header class="top">
       <span v-if="draggable" class="grip" title="拖动调整顺序"><GripVertical /></span>
       <span v-if="group.rank" class="rank mono" title="调度位次">{{ group.rank }}</span>
@@ -100,6 +113,8 @@ const diffs = computed(() => {
       />
     </header>
 
+    <p v-if="pause && ready" class="line faint">此来源部分路线受限</p>
+    <OAuthPauseSummary v-if="pause" :status="pause" :title="pauseTooltip" />
     <p v-if="reason" class="why"><TriangleAlert /><span>{{ reason }}</span></p>
     <p v-else-if="model.globalEnabled === false && group.enabledOverride" class="line faint">本来源单独启用（覆盖全局停用）</p>
 

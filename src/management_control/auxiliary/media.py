@@ -9,8 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from src import config, image_db, oauth_manager, media_config, image_catalog, channel_state
+from src import config, cooldown, image_db, oauth_manager, media_config, image_catalog, channel_state, model_names, model_state
 from src.openai import images_simple
+from src.oauth import pause_display
 from src.management_auth.principal import Capability
 
 from ..context import AuditSink, ManagementContext
@@ -27,6 +28,41 @@ from .common import (
     rfc3339_utc,
     string_list,
 )
+
+
+def _enabled_media_models(account: dict, kind: str, cfg: dict) -> set[str]:
+    key = 'oauth:' + oauth_manager.get_account_key(account)
+    provider = oauth_manager.provider_of(account)
+    return {model_names.canonical_id(provider, model) for model in media_config.account_models(account, kind, cfg)
+            if model_state.is_global_enabled(model, cfg, source_key=key)
+            and model_state.is_source_enabled(key, model, cfg)}
+
+
+def oauth_media_restrictions(account: dict, kind: str, cfg: dict, *, state=None, model=None) -> tuple[dict, ...]:
+    provider = oauth_manager.provider_of(account)
+    key = 'oauth:' + oauth_manager.get_account_key(account)
+    image_until = (images_simple._IMAGE_COOLDOWNS.get(oauth_manager.get_account_key(account))
+                   if kind == "image" and provider == "openai" else None)
+    facts = list(pause_display.media_restrictions(
+        provider, account, kind, state=state if state is not None else media_config.oauth_state(account, kind, cfg),
+        image_until=image_until,
+    ))
+    models = {model_names.canonical_id(provider, model)} if model else _enabled_media_models(account, kind, cfg)
+    entries = pause_display.exact_entries(provider, (e for e in cooldown.active_entries() if e.get('channel_key') == key))
+    for target, entry in entries.items():
+        if target == cooldown.ACCOUNT_SCOPE or target in models:
+            fact = pause_display.runtime_restriction(provider, entry)
+            if fact:
+                facts.append(fact)
+    return tuple(facts)
+
+
+def oauth_media_runtime_available(account: dict, kind: str, cfg: dict, facts) -> bool:
+    if any(f['scope'] in {'account', 'media'} for f in facts):
+        return False
+    provider = oauth_manager.provider_of(account)
+    blocked = {model_names.canonical_id(provider, f['modelId']) for f in facts if f.get('modelId')}
+    return bool(_enabled_media_models(account, kind, cfg) - blocked)
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +93,7 @@ class ImageAccountState:
     independent_allowed: bool = False
     effective_available: bool = False
     unavailable_reason: str | None = None
+    restrictions: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,6 +326,8 @@ class ImageControl:
                 row['effective_available'] = False
                 row['unavailable_reason'] = '当前没有启用的媒体模型，请通过配置 / 管理 API 维护。'
             row['revision'] = revision_for(row)
+            row['restrictions'] = oauth_media_restrictions(account, self.kind, root, state=state)
+            row['effective_available'] = row['effective_available'] and oauth_media_runtime_available(account, self.kind, root, row['restrictions'])
             result.append(row)
         seen = set()
         for source in catalog:
@@ -385,6 +424,7 @@ class ImageControl:
             image_cooldown_until=stable["imageCooldownUntil"],
             missing_account_id=stable["missingAccountId"],
             revision=revision_for(stable),
+            restrictions=row.get("restrictions", ()),
         )
 
     def list_accounts(self, context: ManagementContext) -> tuple[ImageAccountState, ...]:
@@ -419,10 +459,12 @@ class ImageControl:
             if oauth_manager.provider_of(account) != 'openai' or oauth_manager.get_account_key(account) != account_id:
                 continue
             state = openai_account_state(account, root)
+            facts = oauth_media_restrictions(account, 'image', root, state=state)
             return cls._account({**state, 'account_key': account_id, 'email': account.get('email', ''),
-                'enabled': state['oauth_enabled'], 'effective_available': state['effective_available'],
+                'enabled': state['oauth_enabled'], 'effective_available': state['effective_available'] and oauth_media_runtime_available(account, 'image', root, facts),
                 'image_disabled': not state['image_enabled'],
-                'image_cooldown_until': images_simple._IMAGE_COOLDOWNS.get(account_id, 0)})
+                'image_cooldown_until': images_simple._IMAGE_COOLDOWNS.get(account_id, 0),
+                'restrictions': facts})
         return None
 
     def _update_independent(self, context, account_id, enabled, expected_revision):

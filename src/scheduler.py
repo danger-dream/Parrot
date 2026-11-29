@@ -19,6 +19,7 @@ from .protocols.matrix import (
     extract_request_features,
 )
 from .protocols.runtime import retry_body_without_encrypted_content
+from .oauth import quota_recovery
 from .openai import compaction_owner
 from .openai.transform.guard import GuardError
 
@@ -212,10 +213,14 @@ def _filter_candidates(requested_model: str,
             ):
                 excluded.append({"channel": ch.key, "reason": "resolved_model_disabled"})
                 continue
-        if not ch.enabled:
+        blocked = cooldown.is_blocked(ch.key, resolved)
+        trial = None
+        if (not ch.enabled or ch.disabled_reason or blocked) and request_body.get("generate") is not False:
+            _, trial = quota_recovery.route(ch, resolved)
+        if not ch.enabled and trial is None:
             excluded.append({"channel": ch.key, "reason": "disabled"})
             continue
-        if ch.disabled_reason:
+        if ch.disabled_reason and trial is None:
             excluded.append({
                 "channel": ch.key,
                 "reason": "disabled_reason",
@@ -247,7 +252,7 @@ def _filter_candidates(requested_model: str,
             })
             continue
         route_plans[(ch.key, resolved)] = route_plan
-        if cooldown.is_blocked(ch.key, resolved):
+        if blocked and trial is None:
             state = cooldown.get_state(ch.key, resolved) or {}
             until = state.get("cooldown_until")
             if until == -1:

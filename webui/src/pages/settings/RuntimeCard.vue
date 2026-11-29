@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Activity, RefreshCw, Snowflake, TriangleAlert } from '@lucide/vue'
 import { api, type Schemas } from '@/api/client'
 import { refreshCatalog } from '@/stores/catalog'
 import { errorTitle } from '@/utils/errors'
 import { dateTime, humanSeconds, relative } from '@/utils/format'
+import { pauseReason, pauseTiming, pauseTitle, pauseTone } from '@/utils/oauthPause'
 import Card from '@/components/ui/Card.vue'
 import Badge from '@/components/ui/Badge.vue'
 import Btn from '@/components/ui/Btn.vue'
@@ -56,6 +57,7 @@ function intervalText(j: Job): string {
 
 const jobs = ref<Job[]>([])
 const cooldowns = ref<Cooldown[]>([])
+const hasOAuthRestrictions = computed(() => cooldowns.value.some(c => c.restriction))
 const cdTotal = ref(0)
 const loading = ref(true)
 const jobsError = ref('')
@@ -127,17 +129,24 @@ function jobName(id: string): string {
     <Empty v-else-if="!cooldowns.length" title="没有渠道在冷却" detail="渠道连续失败时会按「错误冷却」阶梯暂停，出现时会列在这里。" />
     <div v-else class="tbl cds">
       <div class="tr th">
-        <span>渠道</span><span>模型</span><span>状态</span><span>连续失败</span><span>解除时间</span>
+        <span>渠道</span><span>模型</span><span>状态</span><span>{{ hasOAuthRestrictions ? '失败计数' : '连续失败' }}</span><span>{{ hasOAuthRestrictions ? '时间 / 处理' : '解除时间' }}</span>
       </div>
       <div v-for="c in cooldowns" :key="c.channelId + c.model" class="tr">
         <span class="name"><EntityLink kind="channel" :id="c.channelId" /></span>
         <span class="mdl">
           <EntityLink v-if="c.model && c.model !== '__account__'" kind="model" :id="c.model" />
-          <span v-else class="muted">整个渠道</span>
+          <span v-else class="muted">{{ c.restriction?.scope === 'account' ? '此 OAuth 账号' : '整个渠道' }}</span>
         </span>
-        <span><Badge :tone="c.state === 'permanent' ? 'red' : 'orange'" dot>{{ c.state === 'permanent' ? '永久冷却' : '冷却中' }}</Badge></span>
-        <span class="num">{{ c.errorCount }} 次</span>
-        <span class="num" :title="dateTime(c.until)">{{ c.state === 'permanent' ? '需手动解除' : c.until ? relative(c.until) : '—' }}</span>
+        <template v-if="c.restriction">
+          <span><Badge :tone="pauseTone(c.restriction)" :title="pauseTitle([c.restriction])" dot>{{ pauseReason(c.restriction) }}</Badge></span>
+          <span class="num" title="此来源模型已有的失败计数，不代表当前限制的成因">{{ c.errorCount ? `${c.errorCount} 次` : '—' }}</span>
+          <span class="num" :title="pauseTitle([c.restriction])">{{ pauseTiming(c.restriction) }}</span>
+        </template>
+        <template v-else>
+          <span><Badge :tone="c.state === 'permanent' ? 'red' : 'orange'" dot>{{ c.state === 'permanent' ? '永久冷却' : '冷却中' }}</Badge></span>
+          <span class="num">{{ c.errorCount }} 次</span>
+          <span class="num" :title="dateTime(c.until)">{{ c.state === 'permanent' ? '需手动解除' : c.until ? relative(c.until) : '—' }}</span>
+        </template>
         <span v-if="c.message" class="jerr muted">{{ c.message }}</span>
       </div>
     </div>

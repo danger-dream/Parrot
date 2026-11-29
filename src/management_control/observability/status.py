@@ -30,6 +30,7 @@ from src.channel import registry as registry_module
 from src.management_control.channel_health import HEALTHY_RATE, active_model_rates, rate_health
 from src.management_control.context import ManagementContext
 from src.management_control.stats_cache import cached
+from src.oauth import pause_display
 
 from .common import (
     PageResult,
@@ -368,11 +369,16 @@ class StatusControl:
         channel: Any,
         cooldowns: list[dict[str, Any]],
         performance: list[dict[str, Any]],
+        oauth: dict | None = None,
     ) -> dict[str, Any]:
         raw_enabled = bool(getattr(channel, "enabled", False))
         disabled_reason = sanitize_credentials(getattr(channel, "disabled_reason", None))
         rates = active_model_rates(performance)
         recent_rate = rates[0]["successRate"] if rates else None
+        channel_id = str(getattr(channel, "key", ""))
+        is_oauth = getattr(channel, "type", None) == "oauth"
+        provider = (self.oauth_manager.provider_of(oauth) if oauth else channel_id.split(":")[1]
+                    if is_oauth and channel_id.count(":") > 1 else "")
         cooldown_rows: list[dict[str, Any]] = []
         for row in sorted(cooldowns, key=lambda item: str(item.get("model") or "")):
             until = int(row.get("cooldown_until") or 0)
@@ -386,6 +392,7 @@ class StatusControl:
                 "until": None if until == -1 else utc_datetime(until / 1000),
                 "quota": bool(self.quota_errors.active_quota_cooldown(row)),
                 "message": sanitize_credentials(message),
+                **({"restriction": pause_display.runtime_restriction(provider, row)} if is_oauth else {}),
             })
 
         if not raw_enabled:
@@ -411,8 +418,15 @@ class StatusControl:
         if health in {"degraded", "unhealthy"} and health not in problem_reasons:
             problem_reasons.append(health)
 
+        oauth_state = {}
+        if is_oauth:
+            gate = pause_display.account_restriction(provider, oauth or {"enabled": raw_enabled, "disabled_reason": disabled_reason})
+            # Runtime channels/route editors list the exact pair(s); only the persistent
+            # account gate belongs here. __account__ is represented once in cooldowns.
+            oauth_state["restrictions"] = [gate] if gate else []
         return {
-            "id": str(getattr(channel, "key", "")),
+            **oauth_state,
+            "id": channel_id,
             "name": str(getattr(channel, "display_name", "") or getattr(channel, "name", "") or getattr(channel, "key", "")),
             "protocol": str(getattr(channel, "protocol", "") or "unknown"),
             "type": str(getattr(channel, "type", "") or "unknown"),
@@ -438,11 +452,15 @@ class StatusControl:
         performance_by_key: dict[str, list[dict[str, Any]]] = {}
         for row in performance:
             performance_by_key.setdefault(str(row.get("channel_key") or ""), []).append(row)
+        oauth_accounts = (dict(("oauth:" + self.oauth_manager.get_account_key(a), a)
+                               for a in self.oauth_manager.list_accounts())
+                          if any(getattr(channel, "type", None) == "oauth" for channel in channels) else {})
         channel_rows = [
             self._channel_record(
                 channel,
                 cooldowns_by_key.get(str(getattr(channel, "key", "")), []),
                 performance_by_key.get(str(getattr(channel, "key", "")), []),
+                oauth_accounts.get(str(getattr(channel, "key", ""))),
             )
             for channel in channels
         ]
@@ -538,8 +556,13 @@ class StatusControl:
         normalized = []
         for row in rows:
             until = int(row.get("cooldown_until") or 0)
+            channel_id = str(row.get("channel_key") or "")
+            pieces = channel_id.split(":", 2)
+            fact = (pause_display.runtime_restriction(pieces[1], row)
+                    if len(pieces) == 3 and pieces[0] == "oauth" else None)
             normalized.append({
-                "channelId": str(row.get("channel_key") or ""),
+                **({"restriction": fact} if fact else {}),
+                "channelId": channel_id,
                 "model": str(row.get("model") or ""),
                 "errorCount": int(row.get("error_count") or 0),
                 "state": "permanent" if until == -1 else "active",

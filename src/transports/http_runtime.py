@@ -96,6 +96,7 @@ class StreamAsNonStreamResult:
     first_byte_ms: int | None = None
     total_ms: int | None = None
     error: AttemptResult | None = None
+    responses_completed: bool = False
 
     @property
     def ok(self) -> bool:
@@ -752,6 +753,7 @@ async def aggregate_stream_as_non_stream_response(
         assistant_msg=assistant_msg,
         first_byte_ms=first_byte_ms,
         total_ms=total_ms,
+        responses_completed=bool(getattr(tracker, "saw_completed", False)),
     )
 
 

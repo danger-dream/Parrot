@@ -98,6 +98,8 @@ def init() -> None:
                 "cooldown_until": cooldown_until,
                 "last_error_message": message,
                 "rule_id": row.get("rule_id"),
+                "last_error_at": row.get("last_error_at"),
+                "revision": object(),
             }
         # Publish only after every required migration write succeeds.
         _entries.clear()
@@ -197,10 +199,20 @@ def get_state(channel_key: str, model: str) -> Optional[dict]:
     with _lock:
         channel_key = channel_state.resolve(channel_key)
         account = _entries.get((channel_key, ACCOUNT_SCOPE))
-        if account and _was_actively_blocked(account, _now_ms()):
-            return dict(account)
-        v = _entries.get(_entry_key(channel_key, model))
-        return dict(v) if v else None
+        state = account if account and _was_actively_blocked(account, _now_ms()) else _entries.get(_entry_key(channel_key, model))
+        return _public_state(state) if state else None
+
+
+def _public_state(state: dict) -> dict:
+    return {key: value for key, value in state.items() if key not in {"revision", "last_error_at"}}
+
+
+def get_exact_state(channel_key: str, model: str) -> Optional[dict]:
+    """Read a model's own record, without the account-pause overlay."""
+    with _lock:
+        channel_key = channel_state.resolve(channel_key)
+        state = _entries.get(_entry_key(channel_key, model))
+        return dict(state) if state else None
 
 
 def is_blocked(channel_key: str, model: str) -> bool:
@@ -347,13 +359,15 @@ def record_error(channel_key: str, model: str, message: str | None = None,
         state["first_error_at"] = first_error_at
         state["last_advance_at"] = last_advance_at
         state["rule_id"] = rule_id
+        state["last_error_at"] = _now_ms()
+        state["revision"] = object()
         # Persist before publishing the copied state, while holding the same
         # lock used by clear(). This makes record and clear linearisable and a
         # failed save cannot create a memory-only cooldown.
         with state_db.optional_write_timeout():
             state_db.error_save(channel_key, model, new_count, cooldown_until, message, rule_id=rule_id)
         _entries[(channel_key, model)] = state
-        result = dict(state)
+        result = _public_state(state)
         notification_subject = notifications.subjects.channel(channel_key) if just_became_permanent else None
 
     if just_became_permanent:
@@ -461,13 +475,15 @@ def record_quota_pause(channel_key: str, model: str, message: str,
         state["cooldown_until"] = cooldown_until
         state["last_error_message"] = message
         state["rule_id"] = rule_id
+        state["last_error_at"] = _now_ms()
+        state["revision"] = object()
         with state_db.optional_write_timeout():
             state_db.error_save(
                 channel_key, model, int(state.get("error_count") or 0),
                 cooldown_until, message, rule_id=rule_id,
             )
         _entries[(channel_key, model)] = state
-        return dict(state)
+        return _public_state(state)
 
 
 def _was_actively_blocked(state: dict, now: int) -> bool:

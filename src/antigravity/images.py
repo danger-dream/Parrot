@@ -307,7 +307,14 @@ async def _fingerprinted_post(
         open_response_with_proxy_chain,
     )
 
+    from ..oauth import quota_recovery
+    from .. import oauth_manager
+
     upstream_request = UpstreamRequest(url=url, headers=headers, body=body)
+    trial = quota_recovery.current_trial()
+    if trial is not None:
+        oauth_manager.observe_request_credentials(channel, upstream_request)
+        quota_recovery.guard_http_dispatch(trial, upstream_request)
     opened = await open_response_with_proxy_chain(
         channel=channel,
         resolved_model=model,
@@ -325,6 +332,9 @@ async def _fingerprinted_post(
         error = opened.error
         detail = str(getattr(error, "error_detail", None) or "Antigravity image transport failed")
         outcome = str(getattr(error, "outcome", "transport_error") or "transport_error")
+        if getattr(error, "error_code", None) == "oauth_quota_trial_unavailable":
+            from . import DispatchGuardError
+            raise DispatchGuardError(429, "rate_limit_error", detail, code=error.error_code)
         if outcome in BUSINESS_TIMEOUT_OUTCOMES or outcome in TRANSPORT_TIMEOUT_OUTCOMES:
             raise httpx.TimeoutException(detail)
         raise httpx.TransportError(detail)
@@ -389,6 +399,8 @@ async def request(
         raise ValueError("selected Antigravity image account changed during token refresh")
     gemini = build_request(parsed, prompt=prompt, n=n, action=action)
     from . import quota as ag_quota
+    from ..oauth import quota_recovery
+    trial = quota_recovery.current_trial()
     use_credits = ag_quota.should_inject_credits(
         getattr(channel, "account_key", None) or account_id,
         source.upstream,
@@ -425,6 +437,12 @@ async def request(
             proxy_model=source.upstream,
             follow_redirects=False,
         ) as client:
+            if trial is not None:
+                from ..channel.base import UpstreamRequest
+                from .. import oauth_manager
+                dispatch = UpstreamRequest(url=url, headers=headers, body=body)
+                oauth_manager.observe_request_credentials(channel, dispatch)
+                quota_recovery.guard_dispatch(trial, dispatch.translator_ctx, wire_url=url)
             async with client.stream(
                 "POST", url, headers=headers, content=body,
             ) as upstream:
@@ -446,6 +464,12 @@ async def request(
         )
     try:
         payload = json.loads(raw)
+        if trial is not None:
+            data = unwrap_cloud_code(payload)
+            if isinstance(data, dict) and isinstance(data.get("error"), dict):
+                from ..protocols.runtime import AttemptResult
+                quota_recovery.failed(trial, channel, source.upstream, AttemptResult(
+                    outcome="http_error", http_status=status, full_response_text=json.dumps(data)))
         normalized = normalize_response(payload, model=source.upstream)
     except ImageResponseError:
         raise

@@ -755,6 +755,7 @@ class ResponsesSSEUsageTracker:
         self._buf = b""
         self._relay_filter = TerminalEventFilter({"response.completed", "response.failed", "response.incomplete", "error"})
         self._record_filter = TerminalEventFilter({"response.completed", "response.failed", "response.incomplete", "error"})
+        self.saw_completed = False
         # Responses 流的收尾事件：completed / failed / incomplete 之一。
         # 收到即视为上游已完成本次生成，client 后续断开不影响日志归 success。
         self.saw_stream_end = False
@@ -794,6 +795,8 @@ class ResponsesSSEUsageTracker:
                 # Cross-protocol translators retain its truncation reason.
             elif event_name == "response.completed":
                 self.saw_stream_end = True
+                response = data.get("response")
+                self.saw_completed = isinstance(response, dict) and response.get("status", "completed") == "completed"
             if event_name in ("response.completed", "response.failed", "response.incomplete"):
                 selected = select_openai_responses_usage(data)
                 if selected.usage_observed or selected.usage_invalid:

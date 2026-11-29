@@ -12,6 +12,7 @@ from typing import Callable, Iterable
 from src import model_names, model_state
 from src.cooldown import ACCOUNT_SCOPE, is_account_restriction
 from src.model_pricing import TICKS_PER_USD
+from src.oauth import pause_display
 from src.management_auth.policy import CapabilityDenied, authorize
 from src.management_auth.principal import AuthMethod, Capability
 from src.management_control.context import AuditSink, ManagementContext, audit_record
@@ -65,7 +66,7 @@ from .qoder_control import QoderControlMixin
 from .zhipu_control import ZhipuControlMixin
 from .claude_reset_control import ClaudeResetControlMixin
 from .webui_actions import OAuthWebUiActionsMixin
-from .account_card import OAuthAccountCardMixin
+from .account_card import OAuthAccountCardMixin, runtime_errors as legacy_runtime_errors
 
 
 def _page(items: list, spec: PageSpec) -> tuple[list, PageMeta]:
@@ -273,8 +274,9 @@ class OAuthControl(
         models = self.backend.account_model_selection(account).get("models") or []
         reason = account.get("disabled_reason")
         disabled_until = utc_datetime(account.get("disabled_until"))
+        persistent = pause_display.account_restriction(provider.value, account)
+        pause = self.backend.cooldown_state(f"oauth:{account_id}", ACCOUNT_SCOPE) or {}
         if not reason:
-            pause = self.backend.cooldown_state(f"oauth:{account_id}", ACCOUNT_SCOPE) or {}
             until = utc_datetime(pause.get("cooldown_until"))
             if until is not None and until > self._clock():
                 if is_account_restriction(provider.value, pause):
@@ -299,6 +301,9 @@ class OAuthControl(
                 account.get("refresh_token") or account.get("access_token") or (account.get("model_key") or account.get("project_key_id"))
             ),
             revision=_revision(account),
+            restrictions=tuple(fact for fact in (persistent, pause_display.runtime_restriction(
+                provider.value, {**pause, "model": ACCOUNT_SCOPE}, now_ms=self.backend.now_ms(),
+            )) if fact),
         )
 
     def list_accounts(
@@ -339,7 +344,8 @@ class OAuthControl(
     def get_account(self, context: ManagementContext, account_id: str) -> OAuthAccountDetail:
         self._require(context, Capability.READ)
         account = self._account(account_id)
-        summary = self._with_cards([self._summary(account)], context, blocking=True)[0]
+        cooldowns = list(self.backend.cooldown_entries())
+        summary = self._with_cards([self._summary(account)], context, blocking=True, cooldowns=cooldowns)[0]
         row = self.backend.quota_load(account_id) or {}
         from src.oauth.openai import is_bogus_zero_min_openai_5h
         windows = []
@@ -367,10 +373,15 @@ class OAuthControl(
         except Exception:
             stats = {}
         runtime_errors = []
-        for entry in self.backend.cooldown_entries():
+        provider = summary.provider.value
+        legacy = {fact["model"]: fact for fact in legacy_runtime_errors(provider, account_id, account, cooldowns, self.backend)}
+        now_ms = self.backend.now_ms()
+        for entry in cooldowns:
             if entry.get("channel_key") != f"oauth:{account_id}":
                 continue
+            model = entry.get("model")
             until = entry.get("cooldown_until")
+            old = legacy[model]
             runtime_errors.append(
                 OAuthRuntimeError(
                     model_id=None if entry.get("model") == ACCOUNT_SCOPE else str(entry.get("model")) if entry.get("model") else None,
@@ -381,6 +392,9 @@ class OAuthControl(
                     ),
                     cooldown_until=utc_datetime(until),
                     cooldown_permanent=until == -1,
+                    kind=old["kind"], pool=old["pool"], error_count=old["error_count"],
+                    rule_id=old["rule_id"], rule_name=old["rule_name"], category=old["category"],
+                    restriction=pause_display.runtime_restriction(provider, entry, now_ms=now_ms),
                 )
             )
         return self._enrich_detail(OAuthAccountDetail(
@@ -720,7 +734,12 @@ class OAuthControl(
         selection = self.backend.account_model_selection(account)
         records = {str(item.get("id") or ""): item for item in selection.get("records") or []}
         disabled = set(selection.get("disabled_models") or [])
-        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        now_ms = self.backend.now_ms()
+        provider = self.backend.provider_of(account)
+        entries = pause_display.exact_entries(provider, (row for row in self.backend.cooldown_entries()
+                                              if row.get("channel_key") == f"oauth:{account_id}"))
+        account_gates = [pause_display.account_restriction(provider, account),
+                         pause_display.runtime_restriction(provider, entries.get(ACCOUNT_SCOPE) or {}, now_ms=now_ms)]
         models = []
         for model_id in selection.get("models") or []:
             record = records.get(model_id) or {}
@@ -749,6 +768,9 @@ class OAuthControl(
                         else None
                     ),
                     globally_disabled=not model_state.is_global_enabled(model_id, source_key=f"oauth:{account_id}"),
+                    restrictions=tuple(fact for fact in (*account_gates, pause_display.runtime_restriction(
+                        provider, entries.get(model_id) or {}, now_ms=now_ms,
+                    )) if fact),
                 )
             )
         visible, meta = _page(models, page)

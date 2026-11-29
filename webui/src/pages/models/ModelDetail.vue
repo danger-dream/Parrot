@@ -47,6 +47,7 @@ import {
   setCompressionLocal,
   rateSummary,
   sourceName,
+  sourceReady,
   type ModelData,
   type ModelMetadata,
   type SourceGroup,
@@ -219,6 +220,8 @@ async function toggleSource(g: SourceGroup, on: boolean): Promise<void> {
 const groups = computed(() => (model.value ? groupSources(model.value) : []))
 const liveGroups = computed(() => groups.value.filter((g) => g.live))
 const offGroups = computed(() => groups.value.filter((g) => !g.live))
+const hasOAuthRestrictions = computed(() => groups.value.some(g => g.items.some(s => s.type === 'oauth' && s.restrictions?.length)))
+const readyGroups = computed(() => groups.value.filter(g => g.items.some(sourceReady)).length)
 
 const SCHEDULE: Record<string, string> = {
   smart: '智能调度 · 按实时评分挑选，没有固定位次',
@@ -553,11 +556,11 @@ const unpriced = computed(() => stats.value?.metrics.unpricedSuccess || 0)
       <AliasSection v-if="model.identity.type !== 'video'" :model-id="model.modelId" @changed="loadModels(true).then(() => resolveModel(true))" />
 
       <!-- sources -->
-      <DetailSection title="来源" :note="orderSaving ? '正在保存顺序…' : `${liveGroups.length} / ${groups.length} 个参与调度${canOrder ? ' · 拖动卡片调整顺序' : ''}`">
+      <DetailSection title="来源" :note="orderSaving ? '正在保存顺序…' : `${readyGroups} / ${groups.length} 个${hasOAuthRestrictions ? '当前未受阻' : '参与调度'}${canOrder ? ' · 拖动卡片调整顺序' : ''}`">
         <p v-if="scheduleText" class="faint small">{{ scheduleText }}</p>
         <p v-if="!groups.length" class="faint small">这个模型目前没有来源。</p>
         <template v-for="(list, i) in [orderedLive, offGroups]" :key="i">
-          <p v-if="list.length && groups.length > 1" class="sub-t">{{ i === 0 ? `参与调度 · ${list.length}` : `未参与调度 · ${list.length}` }}</p>
+          <p v-if="list.length && groups.length > 1" class="sub-t">{{ i === 0 ? `${hasOAuthRestrictions ? '在现有调度顺序中' : '参与调度'} · ${list.length}` : `未参与调度 · ${list.length}` }}</p>
           <div v-if="list.length" class="srcs" :data-drag-grid="i === 0 && canOrder ? '' : undefined">
             <template v-for="g in list" :key="g.key">
               <SourceCard

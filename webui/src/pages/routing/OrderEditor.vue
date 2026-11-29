@@ -13,7 +13,7 @@ import { useCardDrag } from '@/pages/channels/useCardDrag'
 // The move buttons stay for precise single steps.
 
 const props = withDefaults(
-  defineProps<{ order: string[]; saving?: boolean; emptyText?: string; compact?: boolean; hideFooter?: boolean }>(),
+  defineProps<{ order: string[]; saving?: boolean; emptyText?: string; compact?: boolean; hideFooter?: boolean; model?: string }>(),
   { emptyText: '当前没有可排序的账户或渠道。' },
 )
 const emit = defineEmits<{ save: [order: string[]]; change: [order: string[]] }>()
@@ -58,7 +58,7 @@ defineExpose({ reset, dirty, draft })
         <ProviderIcon :provider="channelProvider(key)" :size="20" />
         <Badge v-if="key.startsWith('api:')" class="type" tone="teal">API</Badge>
         <button class="name truncate" :title="key" @click="openChannel(key)">{{ channelLabel(key) }}</button>
-        <Badge :tone="channelState(key).tone" dot class="st" :title="channelState(key).title">{{ channelState(key).label }}</Badge>
+        <Badge :tone="channelState(key, model).tone" dot class="st" :title="channelState(key, model).title">{{ channelState(key, model).label }}</Badge>
         <span class="mv">
           <button title="置顶" :disabled="i === 0" @click="move(i, 0)"><ArrowUpToLine /></button>
           <button title="上移" :disabled="i === 0" @click="move(i, i - 1)"><ArrowUp /></button>

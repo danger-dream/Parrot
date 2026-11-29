@@ -22,6 +22,7 @@ import ImportModal from './ImportModal.vue'
 import InvalidCleanupModal from './InvalidCleanupModal.vue'
 import SettingsModal from './SettingsModal.vue'
 import { accountPath, errorToast, fetchAllPages, notifyChanged, oauthBus, runOperation } from './oauthApi'
+import { accountRestrictions } from '@/utils/oauthPause'
 import { accountState, PROVIDER_ORDER, providerMeta, STATE_FILTERS, STATE_KEYS, type AccountSummary, type StateKey } from './meta'
 import { errorTitle } from '@/utils/errors'
 import { loadOutcomeTimeline, type OutcomeTimeline } from '@/utils/outcomes'
@@ -204,14 +205,15 @@ const providers = computed(() => {
 })
 
 const byProvider = computed(() => accounts.value.filter((a) => !providerFilter.value || a.provider === providerFilter.value))
-const stateCounts = computed(() => {
-  const c: Record<string, number> = { '': 0, available: 0, quota: 0, invalid: 0, disabled: 0 }
-  for (const a of byProvider.value) {
+function countStates(accounts: AccountSummary[]) {
+  const c: Record<string, number> = { '': 0, available: 0, quota: 0, invalid: 0, disabled: 0, paused: 0 }
+  for (const a of accounts) {
     c['']++
     c[accountState(a).key]++
   }
   return c
-})
+}
+const stateCounts = computed(() => countStates(byProvider.value))
 const stateOptions = computed(() =>
   STATE_FILTERS.map((f) => ({ value: f.value, label: stateCounts.value[f.value] ? `${f.label} ${stateCounts.value[f.value]}` : f.label })),
 )
@@ -237,20 +239,17 @@ function open(a: AccountSummary): void {
   openAccount(a.accountId, a.displayName)
 }
 
-// ---- TG list header: 共 N 个账户 | 正常 | 配额 | 用户禁用 | 认证失败 | 冷却 | 永久 ----
+// Account headlines use the same predicates as the clickable filters; model
+// counts are account × model pairs, not unique names across the whole pool.
 const summary = computed(() => {
-  const s = { total: accounts.value.length, ok: 0, quota: 0, user: 0, auth: 0, restricted: 0, cooling: 0, permanent: 0, quotaPaused: 0 }
-  for (const a of accounts.value) {
-    if (a.disabledReason === 'auth_error' || a.invalid) s.auth++
-    else if (a.disabledReason === 'quota' || a.disabledReason === 'account_paused') s.quota++
-    else if (a.disabledReason && a.disabledReason !== 'user') s.restricted++
-    else if (!a.enabled) s.user++
-    else if (a.available) s.ok++
-    s.cooling += a.card?.cooldown.coolingModels || 0
-    s.permanent += a.card?.cooldown.permanentModels || 0
-    s.quotaPaused += a.card?.cooldown.quotaPausedModels || 0
+  let models = 0
+  let permanent = 0
+  for (const a of accounts.value) for (const f of accountRestrictions(a)) {
+    if (f.scope === 'account') continue
+    models += f.modelCount || 0
+    if (f.kind === 'frozen') permanent += f.modelCount || 0
   }
-  return s
+  return { models, permanent }
 })
 
 // ---- drag to reorder (whole card; long-press on touch). Saves on drop, rolls back on failure ----
@@ -471,7 +470,7 @@ async function refreshAll(): Promise<void> {
 async function clearAllErrors(): Promise<void> {
   const ok = await confirmAction({
     title: '清除全部账号的错误？',
-    detail: '会清除所有 OAuth 账号的模型故障记录和冷却状态，让它们立即重新参与调度。\n不会解除手动停用、认证失效或额度暂停。',
+    detail: '会清除所有 OAuth 账号的本地运行退避（账号暂停、模型冷却及模型额度退避）。\n不会解除账号额度限制、认证问题或配置停用，也不代表上游恢复。',
     confirmText: '全部清除',
     danger: true,
   })
@@ -479,7 +478,7 @@ async function clearAllErrors(): Promise<void> {
   clearingAll.value = true
   try {
     const res = await api.post<{ cleared: number }>('/oauth/actions/clear-errors')
-    toast(res.data.cleared ? `已清除 ${res.data.cleared} 条错误/冷却记录` : '没有需要清除的错误', 'success')
+    toast(res.data.cleared ? `已清除 ${res.data.cleared} 个 OAuth 账号的本地运行限制` : '没有需要清除的错误', 'success')
     load()
   } catch (err) {
     errorToast(err)
@@ -515,16 +514,15 @@ async function refreshAccount(a: AccountSummary): Promise<void> {
 const priorityOf = computed(() => new Map(accounts.value.map((a, i) => [a.accountId, i + 1])))
 
 const kpis = computed(() => {
-  const s = summary.value
-  return {
-    total: s.total,
-    ok: s.ok,
-    attention: s.auth + s.restricted,
-    quota: s.quota + accounts.value.filter((a) => a.quotaLimited && !a.disabledReason).length,
-    disabled: s.user,
-    models: s.cooling + s.quotaPaused + s.permanent,
-  }
+  const counts = countStates(accounts.value)
+  return { total: accounts.value.length, ok: counts.available, attention: counts.invalid,
+    quota: counts.quota, disabled: counts.disabled, models: summary.value.models }
 })
+
+function showState(key: StateKey): void {
+  clearFilters()
+  stateFilter.value = key
+}
 
 function onCreated(id: string | null): void {
   load()
@@ -571,11 +569,11 @@ function onCreated(id: string | null): void {
 
     <section v-if="accounts.length || loading" class="kpis">
       <StatTile dense label="账号总数" :icon="Users" tone="blue" :value="accounts.length ? kpis.total : null" :loading="!accounts.length" sub="已登录的订阅账号" />
-      <StatTile dense label="正常可用" :icon="ShieldCheck" tone="green" :value="accounts.length ? kpis.ok : null" :loading="!accounts.length" value-tone="green" sub="参与调度" @click="stateFilter = 'available'" />
-      <StatTile dense label="需要处理" :icon="CircleAlert" tone="red" :value="accounts.length ? kpis.attention : null" :loading="!accounts.length" :value-tone="kpis.attention ? 'red' : ''" sub="认证失效、平台限制" @click="stateFilter = 'invalid'" />
-      <StatTile dense label="额度风险" :icon="Gauge" tone="orange" :value="accounts.length ? kpis.quota : null" :loading="!accounts.length" :value-tone="kpis.quota ? 'orange' : ''" sub="额度暂停或受限" @click="stateFilter = 'quota'" />
-      <StatTile dense label="已停用" :icon="Ban" tone="indigo" :value="accounts.length ? kpis.disabled : null" :loading="!accounts.length" sub="手动停用" @click="stateFilter = 'disabled'" />
-      <StatTile dense label="冷却中的模型" :icon="Snowflake" tone="cyan" :value="accounts.length ? kpis.models : null" :loading="!accounts.length" :sub="summary.permanent ? `永久冻结 ${summary.permanent}` : '冷却 / 额度暂停'" />
+      <StatTile dense label="正常可用" :icon="ShieldCheck" tone="green" :value="accounts.length ? kpis.ok : null" :loading="!accounts.length" value-tone="green" sub="无已知暂停" @click="showState('available')" />
+      <StatTile dense label="需要处理" :icon="CircleAlert" tone="red" :value="accounts.length ? kpis.attention : null" :loading="!accounts.length" :value-tone="kpis.attention ? 'red' : ''" sub="认证失效、平台限制" @click="showState('invalid')" />
+      <StatTile dense label="额度受限" :icon="Gauge" tone="orange" :value="accounts.length ? kpis.quota : null" :loading="!accounts.length" :value-tone="kpis.quota ? 'orange' : ''" sub="账号或模型额度受限" @click="showState('quota')" />
+      <StatTile dense label="已停用" :icon="Ban" tone="indigo" :value="accounts.length ? kpis.disabled : null" :loading="!accounts.length" sub="账号配置或规则停用" @click="showState('disabled')" />
+      <StatTile dense label="受限来源模型" :icon="Snowflake" tone="cyan" :value="accounts.length ? kpis.models : null" :loading="!accounts.length" :sub="summary.permanent ? `永久冻结 ${summary.permanent}` : '按账号统计 · 冷却或额度暂停'" />
     </section>
     <p v-if="accounts.length" class="hint">{{ savingOrder ? '正在保存顺序…' : '拖动行或卡片调整调度顺序，排在前面的优先使用' }}</p>
 

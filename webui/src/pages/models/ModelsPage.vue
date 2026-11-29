@@ -17,7 +17,7 @@ import Skeleton from '@/components/ui/Skeleton.vue'
 import Empty from '@/components/ui/Empty.vue'
 import ModelRow from './ModelRow.vue'
 import { runMetadataSync } from './metadataSync'
-import { displayStatus, fetchAll, loadModels, modelStore, providerLabel, sourceName, statusRank, type ModelData } from './shared'
+import { displayStatus, fetchAll, loadModels, modelStore, providerLabel, sourceName, statusRank, statusSortLabel, type ModelData } from './shared'
 
 const RegistryPanel = defineAsyncComponent(() => import('./RegistryPanel.vue'))
 
@@ -124,7 +124,7 @@ function byStatusThenName(a: ModelData, b: ModelData): number {
   const sb = inSource(b)
   return (
     statusRank(a, sa) - statusRank(b, sb) ||
-    displayStatus(a, sa).label.localeCompare(displayStatus(b, sb).label, 'zh-CN') ||
+    statusSortLabel(a, sa).localeCompare(statusSortLabel(b, sb), 'zh-CN') ||
     a.modelId.localeCompare(b.modelId, 'en', { numeric: true })
   )
 }

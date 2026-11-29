@@ -227,6 +227,7 @@ def summary(value) -> OAuthAccountSummaryData:
         disabledModelCount=value.disabled_model_count,
         credentialConfigured=value.credential_configured,
         revision=value.revision,
+        restrictions=list(value.restrictions),
         card=(OAuthAccountCardData.model_validate(public_value(value.card, camel_case_keys=True))
               if getattr(value, "card", None) else None),
     )
@@ -270,6 +271,7 @@ def detail(value) -> OAuthAccountDetailData:
                 ruleId=getattr(item, "rule_id", None),
                 ruleName=sanitize_text(item.rule_name) if getattr(item, "rule_name", None) else None,
                 category=getattr(item, "category", None),
+                restriction=item.restriction,
             )
             for item in value.runtime_errors
         ],
@@ -345,6 +347,7 @@ def models(value, request: Request) -> OAuthModelListEnvelope:
                     maxOutputTokens=item.max_output_tokens,
                     reasoningEfforts=list(item.reasoning_efforts),
                     globallyDisabled=item.globally_disabled,
+                    restrictions=list(item.restrictions),
                 )
                 for item in value.items
             ],

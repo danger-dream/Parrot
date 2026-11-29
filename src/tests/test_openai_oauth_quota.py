@@ -1155,7 +1155,7 @@ def test_new_codex_hit_survives_sqlite_snapshot_write_failure(m):
     print("  [PASS] real-time Codex hit survives SQLite snapshot write failure")
 
 
-def test_new_codex_hit_during_recovery_fails_generation_cas(m):
+def test_new_codex_hit_during_recovery_fails_generation_cas(m, monkeypatch):
     """A high header arriving after evaluation but before enable must win."""
     _setup(m)
     email = "recovery-cas@openai.test"
@@ -1171,20 +1171,17 @@ def test_new_codex_hit_during_recovery_fails_generation_cas(m):
         "x-codex-primary-window-minutes": "10080",
         "x-codex-primary-reset-after-seconds": "604800",
     })
-    original_clear = m["oauth_manager"]._clear_oauth_runtime_state
+    from src.oauth import quota_recovery
+    original_clear = quota_recovery.clear_codex_models
 
     def _clear_then_observe(*args, **kwargs):
-        out = original_clear(*args, **kwargs)
+        original_clear(*args, **kwargs)
         m["failover"]._maybe_auto_disable_by_codex_snapshot(key, email, snap)
-        return out
 
-    m["oauth_manager"]._clear_oauth_runtime_state = _clear_then_observe
-    try:
-        result = m["oauth_manager"].evaluate_and_toggle_by_usage(
-            key, _low_wham(), threshold=95, fresh=True,
-        )
-    finally:
-        m["oauth_manager"]._clear_oauth_runtime_state = original_clear
+    monkeypatch.setattr(quota_recovery, "clear_codex_models", _clear_then_observe)
+    result = m["oauth_manager"].evaluate_and_toggle_by_usage(
+        key, _low_wham(), threshold=95, fresh=True,
+    )
 
     acc = m["oauth_manager"].get_account(key)
     assert result["action"] == "quota_observation_conflict", result
@@ -1496,7 +1493,7 @@ def _disk_account(config, email):
     return next(acc for acc in raw.get("oauthAccounts", []) if acc.get("email") == email)
 
 
-def test_fresh_openai_recovery_clears_runtime_but_preserves_fresh_quota(m):
+def test_fresh_openai_recovery_clears_runtime_but_preserves_fresh_quota(m, monkeypatch):
     """A real recovery must unblock routing without deleting the new WHAM row."""
     from src import cooldown
 
@@ -1510,9 +1507,12 @@ def test_fresh_openai_recovery_clears_runtime_but_preserves_fresh_quota(m):
     m["state_db"].quota_save(
         key, m["oauth_manager"].flatten_usage(usage), email=email,
     )
-    cooldown.record_error(
-        channel_key, "gpt-test", "429", cooldown_until=m["state_db"].now_ms() + 60_000,
-    )
+    old_clock = m["state_db"].now_ms() - 10
+    with monkeypatch.context() as patch:
+        patch.setattr(cooldown, "_now_ms", lambda: old_clock)
+        cooldown.record_error(
+            channel_key, "gpt-test", 'HTTP 429: {"error":{"code":"usage_limit_reached","active_limit":"codex"}}', cooldown_until=m["state_db"].now_ms() + 60_000,
+        )
     assert cooldown.is_blocked(channel_key, "gpt-test")
 
     result = m["oauth_manager"].evaluate_and_toggle_by_usage(
@@ -1550,7 +1550,7 @@ def test_fresh_openai_recovery_delete_failure_is_fail_closed_and_not_notified(
     m["oauth_manager"].set_disabled_by_quota(key, "2099-01-01T00:00:00Z")
     usage = _low_wham()
     cooldown.record_error(
-        channel_key, "gpt-test", "429",
+        channel_key, "gpt-test", 'HTTP 429: {"error":{"code":"usage_limit_reached","active_limit":"codex"}}',
         cooldown_until=m["state_db"].now_ms() + 60_000,
     )
     assert cooldown.is_blocked(channel_key, "gpt-test")
@@ -1623,7 +1623,7 @@ def test_fresh_openai_recovery_enable_write_failure_stays_disabled_and_silent(
     _add_openai(m, email)
     m["oauth_manager"].set_disabled_by_quota(key, "2099-01-01T00:00:00Z")
     cooldown.record_error(
-        channel_key, "gpt-test", "429",
+        channel_key, "gpt-test", 'HTTP 429: {"error":{"code":"usage_limit_reached","active_limit":"codex"}}',
         cooldown_until=m["state_db"].now_ms() + 60_000,
     )
     usage = _low_wham()
@@ -1692,7 +1692,7 @@ def test_fresh_openai_recovery_notifies_once_only_after_durable_enable(m, monkey
     _add_openai(m, email)
     m["oauth_manager"].set_disabled_by_quota(key, "2099-01-01T00:00:00Z")
     cooldown.record_error(
-        channel_key, "gpt-test", "429",
+        channel_key, "gpt-test", 'HTTP 429: {"error":{"code":"usage_limit_reached","active_limit":"codex"}}',
         cooldown_until=m["state_db"].now_ms() + 60_000,
     )
     usage = _low_wham()

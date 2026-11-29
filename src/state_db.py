@@ -311,7 +311,7 @@ def provider_usage_save_error(account_id:str,adapter_id:str,error:str,retry_afte
     _mut("api_provider_usage_cache",op)
 def provider_usage_delete(account_id:str)->None:_mut("api_provider_usage_cache",lambda d:d.pop(account_id,None))
 
-_QUOTA_COLUMNS = ("account_key","email","fetched_at","last_passive_update_at","five_hour_util","five_hour_reset","seven_day_util","seven_day_reset","thirty_day_util","thirty_day_reset","sonnet_util","sonnet_reset","opus_util","opus_reset","fable_util","fable_reset","extra_used","extra_limit","extra_util","raw_data","codex_primary_used_pct","codex_primary_reset_sec","codex_primary_reset_at","codex_primary_window_min","codex_secondary_used_pct","codex_secondary_reset_sec","codex_secondary_reset_at","codex_secondary_window_min","codex_primary_over_secondary_pct","codex_window_observations","codex_rate_limits","codex_credits_has_credits","codex_credits_unlimited","codex_credits_balance","codex_rate_limit_reached_type","codex_active_observed_at","codex_credits_observed_at","codex_rate_limit_reached_at","codex_usage_failed_at","codex_wham_reached_type","codex_wham_reached_at","codex_wham_gate_retired")
+_QUOTA_COLUMNS = ("account_key","email","fetched_at","last_passive_update_at","five_hour_util","five_hour_reset","seven_day_util","seven_day_reset","thirty_day_util","thirty_day_reset","sonnet_util","sonnet_reset","opus_util","opus_reset","fable_util","fable_reset","extra_used","extra_limit","extra_util","raw_data","codex_primary_used_pct","codex_primary_reset_sec","codex_primary_reset_at","codex_primary_window_min","codex_secondary_used_pct","codex_secondary_reset_sec","codex_secondary_reset_at","codex_secondary_window_min","codex_primary_over_secondary_pct","codex_window_observations","codex_rate_limits","codex_credits_has_credits","codex_credits_unlimited","codex_credits_balance","codex_rate_limit_reached_type","codex_active_observed_at","codex_credits_observed_at","codex_rate_limit_reached_at","codex_usage_failed_at","codex_wham_reached_type","codex_wham_reached_at","codex_wham_gate_retired","claude_window_observations")
 def _quota_defaults(row:dict[str,Any])->dict[str,Any]:return {column:row.get(column) for column in _QUOTA_COLUMNS}
 
 def _quota_display_email(account_key:str)->str:
@@ -434,6 +434,9 @@ def quota_save(account_key:str,data:dict[str,Any],*,email:str|None=None,expected
                 if updates.get(f"{window}_util") is None:
                     updates.pop(f"{window}_util", None)
                     updates.pop(f"{window}_reset", None)
+        if target.startswith("claude:"):
+            from .oauth import claude_quota_cache
+            claude_quota_cache.merge_active(row, updates, {**data, "fetched_at": active_at})
         if target.startswith("claude:") and isinstance(updates.get("raw_data"), str) and row.get("raw_data"):
             try:
                 prev_raw = json.loads(row["raw_data"])
@@ -501,10 +504,12 @@ def quota_invalidate_openai_reset_observations(account_key:str, *, before_ms:int
                  **provider.sanitize_codex_window_observations(stored)}
         removed={key:item for key,item in windows.items()
                  if key in refreshed_windows and item["observed_at"]<=before_ms}
+        raw_semantics=provider.codex_snapshot_window_map(raw)
         for key,item in removed.items():
             windows.pop(key)
-            for suffix in ("used_pct","reset_sec","reset_at","window_min"):
-                row[f"codex_{item['raw_name']}_{suffix}"]=None
+            if raw_semantics.get(item["raw_name"])==key:
+                for suffix in ("used_pct","reset_sec","reset_at","window_min"):
+                    row[f"codex_{item['raw_name']}_{suffix}"]=None
         row["codex_window_observations"]=json.dumps(windows,separators=(",",":"),sort_keys=True)
         try:limits=json.loads(row.get("codex_rate_limits") or "[]")
         except (TypeError,ValueError):limits=[]
@@ -533,7 +538,15 @@ def quota_patch_passive(account_key:str,patch:dict,*,email:str|None=None,expecte
     safe={k:v for k,v in patch.items() if k in {"five_hour_util","five_hour_reset","seven_day_util","seven_day_reset","fable_util","fable_reset"}}
     if not safe:return
     def op(d,target):
-        row=_quota_defaults(dict(d.get(target) or {"account_key":target,"email":email or _quota_display_email(target),"fetched_at":0}));row.update(safe);row["last_passive_update_at"]=now_ms();d[target]=row
+        row=_quota_defaults(dict(d.get(target) or {"account_key":target,"email":email or _quota_display_email(target),"fetched_at":0}))
+        observed = now_ms()
+        if target.startswith("claude:"):
+            from .oauth import claude_quota_cache
+            claude_quota_cache.merge_passive(row, safe, observed)
+        else:
+            row.update(safe)
+        row["last_passive_update_at"]=observed
+        d[target]=row
     _quota_write(account_key,op,expected_state_key=expected_state_key)
 def quota_save_openai_snapshot(account_key:str,snap:dict,normalized:dict|None=None,*,email:str|None=None,expected_state_key:str|None=None)->None:
     from .oauth import openai as provider

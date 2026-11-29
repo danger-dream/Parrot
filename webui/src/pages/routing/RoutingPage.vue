@@ -16,7 +16,7 @@ import SearchField from '@/components/ui/SearchField.vue'
 import Segmented from '@/components/ui/Segmented.vue'
 import Skeleton from '@/components/ui/Skeleton.vue'
 import Empty from '@/components/ui/Empty.vue'
-import { displayStatus, loadModels, modelStore, statusRank } from '@/pages/models/shared'
+import { displayStatus, loadModels, modelStore, statusRank, statusSortLabel } from '@/pages/models/shared'
 import OrderEditor from './OrderEditor.vue'
 import BulkOrderModal from './BulkOrderModal.vue'
 
@@ -140,8 +140,8 @@ const mscroll = ref<HTMLElement | null>(null)
 const chatModels = computed(() =>
   modelStore.models
     .filter((m) => m.identity.type === 'chat')
-    .map((m) => ({ id: m.modelId, status: displayStatus(m), rank: statusRank(m), sources: (m.sources || []).length }))
-    .sort((a, b) => a.rank - b.rank || a.status.label.localeCompare(b.status.label, 'zh-CN') || a.id.localeCompare(b.id, 'en', { numeric: true })),
+    .map((m) => ({ id: m.modelId, status: displayStatus(m), rank: statusRank(m), sortLabel: statusSortLabel(m), sources: (m.sources || []).length }))
+    .sort((a, b) => a.rank - b.rank || a.sortLabel.localeCompare(b.sortLabel, 'zh-CN') || a.id.localeCompare(b.id, 'en', { numeric: true })),
 )
 const routingModels = computed(() => chatModels.value.filter((m) => m.sources).map((m) => m.id))
 const visibleModels = computed(() => {
@@ -369,7 +369,7 @@ const notPriority = computed(() => mode.value !== null && mode.value !== 'priori
                 type="button"
                 class="mitem"
                 :class="{ on: m.id === selectedModel, off: m.status.tone === 'neutral' }"
-                :title="m.status.tone === 'neutral' ? `${m.status.label}：当前不参与调度` : undefined"
+                :title="m.status.title || (m.status.tone === 'neutral' ? `${m.status.label}：当前不参与调度` : undefined)"
                 @click="selectModel(m.id)"
               >
                 <span class="mono truncate">{{ m.id }}</span>
@@ -391,7 +391,7 @@ const notPriority = computed(() => mode.value !== null && mode.value !== 'priori
               </div>
               <p class="faint small">只列出能提供这个模型的账户和渠道。保存后即成为这个模型的专属顺序。</p>
               <p v-if="modelOrderError" class="err small">{{ modelOrderError }}</p>
-              <OrderEditor v-else-if="modelOrder" ref="modelEditor" :order="modelOrder.order" :saving="modelSaving" empty-text="这个模型目前没有可调度的渠道。" @save="saveModel" />
+              <OrderEditor v-else-if="modelOrder" ref="modelEditor" :model="selectedModel" :order="modelOrder.order" :saving="modelSaving" empty-text="这个模型目前没有可调度的渠道。" @save="saveModel" />
               <div v-else class="sk"><Skeleton v-for="i in 4" :key="i" h="36px" r="8px" /></div>
             </template>
             <Empty v-else title="选择一个模型" detail="从左侧选择模型，调整它专属的渠道顺序。" />

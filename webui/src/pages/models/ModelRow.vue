@@ -4,7 +4,7 @@ import { EyeOff, Minimize2 } from '@lucide/vue'
 import { compact, integer, pct, tps } from '@/utils/format'
 import Badge from '@/components/ui/Badge.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
-import { displayStatus, groupSources, priceSummary, rateSummary, sourceProvider, sourceRate, tokens, type MetadataValues, type ModelData, type ModelMetadata, type ModelSource, type ModelUsage } from './shared'
+import { displayStatus, groupSources, priceSummary, rateSummary, sourceProvider, sourceRate, sourceReady, tokens, type MetadataValues, type ModelData, type ModelMetadata, type ModelSource, type ModelUsage } from './shared'
 
 const props = defineProps<{
   model: ModelData
@@ -24,12 +24,12 @@ const props = defineProps<{
 const emit = defineEmits<{ toggle: []; open: [] }>()
 
 const groups = computed(() => groupSources(props.model))
-const live = computed(() => groups.value.filter((g) => g.live).length)
+const live = computed(() => groups.value.filter((g) => g.items.some(sourceReady)).length)
 const total = computed(() => groups.value.length)
 /** One icon per provider that can serve the model now; unavailable sources only count in live/total. */
 const icons = computed(() => {
   const seen = new Set<string>()
-  for (const g of groups.value) if (g.live) seen.add(sourceProvider(g.items[0]))
+  for (const g of groups.value) if (g.items.some(sourceReady)) seen.add(sourceProvider(g.items[0]))
   return [...seen]
 })
 /** The metadata record this model is bound to, e.g. "anthropic/claude-fable-5". */
@@ -101,7 +101,7 @@ const usageTitle = computed(() => {
         <span v-for="r in rates" :key="r" class="rate">{{ r }}</span>
       </span>
     </span>
-    <span class="c-src" :title="`${live} 个可用 / 共 ${total} 个账户或渠道`">
+    <span class="c-src" :title="[`${live} 个${status.title ? '未受阻' : '可用'} / 共 ${total} 个账户或渠道`, status.title].filter(Boolean).join('\n')">
       <span class="icons">
         <ProviderIcon v-for="p in icons.slice(0, 3)" :key="p" :provider="p" :size="18" />
         <span v-if="!icons.length" class="none">无可用</span>
@@ -123,7 +123,7 @@ const usageTitle = computed(() => {
       </template>
       <span v-else class="faint">{{ usageLoading ? '统计中' : '—' }}</span>
     </span>
-    <span class="c-state"><Badge :tone="status.tone" dot>{{ status.label }}</Badge></span>
+    <span class="c-state"><Badge :tone="status.tone" :title="status.title" dot>{{ status.label }}</Badge></span>
     <span class="c-meta faint">
       <span class="mono">{{ live }}/{{ total }} 来源</span>
       <span v-if="eff?.maxOutputTokens" class="mono">输出 {{ tokens(eff.maxOutputTokens) }}</span>

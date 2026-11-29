@@ -4,18 +4,16 @@
  * detail-only fields. Nothing here derives business facts the server already computes.
  */
 import { dateTime } from '@/utils/format'
+import { accountRestrictions, compactPause, type PauseLines } from '@/utils/oauthPause'
 import {
   amount,
-  countdown,
   num,
   pick,
   planLabel,
-  quotaLabel,
   type AccountCardData,
   type AccountDetail,
   type AccountSummary,
   type PlanFacts,
-  type RuntimeErr,
   type UsageItem,
   type UsageSection,
 } from './meta'
@@ -31,8 +29,7 @@ export interface Fact {
 }
 export interface Alert {
   text: string
-  tone: 'red' | 'orange' | 'blue'
-  kind?: 'restriction' | 'accountPause' | 'relogin' | 'quota'
+  tone: 'red' | 'orange'
 }
 
 function rec(v: unknown): Rec {
@@ -167,143 +164,27 @@ function zhipuCards(z: Rec): { five: number; week: number } | null {
   return { five: Array.isArray(five) ? five.length : 0, week: Array.isArray(week) ? week.length : 0 }
 }
 
-function itemRemainingPct(it: UsageItem): number | null {
-  if (it.remainingPercent != null) return num(it.remainingPercent)
-  const used = num(it.usedPercent)
-  return used == null ? null : 100 - used
-}
-
-function isQuotaWindowItem(s: UsageSection, it: UsageItem): boolean {
-  if (s.id === 'claudeReset' || s.id === 'credits' || s.id === 'antigravityCredits') return false
-  if (it.label === '套餐' || it.note === 'resetsAt=最近到期') return false
-  return itemRemainingPct(it) !== null
-}
-
-/**
- * Keys (`${section.id}:${item.label}`) of quota windows that have hit their limit
- * or triggered the account's current quota pause.
- */
-export function hitWindowKeys(
-  sections: UsageSection[] | null | undefined,
-  opts: { quotaPaused?: boolean; disabledUntil?: string | null } = {},
-): Set<string> {
-  const hits = new Set<string>()
-  const candidates: { key: string; rem: number; resetMs: number | null }[] = []
-  for (const s of sections || []) {
-    for (const it of s.items) {
-      if (!isQuotaWindowItem(s, it)) continue
-      const rem = itemRemainingPct(it)!
-      const key = `${s.id}:${it.label}`
-      const d = it.resetsAt ? new Date(it.resetsAt).getTime() : NaN
-      const resetMs = Number.isFinite(d) ? d : null
-      candidates.push({ key, rem, resetMs })
-      if (rem <= 0 || (s.id.startsWith('antigravityGroup') && rem < 1)) hits.add(key)
-    }
-  }
-  if (!opts.quotaPaused || !candidates.length) return hits
-
-  const untilMs = opts.disabledUntil ? new Date(opts.disabledUntil).getTime() : NaN
-  if (Number.isFinite(untilMs)) {
-    const matched = candidates.filter((c) => c.resetMs !== null && Math.abs(c.resetMs - untilMs) <= 300_000)
-    if (matched.length) {
-      const low = matched.filter((c) => c.rem <= 15)
-      if (low.length) {
-        for (const c of low) hits.add(c.key)
-      } else {
-        const minRem = Math.min(...matched.map((c) => c.rem))
-        if (minRem < 50) {
-          for (const c of matched) if (c.rem === minRem) hits.add(c.key)
-        }
-      }
-    }
-  }
-  if (!hits.size) {
-    for (const c of candidates) {
-      if (c.rem <= 5) hits.add(c.key)
-    }
-  }
-  return hits
-}
-
-export function hitWindowLabels(
-  sections: UsageSection[] | null | undefined,
-  opts: { quotaPaused?: boolean; disabledUntil?: string | null } = {},
-): string[] {
-  const keys = hitWindowKeys(sections, opts)
-  if (!keys.size) return []
-  const labels: string[] = []
-  for (const s of sections || []) {
-    for (const it of s.items) {
-      if (!keys.has(`${s.id}:${it.label}`)) continue
-      const lbl = quotaLabel(s, it)
-      if (!labels.includes(lbl)) labels.push(lbl)
-    }
-  }
-  return labels
-}
-
-export function quotaDisabledText(
-  a: Pick<AccountSummary, 'disabledUntil'>,
-  sections: UsageSection[] | null | undefined,
-  now = Date.now(),
-  style: 'short' | 'detail' = 'short',
-): string {
-  const hits = hitWindowLabels(sections, { quotaPaused: true, disabledUntil: a.disabledUntil })
-  const winPrefix = hits.length ? `${hits.join(' / ')}` : ''
-  const until = a.disabledUntil
-  const rawCd = until ? countdown(until, now).replace('后重置', '后') : ''
-  const cd = rawCd && rawCd !== '已到重置时间' ? `（${rawCd}）` : ''
-  if (style === 'detail') {
-    const head = winPrefix ? `${winPrefix}额度用尽，自动暂停` : '额度用尽，自动暂停'
-    return until ? `${head}，预计 ${dateTime(until)} 恢复${cd}` : head
-  }
-  if (until) {
-    const head = winPrefix ? `${winPrefix}额度暂停` : '额度暂停'
-    return `${head} · 预计 ${dateTime(until)} 恢复${cd}`
-  }
-  return winPrefix ? `${winPrefix}额度用尽，自动暂停` : '额度用尽，自动暂停'
-}
-
-/** TG status tag + 冷却行 + platform warnings. */
-export function accountAlerts(
-  a: AccountSummary,
-  card: AccountCardData | null,
-  opts: { detail?: AccountDetail | null; now?: number } = {},
-): Alert[] {
+/** Provider credential/setup notices are not routing restrictions. */
+export function credentialAlerts(a: AccountSummary, d?: AccountDetail | null): Alert[] {
   const out: Alert[] = []
-  const tag = card?.statusTag
-  const sections = card?.usageSections || opts.detail?.usageSections
-  if (tag === 'authFailed') out.push({ text: '认证失效，需要重新登录', tone: 'red', kind: 'relogin' })
-  else if (tag === 'quotaDisabled') {
-    out.push({ text: quotaDisabledText(a, sections, opts.now), tone: 'orange', kind: 'quota' })
-  } else if (tag === 'providerRestricted' || card?.cooldown.accountRestricted) {
-    out.push({ text: '供应商限制账户：全部模型暂停，请在官方客户端申诉', tone: 'red', kind: 'restriction' })
-  } else if (tag === 'accountPaused' || card?.cooldown.accountPaused) {
-    const rule = card?.cooldown.accountPauseRuleName
-    const until = card?.cooldown.accountPauseUntil || a.disabledUntil
-    const head = rule ? `账号暂停（${rule}）：全部模型暂停` : '账号暂停：全部模型暂停'
-    const rawCd = until ? countdown(until, opts.now).replace('后重置', '后') : ''
-    const cd = rawCd && rawCd !== '已到重置时间' ? `（${rawCd}）` : ''
-    const tail = until ? `，预计 ${dateTime(until)} 恢复${cd}` : ''
-    out.push({ text: `${head}${tail}`, tone: 'orange', kind: 'accountPause' })
-  }
-  const c = card?.cooldown
-  if (c?.quotaPausedModels) out.push({ text: `额度暂停 ${c.quotaPausedModels} 个已启用模型（不是故障）`, tone: 'orange' })
-  if (c && (c.permanentModels || c.coolingModels)) {
-    const parts = [c.permanentModels ? `永久冻结 ${c.permanentModels} 个模型` : '', c.coolingModels ? `冷却 ${c.coolingModels} 个模型` : ''].filter(Boolean)
-    out.push({ text: parts.join(' · '), tone: c.permanentModels ? 'red' : 'orange' })
-  }
+  const card = a.card
   const p = card?.plan
   if (a.provider === 'zhipu' && p) {
-    if (p.credentialMode === 'oauth' && p.managementStatus === 'relogin_required') out.push({ text: '管理登录已过期，请重新登录', tone: 'red', kind: 'relogin' })
+    if (p.credentialMode === 'oauth' && p.managementStatus === 'relogin_required') out.push({ text: '管理登录已过期，请重新登录', tone: 'red' })
     if (p.credentialMode === 'oauth' && p.setupIncomplete) out.push({ text: '初始化未完成，可继续自动配置模型 Key', tone: 'orange' })
     if (p.managementStatus === 'model_key_rejected') out.push({ text: '模型 Key 认证失败，请更新凭据', tone: 'red' })
   }
-  const d = opts.detail
   if (a.provider === 'qoder' && d && pick(rec(d.qoder), 'reloginRequired') === true) {
-    out.push({ text: '刷新结果未确认，需要重新授权（不代表已吊销）', tone: 'orange', kind: 'relogin' })
+    out.push({ text: '刷新结果未确认，需要重新授权（不代表已吊销）', tone: 'orange' })
   }
   return out
+}
+
+export function accountPauseSummary(a: AccountSummary, now: number): PauseLines | null {
+  const status = compactPause(accountRestrictions(a), now)
+  if (status) return status
+  const alert = credentialAlerts(a)[0]
+  return alert ? { reason: alert.text, timing: '处理方式见账号详情', tone: alert.tone } : null
 }
 
 /** Usage sections; the detail falls back to the legacy windows when no section is cached. */
@@ -313,19 +194,4 @@ export function allSections(sections: UsageSection[] | null | undefined, windows
     .filter((w) => num(w.usedPercent) !== null)
     .map((w) => ({ label: ({ fiveHour: '5 小时', sevenDay: '7 天', thirtyDay: '30 天' } as Record<string, string>)[w.name] || w.name, usedPercent: w.usedPercent, resetsAt: w.resetsAt }))
   return items.length ? [{ id: 'windows', title: '用量窗口', items }] : []
-}
-
-/** Cursor 配额暂停 grouped by pool (TG _format_cursor_quota_pauses). */
-export const POOL_LABEL: Record<string, string> = { cursor_models: 'Cursor Models / Auto', other_models: 'Other Models / API', unknown: '未知模型池' }
-export function quotaPauseGroups(errs: RuntimeErr[]): { pool: string; count: number; until: string | null }[] {
-  const groups = new Map<string, { count: number; until: string | null }>()
-  for (const e of errs) {
-    if (e.kind !== 'quotaPause') continue
-    const key = e.pool || 'unknown'
-    const g = groups.get(key) || { count: 0, until: null }
-    g.count++
-    if (e.cooldownUntil && (!g.until || e.cooldownUntil > g.until)) g.until = e.cooldownUntil
-    groups.set(key, g)
-  }
-  return [...groups.entries()].map(([pool, g]) => ({ pool, ...g }))
 }

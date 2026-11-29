@@ -40,6 +40,7 @@ from . import (
     token_counter, upstream,
 )
 from .channel.base import Channel, UpstreamDispatchMetadata
+from .oauth import quota_recovery
 from .providers.workbuddy_errors import QUOTA_CODES as WORKBUDDY_QUOTA_CODES
 from .channel.openai_oauth_channel import OpenAIOAuthChannel
 from .transform import cc_account_isolation as cc_isolation, cc_mimicry
@@ -162,7 +163,8 @@ def _maybe_record_codex_snapshot(
     ch: Channel, resp: Any, translator_ctx: dict | None = None,
     *, snapshot: dict | None = None,
 ) -> None:
-    if not isinstance(ch, OpenAIOAuthChannel):
+    if (not isinstance(ch, OpenAIOAuthChannel)
+            or not quota_recovery.accepts_response_signals(quota_recovery.current_trial())):
         return
     try:
         if resp is not None:
@@ -175,6 +177,7 @@ def _maybe_record_codex_snapshot(
         )
         if not snap:
             return
+        quota_recovery.observe_codex_family(snap)
         account_key = getattr(ch, "account_key", None) or ch.email
         email = ch.email
 
@@ -539,8 +542,7 @@ def _maybe_auto_disable_by_headers(account_key: str, email: str,
             )
         return
 
-    # 已被禁用 → 不动（避免重复通知 / 覆盖已有 disabled_until）
-    if acc.get("disabled_reason"):
+    if acc.get("disabled_reason") not in (None, "quota"):
         return
 
     # 撞哪个窗口锁哪个窗口：只在撞到的窗口里取 reset；两个都撞则取 max。
@@ -557,14 +559,20 @@ def _maybe_auto_disable_by_headers(account_key: str, email: str,
     if reset_7d and (latest is None or reset_7d > latest):
         latest = reset_7d
 
+    now = state_db.now_ms()
     try:
-        oauth_manager.set_disabled_by_quota(account_key, latest)
+        decision = oauth_manager.set_disabled_by_quota(account_key, latest, observation={
+            "source": "claude_response_headers", "windows": {
+                name: {"observed_at": now, "reset": reset}
+                for name, hit, reset in (("five_hour", hit_5h, reset_5h), ("seven_day", hit_7d, reset_7d)) if hit
+            },
+        })
     except Exception as exc:
         print(f"[failover] auto-disable failed for {account_key}: {exc}")
         return
-
-    reporting.quota(account_key, windows=[w for w, hit in (("5h", hit_5h), ("7d", hit_7d)) if hit],
-                    threshold=100, reset_at=latest, source="claude_response_headers")
+    if decision.get("state") == "disabled":
+        reporting.quota(account_key, windows=[w for w, hit in (("5h", hit_5h), ("7d", hit_7d)) if hit],
+                        threshold=100, reset_at=latest, source="claude_response_headers")
 
 
 def _maybe_auto_disable_by_codex_snapshot(account_key: str, email: str,
@@ -1341,7 +1349,8 @@ def _antigravity_error_evidence(result: AttemptResult):
     observation = decoder.google_error if isinstance(decoder, GeminiStreamToResponses) else None
     if isinstance(observation, GoogleErrorObservation):
         return {"error": observation.error}, present_error(observation.signal())
-    raw = result.full_response_text or result.error_detail
+    raw = (getattr(result, "full_response_text", None) or getattr(result, "response_text", None)
+           or result.error_detail)
     # The decoder exists before connection setup; its presence is not evidence
     # that any HTTP response was received. Committed streams pass upstream_status.
     signal = parse_antigravity_error(raw, http_status=result.http_status)
@@ -2801,21 +2810,28 @@ async def run_failover(
             idx += 1
             continue
 
-        # Selection/queue admission is only a capacity reservation. A different
-        # request may have paused this account while this candidate was waiting.
+        # The normal slot and the scoped half-open admission have different
+        # purposes: a stale candidate/queued caller must not bypass a new pause.
+        allowed, trial = quota_recovery.route(ch, resolved_model, claim=body.get("generate") is not False)
+        if not allowed or (trial is not None and body.get("generate") is False):
+            concurrency.release(channel_state.effect_key(ch))
+            queued_candidates.extend(reserved_alternates)
+            idx += 1
+            continue
         paused_result = _workbuddy_account_pause_result(ch)
         release_done = False
         slot_phase_complete = False
         pending_stream_result: AttemptResult | None = None
         attempt_body: dict | None = None
 
-        def _release_once(_key=channel_state.effect_key(ch)):
+        def _release_once(_key=channel_state.effect_key(ch), _trial=trial):
             nonlocal release_done
             if release_done:
                 return
             release_done = True
             if attempt_body is not None:
                 release_request_turn_serialization(attempt_body)
+            quota_recovery.release(_trial)
             concurrency.release(_key)
 
         attempt_id = None
@@ -2863,30 +2879,31 @@ async def run_failover(
                 attempt_body = {**attempt_body, "_parrot_gemini_auth_mode": gemini_auth_override[ch.key]}
             attempt_body["_codex_turn_serialization_required"] = True
             attempt_handed_off = True
-            if paused_result is not None:
-                result = paused_result
-            elif use_responses_ws:
-                result = await _try_openai_oauth_responses_ws_channel(
-                    ch, resolved_model, attempt_body, effective_is_stream, deadline_ts, start_time,
-                    fp_query, attempt_body.get("messages") or [], api_key_name, client_ip,
-                    request_id, retry_count, affinity_hit, client_key=client_key,
-                    retry_attempt_id=attempt_id,
-                    start_monotonic=start_monotonic,
-                    attempt_start_monotonic=attempt_started_monotonic,
-                    terminal_release=_release_once,
-                )
-            else:
-                result = await _try_channel(
-                    ch, resolved_model, attempt_body, effective_is_stream, deadline_ts, start_time,
-                    fp_query, attempt_body.get("messages") or [], api_key_name, client_ip,
-                    request_id, retry_count, affinity_hit,
-                    ingress_protocol=ingress_protocol,
-                    client_key=client_key,
-                    retry_attempt_id=attempt_id,
-                    start_monotonic=start_monotonic,
-                    attempt_start_monotonic=attempt_started_monotonic,
-                    terminal_release=_release_once,
-                )
+            with quota_recovery.bound(trial):
+                if paused_result is not None:
+                    result = paused_result
+                elif use_responses_ws:
+                    result = await _try_openai_oauth_responses_ws_channel(
+                        ch, resolved_model, attempt_body, effective_is_stream, deadline_ts, start_time,
+                        fp_query, attempt_body.get("messages") or [], api_key_name, client_ip,
+                        request_id, retry_count, affinity_hit, client_key=client_key,
+                        retry_attempt_id=attempt_id,
+                        start_monotonic=start_monotonic,
+                        attempt_start_monotonic=attempt_started_monotonic,
+                        terminal_release=_release_once,
+                    )
+                else:
+                    result = await _try_channel(
+                        ch, resolved_model, attempt_body, effective_is_stream, deadline_ts, start_time,
+                        fp_query, attempt_body.get("messages") or [], api_key_name, client_ip,
+                        request_id, retry_count, affinity_hit,
+                        ingress_protocol=ingress_protocol,
+                        client_key=client_key,
+                        retry_attempt_id=attempt_id,
+                        start_monotonic=start_monotonic,
+                        attempt_start_monotonic=attempt_started_monotonic,
+                        terminal_release=_release_once,
+                    )
             result = _request_invalid_result_if_needed(result, ch)
             ag_signal = None
             if getattr(ch, "provider", "") == "antigravity" and not result.success:
@@ -2911,6 +2928,7 @@ async def run_failover(
                 }
                 if ag_signal["stop_failover"]:
                     result.outcome = "guard_error"
+            trial_failed = not (result.success or result.stream_started) and quota_recovery.failed(trial, ch, resolved_model, result)
             pending_stream_result = result
             last_result = result
             quota_exhaustion = bounded_account_quota_error(result, ch)
@@ -3050,6 +3068,12 @@ async def run_failover(
             idx += 1
             continue
 
+        if trial_failed and result.outcome not in {"request_invalid", "guard_error"}:
+            queued_candidates.extend(reserved_alternates)
+            retry_count += 1
+            idx += 1
+            continue
+
         # Accepted Zhipu bodies cannot be replayed, even before downstream
         # output. Still pass through the normal terminal request-error mapping;
         # stopping retries must not turn an already classified 400 into 503.
@@ -3156,7 +3180,7 @@ async def run_failover(
             )
             if credit_retry_available(ag_raw, **ag_kwargs) and apply_request_429(
                 channel_state.effect_key(ch), resolved_model, ag_raw,
-                retry_after=result.retry_after_seconds, **ag_kwargs,
+                retry_after=result.retry_after_seconds, base_url=getattr(ch, "base_url", None), **ag_kwargs,
             ):
                 retried_with_antigravity_credits.add(ag_credits_key)
                 print(f"[failover] Antigravity model quota exhausted on {ch.key}/{resolved_model}; "
@@ -3420,6 +3444,7 @@ async def run_failover(
                 ag_raw,
                 account_key=ch.account_key, expected_state_key=getattr(ch, "state_key", None),
                 http_status=ag_signal["diagnostic"].get("http_status"),
+                base_url=getattr(ch, "base_url", None),
             )
             retry_count += 1
             idx += 1
@@ -3479,6 +3504,7 @@ async def run_failover(
                 retry_after=result.retry_after_seconds,
                 used_credits=used_credits,
                 http_status=ag_signal["diagnostic"].get("http_status"),
+                base_url=getattr(ch, "base_url", None),
             )
             if should_retry_credits and ag_credits_key not in retried_with_antigravity_credits:
                 retried_with_antigravity_credits.add(ag_credits_key)
@@ -3905,6 +3931,7 @@ def _is_ws_visible_event_type(event_type: str) -> bool:
 class _WsResponsesTracker:
     def __init__(self, channel: OpenAIOAuthChannel | None = None) -> None:
         self.channel = channel
+        self.quota_trial = quota_recovery.current_trial()
         self.usage = {"input_tokens": 0, "output_tokens": 0, "cache_creation": 0, "cache_read": 0}
         self.usage_observed = False
         self.actual_service_tier: Optional[str] = None
@@ -3942,7 +3969,8 @@ class _WsResponsesTracker:
             )
         typ = str(evt.get("type") or "")
         if typ == "codex.rate_limits":
-            _maybe_record_codex_rate_limits_event(self.channel, evt)
+            with quota_recovery.bound(self.quota_trial):
+                _maybe_record_codex_rate_limits_event(self.channel, evt)
             return
         self._frames.append(text)
         response_obj = evt.get("response") if isinstance(evt.get("response"), dict) else None
@@ -4293,7 +4321,7 @@ async def _try_openai_oauth_responses_ws_channel(
                 timing=timing,
                 round_timeouts=round_timeouts,
                 **({"reject_redirects": True}
-                   if (translator_ctx or {}).get("codex_workspace_routed") else {}),
+                   if quota_recovery.current_trial() or (translator_ctx or {}).get("codex_workspace_routed") else {}),
             )
             if not timing.connection_complete:
                 timing.mark_handshake_complete()
@@ -4366,6 +4394,7 @@ async def _try_openai_oauth_responses_ws_channel(
                 attempt_start_monotonic=attempt_start_monotonic,
                 on_dispatch=lambda: route_state.__setitem__("dispatched", True),
                 terminal_release=terminal_release,
+                wire_url=ws_url,
             )
             result = _attach_retry_after_from_response(
                 result, getattr(upstream_ws, "response", None), ch,
@@ -4382,6 +4411,8 @@ async def _try_openai_oauth_responses_ws_channel(
                 proxy_bytes=proxy_bytes,
             )
             if _has_oauth_ws_terminal(tracker):
+                if not result.success:
+                    quota_recovery.failed(quota_recovery.current_trial(ch, resolved_model), ch, resolved_model, result)
                 _close_completed_oauth_ws(upstream_ws, terminal_release)
                 upstream_ws = None
             return result
@@ -4565,6 +4596,7 @@ async def _consume_oauth_responses_ws(
     attempt_start_monotonic: float,
     on_dispatch,
     terminal_release=None,
+    wire_url: str = "",
 ) -> AttemptResult:
     try:
         await asyncio.to_thread(
@@ -4574,6 +4606,11 @@ async def _consume_oauth_responses_ws(
             first_frame,
             dispatch_metadata=dispatch_metadata,
         )
+        try:
+            quota_recovery.guard_dispatch(quota_recovery.current_trial(ch, resolved_model), translator_ctx, wire_url=wire_url)
+        except GuardError as exc:
+            return AttemptResult(outcome="candidate_guard", http_status=exc.status,
+                                 error_detail=exc.message, error_code=exc.code)
         on_dispatch()
         proxy_bytes.count(up=_frame_size(first_frame))
         await wait_ws_round_io(
@@ -4885,6 +4922,8 @@ async def _consume_oauth_responses_ws_non_stream(
     )
     request_elapsed_ms = _elapsed_ms(start_monotonic)
     total_ms = timing_snapshot.total_ms
+    if (tracker.last_event or {}).get("type") == "response.completed":
+        quota_recovery.successful(quota_recovery.current_trial(ch, resolved_model), channel_state.effect_key(ch), resolved_model)
     finalize_policy.apply_success_health_effects(
         finalize_policy.success_plan(),
         scorer=scorer,
@@ -4954,10 +4993,12 @@ async def _finalize_oauth_ws_error(
     proxy_bytes: _WsProxyBytes,
     identity_state: ProtocolIdentityMap,
     timing: WsAttemptTiming,
+    trial: quota_recovery.Trial | None = None,
 ) -> None:
     result = _request_invalid_result_if_needed(result, ch)
-    capture_error_advice(result, payload=tracker.get_full_response(), codex=isinstance(ch, OpenAIOAuthChannel))
-    codex_handled = _apply_codex_error_policy(ch, resolved_model, result)
+    capture_error_advice(result, payload=tracker.last_event or tracker.get_full_response(), codex=isinstance(ch, OpenAIOAuthChannel))
+    codex_handled = (quota_recovery.failed(trial, ch, resolved_model, result)
+                     or _apply_codex_error_policy(ch, resolved_model, result))
     plan = finalize_policy.error_plan(
         "connection_lifecycle" if codex_handled else result.outcome,
         failure_policy="cooldown_only",
@@ -5027,6 +5068,7 @@ async def _consume_oauth_responses_ws_stream(
     attempt_start_monotonic: float,
     terminal_release=None,
 ) -> AttemptResult:
+    trial = quota_recovery.current_trial(ch, resolved_model)
     first_wait = round_timeouts.first_byte
     first_chunks, pre_error, first_packet_ms = await _recv_oauth_ws_until_visible(
         upstream_ws, tracker, ch=ch, deadline_ts=deadline_ts,
@@ -5093,6 +5135,8 @@ async def _consume_oauth_responses_ws_stream(
         request_elapsed_ms = _elapsed_ms(start_monotonic)
         total_ms = timing_snapshot.total_ms
         usage = tracker.usage
+        if (tracker.last_event or {}).get("type") == "response.completed":
+            quota_recovery.successful(trial, channel_state.effect_key(ch), resolved_model)
         finalize_policy.apply_success_health_effects(
             finalize_policy.success_plan(),
             scorer=scorer,
@@ -5143,7 +5187,7 @@ async def _consume_oauth_responses_ws_stream(
         await _finalize_oauth_ws_error(
             result, ch, resolved_model, request_id, retry_count_so_far,
             affinity_hit, start_time, start_monotonic, connect_ms, first_byte_ms,
-            tracker, proxy_name, proxy_bytes, identity_state, timing,
+            tracker, proxy_name, proxy_bytes, identity_state, timing, trial,
         )
         if upstream.output_repetition_error_event(tracker) is not None:
             try:
@@ -5523,6 +5567,8 @@ async def _try_channel(
                 yield response
 
         upstream_req.stream_context_hook = guarded_context
+
+    quota_recovery.guard_http_dispatch(quota_recovery.current_trial(ch, resolved_model), upstream_req)
 
     # 与本次请求一一对应的工具名映射；不再依赖 channel 实例属性，避免并发覆盖
     dynamic_map = upstream_req.dynamic_tool_map
@@ -5945,6 +5991,9 @@ async def _consume_non_stream(
     if translation_error is not None:
         return timing.apply_to(translation_error) if timing is not None else translation_error
 
+    trial = quota_recovery.current_trial(ch, resolved_model)
+    if trial is not None and (trial.provider != "openai" or obj.get("status") == "completed"):
+        quota_recovery.successful(trial, channel_state.effect_key(ch), resolved_model)
     finalize_policy.apply_success_health_effects(
         finalize_policy.success_plan(),
         scorer=scorer,
@@ -6101,6 +6150,9 @@ async def _consume_stream_as_non_stream(
     if translation_error is not None:
         return timing.apply_to(translation_error) if timing is not None else translation_error
 
+    trial = quota_recovery.current_trial(ch, resolved_model)
+    if trial is not None and (trial.provider != "openai" or prepared.responses_completed):
+        quota_recovery.successful(trial, channel_state.effect_key(ch), resolved_model)
     finalize_policy.apply_success_health_effects(
         finalize_policy.success_plan(),
         scorer=scorer,
@@ -6241,6 +6293,7 @@ async def _consume_stream(
     cancel_state: dict[str, Any] | None = None,
     terminal_release=None,
 ) -> AttemptResult:
+    trial = quota_recovery.current_trial(ch, resolved_model)
     if start_monotonic is None:
         start_monotonic = time.monotonic()
     if attempt_start_monotonic is None:
@@ -6402,6 +6455,8 @@ async def _consume_stream(
         timing_preview = timing.snapshot(terminal=True) if timing is not None else None
         round_total_ms = timing_preview.total_ms if timing_preview is not None else None
 
+        if trial is not None and (trial.provider != "openai" or getattr(tracker, "saw_completed", False)):
+            quota_recovery.successful(trial, channel_state.effect_key(ch), resolved_model)
         finalize_policy.apply_success_health_effects(
             finalize_policy.success_plan(
                 cache_reasoning_replay=(
@@ -6718,7 +6773,8 @@ async def _consume_stream(
             )
         capture_error_advice(quota_result, headers=getattr(upstream_resp, "headers", None),
                              codex=isinstance(ch, OpenAIOAuthChannel))
-        codex_handled = _apply_codex_error_policy(ch, resolved_model, quota_result)
+        codex_handled = (quota_recovery.failed(trial, ch, resolved_model, quota_result)
+                         or _apply_codex_error_policy(ch, resolved_model, quota_result))
         plan = finalize_policy.error_plan(
             "connection_lifecycle" if codex_handled else outcome,
             failure_policy=failure_policy,

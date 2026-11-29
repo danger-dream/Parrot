@@ -151,7 +151,7 @@ const drag = useCardDrag(order, async (next, previous) => {
 async function clearAllErrors(): Promise<void> {
   const ok = await confirmAction({
     title: '清除全部渠道的错误？',
-    detail: '会清空所有渠道（含 OAuth 账号）的冷却与失败计数，被冷却的模型会立即重新参与调度。',
+    detail: '会清空所有渠道（含 OAuth 账号）的本地运行冷却与失败计数；不会启用已停用的来源，也不代表上游已恢复。',
     confirmText: '全部清除',
     danger: true,
   })

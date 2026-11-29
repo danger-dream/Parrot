@@ -1,6 +1,7 @@
 import { effortList } from '@/utils/effort'
 import type { Schemas } from '@/api/client'
 import { dollars, duration, toDate } from '@/utils/format'
+import { accountRestrictions, pauseLabel, pauseTone } from '@/utils/oauthPause'
 
 export type Provider = Schemas['OAuthProvider']
 export type AccountSummary = Schemas['OAuthAccountSummaryData']
@@ -67,8 +68,8 @@ export function planLabel(plan: string | null | undefined): string {
 }
 
 /** Values double as the `/oauth?status=` deep-link query. */
-export type StateKey = 'available' | 'quota' | 'invalid' | 'disabled'
-export const STATE_KEYS: StateKey[] = ['available', 'quota', 'invalid', 'disabled']
+export type StateKey = 'available' | 'quota' | 'invalid' | 'disabled' | 'paused'
+export const STATE_KEYS: StateKey[] = ['available', 'quota', 'invalid', 'disabled', 'paused']
 export type Tone = 'green' | 'orange' | 'red' | 'neutral'
 
 /** Disabled because the upstream refuses the whole account (Zhipu 1113/1309/1313/1314/1315); never auto-resumed. */
@@ -82,8 +83,8 @@ export const BLOCKED_REASON: Record<string, string> = {
 
 const REASON_LABEL: Record<string, string> = {
   user: '手动停用',
-  quota: '额度用尽，自动暂停',
-  auth_error: '认证失效，需要重新登录',
+  quota: '额度受限',
+  auth_error: '认证失效',
   account_paused: '账号暂停中',
   ...BLOCKED_REASON,
 }
@@ -94,16 +95,19 @@ export function reasonLabel(reason: string | null | undefined): string {
 }
 
 export function accountState(a: AccountSummary): { key: StateKey; label: string; tone: Tone } {
-  // Same predicate as the backend / Telegram invalid list (and the overview pool card).
-  if (a.invalid) return { key: 'invalid', label: '失效', tone: 'red' }
-  if (a.quotaLimited) return { key: 'quota', label: '额度受限', tone: 'orange' }
-  if (!a.enabled && a.disabledReason && BLOCKED_REASON[a.disabledReason]) return { key: 'disabled', label: '上游停用', tone: 'red' }
-  if (!a.enabled) return { key: 'disabled', label: '已停用', tone: 'neutral' }
-  if (a.disabledReason) {
-    const label = a.disabledReason === '供应商限制' ? '供应商限制' : a.disabledReason === 'account_paused' ? '暂停中' : '受限'
-    return { key: 'quota', label, tone: 'orange' }
+  const facts = accountRestrictions(a)
+  const account = facts.find(f => f.scope === 'account')
+  if (account) {
+    const key = account.kind === 'quota' ? 'quota'
+      : ['auth_error', 'provider_restriction', 'provider_disabled'].includes(account.kind) ? 'invalid'
+        : ['manual_disabled', 'rule_disabled', 'account_disabled'].includes(account.kind) ? 'disabled' : 'paused'
+    return { key, label: pauseLabel(account), tone: pauseTone(account) }
   }
-  if (!a.available) return { key: 'quota', label: '暂不可用', tone: 'orange' }
+  if (facts.length) {
+    if (facts.every(f => f.kind === 'quota')) return { key: 'quota', label: '模型额度暂停', tone: 'orange' }
+    return { key: 'paused', label: '模型受限', tone: facts.some(f => pauseTone(f) === 'red') ? 'red' : 'orange' }
+  }
+  if (!a.available) return { key: 'paused', label: '暂不可用', tone: 'orange' }
   return { key: 'available', label: '可用', tone: 'green' }
 }
 
@@ -111,11 +115,12 @@ export const STATE_FILTERS: { value: '' | StateKey; label: string }[] = [
   { value: '', label: '全部' },
   { value: 'available', label: '可用' },
   { value: 'quota', label: '额度受限' },
-  { value: 'invalid', label: '失效' },
+  { value: 'invalid', label: '需要处理' },
+  { value: 'paused', label: '其他暂停 / 不可用' },
   { value: 'disabled', label: '停用' },
 ]
 
-/** "剩 3天11小时" style countdown; "已重置" once passed. */
+/** Remaining to the recorded usage-window boundary, not a recovery assertion. */
 export function countdown(value: string | null | undefined, now = Date.now()): string {
   const d = toDate(value)
   if (!d) return ''

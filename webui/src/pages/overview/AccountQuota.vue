@@ -7,7 +7,10 @@ import { goPage, openAccount } from '@/links'
 import { compact, dollars, integer, pctValue, relative, usd } from '@/utils/format'
 import { ov } from './data'
 import { promptOf } from './metrics'
-import { quotaLabel, remainingAmount } from '@/pages/oauth/meta'
+import { accountState, countdown, quotaLabel, remainingAmount } from '@/pages/oauth/meta'
+import { accountPauseSummary } from '@/pages/oauth/facts'
+import OAuthPauseSummary from '@/components/OAuthPauseSummary.vue'
+import { usageTimeText, usageTimeTitle } from '@/utils/oauthPause'
 
 defineProps<{ ready: boolean }>()
 
@@ -17,14 +20,6 @@ const now = ref(Date.now())
 let tick: number | undefined
 onMounted(() => (tick = window.setInterval(() => (now.value = Date.now()), 60_000)))
 onBeforeUnmount(() => window.clearInterval(tick))
-
-const STATUS: Record<string, { label: string; tone: string }> = {
-  authFailed: { label: '认证失效', tone: 'r' },
-  quotaDisabled: { label: '额度暂停', tone: 'o' },
-  providerRestricted: { label: '平台限制', tone: 'o' },
-  accountPaused: { label: '暂停中', tone: 'o' },
-  userDisabled: { label: '已停用', tone: 'n' },
-}
 
 function remaining(i: Item): number | null {
   if (i.remainingPercent != null) return i.remainingPercent
@@ -37,16 +32,6 @@ function valueText(i: Item): string {
   if (v == null) return i.note || ''
   if (i.unit === 'usd') return dollars(v)
   return compact(v)
-}
-
-function resetText(at: string | null | undefined): string {
-  if (!at) return ''
-  const diff = new Date(at).getTime() - now.value
-  if (diff <= 0) return '已重置'
-  const h = Math.floor(diff / 3600_000)
-  if (h >= 24) return `${Math.floor(h / 24)} 天后重置`
-  if (h >= 1) return `${h} 小时后重置`
-  return `${Math.max(1, Math.round(diff / 60_000))} 分钟后重置`
 }
 
 const rows = computed(() => {
@@ -62,18 +47,18 @@ const rows = computed(() => {
         tokens: m ? promptOf(m) + m.outputTokens : 0,
         requests: m?.total ?? 0,
         cost: m?.costTicks ?? 0,
-        status: a.card?.statusTag ? STATUS[a.card.statusTag] : a.invalid ? STATUS.authFailed : null,
+        pause: accountPauseSummary(a, now.value),
+        status: accountState(a),
         bars,
         values,
         fetchedAt: a.card?.usageFetchedAt ?? null,
       }
     })
-    .filter((r) => r.a.enabled)
 })
 </script>
 
 <template>
-  <Card title="OAuth 账号额度" subtitle="按调度顺序列出启用的账号：剩余额度、余额与积分">
+  <Card title="OAuth 账号额度" subtitle="按配置顺序列出账号：剩余额度、余额、积分与当前限制">
     <template #actions>
       <button class="more" @click="goPage('/oauth')">全部账号</button>
     </template>
@@ -84,7 +69,7 @@ const rows = computed(() => {
           <div class="who">
             <div class="l1">
               <span class="name truncate">{{ r.a.displayName }}</span>
-              <span v-if="r.status" class="tag" :class="r.status.tone">{{ r.status.label }}</span>
+              <span v-if="r.status.key !== 'available'" class="tag" :class="r.status.tone">{{ r.status.label }}</span>
             </div>
             <span class="plan truncate">{{ r.a.card?.plan.label || r.a.provider }}</span>
           </div>
@@ -93,6 +78,7 @@ const rows = computed(() => {
             <span>今日 {{ integer(r.requests) }} 次 · {{ compact(r.tokens) }} Token</span>
           </div>
         </div>
+        <OAuthPauseSummary v-if="r.pause" :status="r.pause" />
         <div v-if="r.bars.length || r.values.length" class="quota">
           <div v-for="(q, i) in r.bars" :key="i" class="q">
             <span class="ql">{{ q.label }}</span>
@@ -103,15 +89,15 @@ const rows = computed(() => {
               />
             </span>
             <span class="qv num">剩 {{ pctValue(remaining(q) ?? 0) }}</span>
-            <span class="qr">{{ resetText(q.resetsAt) || remainingAmount(q) }}</span>
+            <span class="qr" :title="usageTimeTitle(q)">{{ usageTimeText(q, at => countdown(at, now)) || remainingAmount(q) }}</span>
           </div>
           <div v-if="r.values.length" class="vals">
-            <span v-for="(v, i) in r.values" :key="i">{{ v.label }} <b class="num">{{ valueText(v) }}</b></span>
+            <span v-for="(v, i) in r.values" :key="i">{{ v.label }} <b class="num" :title="usageTimeTitle(v)">{{ valueText(v) }}</b></span>
           </div>
         </div>
         <p v-else class="noq">{{ r.fetchedAt ? `额度更新于 ${relative(r.fetchedAt)}，无额度窗口` : '尚未获取额度数据' }}</p>
       </button>
-      <p v-if="ready && !rows.length" class="empty">今天还没有 OAuth 账号被使用</p>
+      <p v-if="ready && !rows.length" class="empty">尚未配置 OAuth 账号</p>
     </div>
   </Card>
 </template>
@@ -188,15 +174,15 @@ const rows = computed(() => {
   border-radius: 999px;
   font-size: 11px;
 }
-.tag.r {
+.tag.red {
   color: var(--text-red);
   background: color-mix(in srgb, var(--red) 12%, transparent);
 }
-.tag.o {
+.tag.orange {
   color: var(--text-orange);
   background: color-mix(in srgb, var(--orange) 12%, transparent);
 }
-.tag.n {
+.tag.neutral {
   color: var(--text-3);
   background: var(--fill-2);
 }
