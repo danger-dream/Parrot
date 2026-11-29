@@ -7539,7 +7539,9 @@ async def quota_monitor_once(*, scheduled: bool = False) -> dict:
         expected_state_key = account_state_key(acc)
         paused = (provider in quota_recovery.PROVIDERS
                   and quota_recovery.needs_recheck(acc, ak, quota_recovery.quota_entries(ak, provider)))
-        if scheduled and paused and not _due_quota_attempt(expected_state_key, time.monotonic(), 60.0):
+        reset_due = has_due_quota_window_reset(ak) if (scheduled and paused) else False
+        paused_interval = _paused_recheck_interval(provider, monitor_cfg, reset_due=reset_due, min_retry_interval_s=60.0)
+        if scheduled and paused and not _due_quota_attempt(expected_state_key, time.monotonic(), paused_interval):
             out[email] = "throttled"
             continue
         notification_observation = reporting.observation(ak)
@@ -7559,6 +7561,9 @@ async def quota_monitor_once(*, scheduled: bool = False) -> dict:
                 await refresh_account_models(ak, expected_state_key=expected_state_key)
             usage, result = await _monitor_quota_usage(ak, acc, threshold=threshold, fresh_claude=paused)
         except Exception as exc:
+            from .oauth import claude_usage_queries
+            if not isinstance(exc, claude_usage_queries.CoolingDown):
+                safe_diagnostics.report(exc, operation="quota_monitor_once")
             out[email] = f"fetch_failed:{exc}"
             continue
         utils = result["utils"]
@@ -7652,6 +7657,23 @@ async def proactive_refresh_loop() -> None:
 
 
 _DUE_QUOTA_REFRESH_AT: dict[str, float] = {}
+
+
+_EARLY_RECHECK_MIN_SECONDS = 300.0
+
+
+def _paused_recheck_interval(provider: str, monitor_cfg: dict, *, reset_due: bool,
+                             min_retry_interval_s: float = 60.0) -> float:
+    """Before a paused window's reset arrives, follow the configured monitor interval (>= 300s)."""
+    if not reset_due:
+        try:
+            configured = float(monitor_cfg.get("intervalSeconds", 600))
+        except (TypeError, ValueError):
+            configured = 600.0
+        if not math.isfinite(configured) or configured <= 0:
+            configured = 600.0
+        return max(_EARLY_RECHECK_MIN_SECONDS, configured, min_retry_interval_s)
+    return min_retry_interval_s
 
 
 def _due_quota_attempt(state_key: str, now: float, interval: float) -> bool:
@@ -7753,7 +7775,10 @@ async def refresh_due_quota_windows_once(*, min_retry_interval_s: float = 60.0,
         if not paused and not reset_due:
             continue
         expected_state_key = account_state_key(acc)
-        if not _due_quota_attempt(expected_state_key, retry_clock, min_retry_interval_s):
+        retry_interval = _paused_recheck_interval(
+            provider, monitor_cfg, reset_due=reset_due, min_retry_interval_s=min_retry_interval_s,
+        )
+        if not _due_quota_attempt(expected_state_key, retry_clock, retry_interval):
             out[email] = "throttled"
             continue
         notification_observation = reporting.observation(ak)
@@ -7765,6 +7790,9 @@ async def refresh_due_quota_windows_once(*, min_retry_interval_s: float = 60.0,
                     continue  # Group/credit data is not model recovery evidence.
             usage, result = await _monitor_quota_usage(ak, acc, threshold=threshold, fresh_claude=True)
         except Exception as exc:
+            from .oauth import claude_usage_queries
+            if not isinstance(exc, claude_usage_queries.CoolingDown):
+                safe_diagnostics.report(exc, operation="refresh_due_quota_windows_once")
             out[email] = f"fetch_failed:{exc}"
             continue
         action = result["action"]

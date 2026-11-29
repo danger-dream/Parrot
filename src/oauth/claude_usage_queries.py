@@ -43,7 +43,8 @@ def retry_delay(value, now, failures):
             delay = parsedate_to_datetime(value).timestamp() - now
         except (ValueError, TypeError, OverflowError):
             delay = -1
-    if not 0 <= delay < float('inf'):
+    # Upstream 429 with Retry-After: 0 must not collapse shared cooldown to 0s.
+    if not 0 < delay < float('inf'):
         return min(300, 30 * 2 ** min(failures, 4))
     return delay
 

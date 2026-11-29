@@ -5,6 +5,7 @@ import { api, type Schemas } from '@/api/client'
 import { refreshCatalog } from '@/stores/catalog'
 import { errorTitle } from '@/utils/errors'
 import { dateTime, humanSeconds, relative } from '@/utils/format'
+import { useNow } from '@/composables/useNow'
 import { pauseReason, pauseTiming, pauseTitle, pauseTone } from '@/utils/oauthPause'
 import Card from '@/components/ui/Card.vue'
 import Badge from '@/components/ui/Badge.vue'
@@ -55,6 +56,7 @@ function intervalText(j: Job): string {
   return '按需'
 }
 
+const now = useNow()
 const jobs = ref<Job[]>([])
 const cooldowns = ref<Cooldown[]>([])
 const hasOAuthRestrictions = computed(() => cooldowns.value.some(c => c.restriction))
@@ -138,14 +140,14 @@ function jobName(id: string): string {
           <span v-else class="muted">{{ c.restriction?.scope === 'account' ? '此 OAuth 账号' : '整个渠道' }}</span>
         </span>
         <template v-if="c.restriction">
-          <span><Badge :tone="pauseTone(c.restriction)" :title="pauseTitle([c.restriction])" dot>{{ pauseReason(c.restriction) }}</Badge></span>
+          <span><Badge :tone="pauseTone(c.restriction)" :title="pauseTitle([c.restriction], now)" dot>{{ pauseReason(c.restriction) }}</Badge></span>
           <span class="num" title="此来源模型已有的失败计数，不代表当前限制的成因">{{ c.errorCount ? `${c.errorCount} 次` : '—' }}</span>
-          <span class="num" :title="pauseTitle([c.restriction])">{{ pauseTiming(c.restriction) }}</span>
+          <span class="num" :title="pauseTitle([c.restriction], now)">{{ pauseTiming(c.restriction, now) }}</span>
         </template>
         <template v-else>
           <span><Badge :tone="c.state === 'permanent' ? 'red' : 'orange'" dot>{{ c.state === 'permanent' ? '永久冷却' : '冷却中' }}</Badge></span>
           <span class="num">{{ c.errorCount }} 次</span>
-          <span class="num" :title="dateTime(c.until)">{{ c.state === 'permanent' ? '需手动解除' : c.until ? relative(c.until) : '—' }}</span>
+          <span class="num" :title="dateTime(c.until)">{{ c.state === 'permanent' ? '需手动解除' : c.until ? relative(c.until, now) : '—' }}</span>
         </template>
         <span v-if="c.message" class="jerr muted">{{ c.message }}</span>
       </div>

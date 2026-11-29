@@ -12,6 +12,7 @@ import Skeleton from '@/components/ui/Skeleton.vue'
 import Switch from '@/components/ui/Switch.vue'
 import { PROVIDER_NAME } from './labels'
 import OAuthPauseSummary from '@/components/OAuthPauseSummary.vue'
+import { useNow } from '@/composables/useNow'
 import { compactPause, pauseTitle } from '@/utils/oauthPause'
 
 type Source = Schemas['MediaSourceData']
@@ -23,6 +24,7 @@ const noun = computed(() => (props.kind === 'image' ? '图片' : '视频'))
 const items = ref<Source[] | null>(null)
 const error = ref('')
 const busy = ref('')
+const now = useNow()
 
 async function load(): Promise<void> {
   try {
@@ -54,7 +56,7 @@ function kindOf(id: string): string {
   return id.startsWith('api:') ? 'API 渠道' : 'OAuth 账号'
 }
 function pause(s: Source) {
-  return s.sourceId.startsWith('oauth:') ? compactPause(s.restrictions || []) : null
+  return s.sourceId.startsWith('oauth:') ? compactPause(s.restrictions || [], now.value) : null
 }
 </script>
 
@@ -76,7 +78,7 @@ function pause(s: Source) {
             <Badge v-else dot>已停用</Badge>
           </p>
           <p class="sub">{{ kindOf(s.sourceId) }}<template v-if="s.unavailableReason && !s.effectiveAvailable"> · {{ s.unavailableReason }}</template></p>
-          <OAuthPauseSummary v-if="pause(s)" :status="pause(s)!" :title="pauseTitle(s.restrictions || [], Date.now(), kind)" />
+          <OAuthPauseSummary v-if="pause(s)" :status="pause(s)!" :title="pauseTitle(s.restrictions || [], now, kind)" />
         </div>
         <Switch
           :model-value="s.enabled"

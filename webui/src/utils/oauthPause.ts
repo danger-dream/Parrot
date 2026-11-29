@@ -51,9 +51,35 @@ export function pauseReason(fact: Restriction, count = false): string {
   return count && fact.modelCount ? `${fact.modelCount} 个模型${LABEL[kind]}` : reason
 }
 
-function reached(value: string, now: number): boolean { return Date.parse(value) <= now }
+function remainingText(totalSeconds: number): string {
+  if (totalSeconds < 60) return `${totalSeconds}秒后`
+  const totalMinutes = Math.floor(totalSeconds / 60)
+  if (totalMinutes < 60) return `${totalMinutes}分后`
+  const days = Math.floor(totalMinutes / 1440)
+  const hours = Math.floor((totalMinutes % 1440) / 60)
+  const minutes = totalMinutes % 60
+  if (days > 0) return hours > 0 ? `${days}天 ${hours}小时后` : `${days}天后`
+  return minutes > 0 ? `${hours}小时 ${minutes}分后` : `${hours}小时后`
+}
+function compactClock(at: string, now: number, totalSeconds: number): string {
+  const formatted = dateTime(at)
+  if (!/^\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(formatted)) return formatted
+  if (totalSeconds < 3600) {
+    const nowText = dateTime(now)
+    if (nowText.slice(0, 5) === formatted.slice(0, 5)) return formatted.slice(6, 11)
+  }
+  return formatted.slice(0, 11)
+}
 function clockText(label: string, at: string, now: number, detailed = false): string {
-  return reached(at, now) ? `${label}时间已到${detailed ? `（原定 ${dateTime(at)}）` : ''}` : `${label}：${dateTime(at)}`
+  const target = Date.parse(at)
+  if (!Number.isFinite(target)) return `${label}：${dateTime(at)}`
+  const ms = target - now
+  if (ms <= 0) return `${label}时间已到${detailed ? `（原定 ${dateTime(at)}）` : ''}`
+  const totalSeconds = Math.ceil(ms / 1000)
+  const rel = remainingText(totalSeconds)
+  if (detailed) return `${label}：${rel}（${dateTime(at)}）`
+  if (totalSeconds < 60) return `${label}：${rel}`
+  return `${label}：${rel}（${compactClock(at, now, totalSeconds)}）`
 }
 function upstreamTimes(fact: Restriction): string[] {
   return [...new Set([fact.upstreamResetAt, ...(fact.windows || []).map(w => w.upstreamResetAt)].filter((x): x is string => Boolean(x)))]

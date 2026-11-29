@@ -142,9 +142,10 @@ def _codex_paused(openai_env, monkeypatch, *, age=5, secondary=True):
 
 
 @pytest.mark.asyncio
-async def test_claude_monitor_restores_routing_at_sixty_seconds_not_healthy_accounts(claude_env, monkeypatch):
+async def test_claude_monitor_respects_configured_interval_before_reset_and_recovers(claude_env, monkeypatch):
     e = claude_env
     clock = Clock(monkeypatch)
+    clock.until = 660
     om.add_account({**e.entry, "email": "healthy@example.test", "access_token": "healthy-at", "models": ["claude-sonnet-5"]})
     until = quota_error(e)
     cooldown.record_error("oauth:" + e.key, "other-model", "read_timeout", cooldown_until=until)
@@ -157,7 +158,7 @@ async def test_claude_monitor_restores_routing_at_sixty_seconds_not_healthy_acco
         if url == om.OAUTH_USAGE_URL:
             token = kwargs["headers"].get("Authorization") or kwargs["headers"].get("authorization")
             observations.append((clock.at, token))
-            if token == "Bearer fake-at" and clock.at < 105:
+            if token == "Bearer fake-at" and clock.at < 645:
                 data = copy.deepcopy(e.usage)
                 data["seven_day"]["utilization"] = 100
                 return httpx.Response(200, json=data, request=httpx.Request("GET", url))
@@ -165,12 +166,58 @@ async def test_claude_monitor_restores_routing_at_sixty_seconds_not_healthy_acco
 
     monkeypatch.setattr(network, "get_sync", get)
     await clock.run()
-    assert sorted(observations) == [(45, "Bearer fake-at"), (45, "Bearer healthy-at"), (105, "Bearer fake-at")]
+    # Before the official reset arrives, Claude must NOT be hammered every 60s; it follows the 600s monitor cadence.
+    # (healthy-at hits the 60s in-memory usage cache under synthetic monotonic time; fake-at uses fresh=True at 645.)
+    assert sorted(observations) == [
+        (45, "Bearer fake-at"),
+        (45, "Bearer healthy-at"),
+        (645, "Bearer fake-at"),
+    ]
     assert om.get_account(e.key)["enabled"] and _routed(e.key, CLAUDE)
     assert state_db.error_load("oauth:" + e.key, CLAUDE) is None
     assert cooldown.is_blocked("oauth:" + e.key, "other-model")
     assert cooldown.get_state("oauth:" + e.key, "claude-fable-5.1")["cooldown_until"] == -1
     assert not e.posts
+
+
+@pytest.mark.asyncio
+async def test_claude_due_reset_window_still_checks_at_sixty_seconds(claude_env, monkeypatch):
+    e = claude_env
+    quota_error(e)
+    base_ts = 1_800_000_000.0
+    reset_iso = "2027-01-15T08:00:30Z"
+    reset_ts = om._parse_iso(reset_iso).timestamp()
+    state_db.quota_save(e.key, {
+        "fetched_at": int((reset_ts - 60) * 1000),
+        "five_hour_util": 0.0,
+        "seven_day_util": 100.0,
+        "seven_day_reset": reset_iso,
+        "raw_data": json.dumps({"seven_day": {"utilization": 100, "resets_at": reset_iso}}),
+    }, email=e.entry["email"])
+    config.update(lambda cfg: cfg.update(quotaMonitor={"enabled": True, "intervalSeconds": 600,
+                                                       "disableThresholdPercent": 95}))
+    calls = []
+    orig_get = e.get
+
+    def get(url, **kwargs):
+        if url == om.OAUTH_USAGE_URL:
+            calls.append(1)
+            if len(calls) == 1:
+                data = copy.deepcopy(e.usage)
+                data["seven_day"]["utilization"] = 100
+                data["seven_day"]["resets_at"] = reset_iso
+                return httpx.Response(200, json=data, request=httpx.Request("GET", url))
+        return orig_get(url, **kwargs)
+
+    monkeypatch.setattr(network, "get_sync", get)
+    # Seed a prior attempt before reset arrived, then advance 60s past reset_ts.
+    om._DUE_QUOTA_REFRESH_AT[om.account_state_key(om.get_account(e.key))] = reset_ts - 59.0
+    # 30s after last attempt: still throttled even when due
+    assert await om.refresh_due_quota_windows_once(now_s=reset_ts - 29.0) == {e.entry["email"]: "throttled"}
+    # 60s after last attempt and past reset_ts (reset_due=True): checks promptly without waiting 600s
+    assert await om.refresh_due_quota_windows_once(now_s=reset_ts + 2.0) == {e.entry["email"]: "still_over_quota"}
+    assert len(calls) == 1
+    assert base_ts > 0
 
 
 @pytest.mark.asyncio
@@ -377,19 +424,19 @@ def _google_paused(monkeypatch, *, model=GOOGLE, clock=None, request_refusal=Tru
     monkeypatch.setattr(ag, "load_code_assist_sync", lambda *a, **kw: summaries.append(1) or {})
     monkeypatch.setattr(ag, "fetch_quota_summary_sync", lambda *a, **kw: [])
     calls = []
-    clock = clock or SimpleNamespace(at=105)
+    clock = clock or SimpleNamespace(at=645)
 
     def catalog(method, url, **kw):
         assert method == "POST" and url.endswith(":fetchAvailableModels"), url
         daily = url.startswith(ag.daily_api_base_url())
         calls.append((clock.at, daily))
-        fraction = .8 if clock.at >= 105 and (route_case != "other_host" or not daily) else 0
+        fraction = .8 if clock.at >= 645 and (route_case != "other_host" or not daily) else 0
         if route_case == "other_host" and not daily:
             fraction = .8
         payload = _catalog_payload(fraction, _reset())
         image = {"type": "image", "quotaInfo": {"remainingFraction": fraction, "resetTime": _reset()}}
         payload["models"][GOOGLE_IMAGE] = image
-        if route_case == "missing_window" and clock.at >= 105 and daily:
+        if route_case == "missing_window" and clock.at >= 645 and daily:
             payload["models"][model]["quotaInfo"].pop("resetTime", None)
         return httpx.Response(200, json=payload, request=httpx.Request(method, url))
 
@@ -406,6 +453,7 @@ def _google_paused(monkeypatch, *, model=GOOGLE, clock=None, request_refusal=Tru
 @pytest.mark.parametrize("mode", ["catalog_only", "request_refusal", "other_host", "missing_window"])
 async def test_google_monitor_refreshes_exact_model_without_waiting_six_hours(monkeypatch, mode):
     clock = Clock(monkeypatch)
+    clock.until = 660
     key, ch, catalogs, summaries = _google_paused(monkeypatch, clock=clock, request_refusal=(mode != "catalog_only"), route_case=mode)
     config.update(lambda cfg: cfg.update(quotaMonitor={"enabled": True, "intervalSeconds": 600}))
     if mode == "catalog_only":
@@ -429,7 +477,8 @@ async def test_google_monitor_refreshes_exact_model_without_waiting_six_hours(mo
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake_post)) as client:
         upstream.set_client(client)
         await clock.run()
-        assert catalogs == [(45, False), (45, True), (105, False), (105, True)] and len(summaries) == 1
+        # Before the official reset arrives, Antigravity follows the 600s monitor cadence rather than polling every 60s.
+        assert catalogs == [(45, False), (45, True), (645, False), (645, True)] and len(summaries) == 2
         assert not posts
         if mode in {"other_host", "missing_window"}:
             assert not _routed(key, GOOGLE) and cooldown.is_blocked(ch.key, GOOGLE)
@@ -451,6 +500,7 @@ async def test_google_image_conflict_uses_same_single_trial_and_never_injects_cr
     from src.tests.test_images_unified import b64
 
     clock = Clock(monkeypatch)
+    clock.until = 660
     key, ch, _, _ = _google_paused(monkeypatch, model=GOOGLE_IMAGE, clock=clock)
     config.update(lambda cfg: cfg.setdefault("images", {}).update(enabled=True, cacheEnabled=False))
     await clock.run()
@@ -648,6 +698,29 @@ async def test_codex_unknown_generation_endpoint_refreshes_usage_without_recover
     assert calls == [key] and json.loads(state_db.quota_load(key)["raw_data"]) == _low_wham()
     assert not om.get_account(key)["enabled"] and cooldown.is_blocked(ch.key, CODEX)
     assert quota_recovery.route(ch, CODEX) == (False, None)
+
+
+@pytest.mark.asyncio
+async def test_codex_monitor_respects_configured_interval_before_reset(openai_env, monkeypatch):
+    _, key, ch = _codex_paused(openai_env, monkeypatch)
+    clock = Clock(monkeypatch)
+    clock.until = 660
+    observations = []
+
+    def payload():
+        observations.append(clock.at)
+        used = 100 if clock.at < 645 else 2
+        return {"rate_limit": {
+            "allowed": used < 100, "limit_reached": used >= 100,
+            "primary_window": {"used_percent": 1, "limit_window_seconds": 18000, "reset_after_seconds": 3600},
+            "secondary_window": {"used_percent": used, "limit_window_seconds": 604800, "reset_after_seconds": 86400},
+        }}
+
+    _wham(monkeypatch, payload=payload)
+    await clock.run()
+    # 0 is the one-shot startup preload; after t=45, OpenAI follows the 600s monitor cadence instead of polling every 60s.
+    assert observations == [0, 45, 645]
+    assert _routed(key, CODEX)
 
 
 @pytest.mark.asyncio

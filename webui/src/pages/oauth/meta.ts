@@ -227,8 +227,8 @@ export type ResetCredits = Schemas['OpenAiResetCreditsData']
 export type QuotaResetPlan = Schemas['OAuthQuotaResetPlanData']
 
 export const CLAUDE_PROGRAM_LABEL: Record<ClaudeProgram, string> = {
-  cedar_ember: '周额度重置卡',
-  juniper_tide: '5 小时重置',
+  cedar_ember: '官方重置卡',
+  juniper_tide: '5 小时提前清零',
 }
 
 export type CedarGrantKind = 'session' | 'weekly' | 'fable' | 'full'
@@ -256,7 +256,7 @@ export const CLAUDE_REASON: Record<string, string> = {
   ineligible: '官方判定当前没有资格',
   surface: '当前入口不支持',
   control: '账号不在这项功能的试验组里',
-  already_used: '本周次数已用完',
+  already_used: '次数已用完',
   cooldown: '还在冷却期内',
   no_grant: '没有可用的重置卡',
   not_next_grant: '不是官方指定的下一张卡',
@@ -264,20 +264,20 @@ export const CLAUDE_REASON: Record<string, string> = {
   paused: '这张卡已被暂停',
   expired: '重置卡已过期',
   not_started: '重置卡尚未生效',
-  not_limited: '额度还没撞限，这张卡要撞限后才能用',
+  not_limited: '额度还没用满，需用满后才能使用',
   blocking: '有其他限制阻止使用',
   fable_no_weekly_usage: '本周还没有可退回的 Fable 用量',
-  blocked_five_hour: '当前正受 5 小时限额阻止，需等其恢复后才能用',
-  blocked_seven_day: '当前正受 7 天周限额阻止',
-  blocked_opus: '当前正受 Opus 周限额阻止',
-  blocked_sonnet: '当前正受 Sonnet 周限额阻止',
-  blocked_other: '受此卡不负责清除的其它限额阻止',
-  cannot_clear: '这张卡无法清除当前触发的限额窗口',
-  needs_limit: '需要达到此卡对应的限额后才能使用',
+  blocked_five_hour: '当前 5 小时额度已用满，需等它恢复后才能用',
+  blocked_seven_day: '当前 7 天额度已用满，这张卡无法解除',
+  blocked_opus: '当前 Opus 周额度已用满，这张卡无法解除',
+  blocked_sonnet: '当前 Sonnet 周额度已用满，这张卡无法解除',
+  blocked_other: '存在这张卡无法解除的其他限额',
+  cannot_clear: '这张卡不包含当前用满的额度窗口',
+  needs_limit: '需等对应额度用满后才能使用',
   query_cooldown: '查询处于限流冷却期，请稍后再试',
   status_refresh_required: '状态需要重新刷新确认',
   unavailable: '官方暂不可用',
-  not_at_wall: '当前未触发 5 小时限额（撞限后可用）',
+  not_at_wall: '当前 5 小时未用满，无需使用',
   no_weekly_limit: '当前套餐无周限额窗口',
   config_off: '官方暂未开启此功能',
   tier: '当前套餐档位不支持',
@@ -311,7 +311,7 @@ export function claudeReason(r: string | null | undefined): string {
 export const CLAUDE_RESULT: Record<string, string> = {
   reset: '已重置',
   already_used: '这张卡已使用过',
-  not_limited: '额度还没撞限，未使用',
+  not_limited: '额度还没用满，未使用',
   cooldown: '还在冷却期，未使用',
   ineligible: '没有资格，未使用',
   unavailable: '官方暂不可用，未使用',

@@ -3,6 +3,7 @@ import { onMounted, ref } from 'vue'
 import { ShieldCheck } from '@lucide/vue'
 import { api, enc, type Schemas } from '@/api/client'
 import { toast } from '@/stores/ui'
+import { useNow } from '@/composables/useNow'
 import { compactPause, pauseTitle } from '@/utils/oauthPause'
 import OAuthPauseSummary from '@/components/OAuthPauseSummary.vue'
 import { errorDetail, errorTitle } from '@/utils/errors'
@@ -21,6 +22,7 @@ const emit = defineEmits<{ changed: [] }>()
 const rows = ref<State[] | null>(null)
 const error = ref('')
 const busy = ref('')
+const now = useNow()
 
 async function load(): Promise<void> {
   try {
@@ -58,7 +60,7 @@ async function patch(s: State, body: { enabled?: boolean; independentEnabled?: b
   }
 }
 
-function pause(s: State) { return compactPause(s.restrictions || []) }
+function pause(s: State) { return compactPause(s.restrictions || [], now.value) }
 </script>
 
 <template>
@@ -78,7 +80,7 @@ function pause(s: State) { return compactPause(s.restrictions || []) }
             <Badge v-if="!s.oauthEnabled">对话已停用</Badge>
             <Badge v-if="s.missingAccountId" tone="red">缺少账号 ID</Badge>
           </p>
-          <OAuthPauseSummary v-if="pause(s)" :status="pause(s)!" :title="pauseTitle(s.restrictions || [], Date.now(), 'image')" />
+          <OAuthPauseSummary v-if="pause(s)" :status="pause(s)!" :title="pauseTitle(s.restrictions || [], now, 'image')" />
           <p v-if="s.unavailableReason && !s.effectiveAvailable" class="sub">{{ s.unavailableReason }}</p>
         </div>
         <div class="sw">

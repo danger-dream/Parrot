@@ -50,7 +50,7 @@ def test_status_concurrent_and_query_parameters_remain_distinct(env, monkeypatch
         om.OAUTH_USAGE_URL + '?at_wall=1&skip_spend=1', om.OAUTH_USAGE_URL]
 
 
-@pytest.mark.parametrize('header', ['120', 'date', None, 'invalid', '-2', 'nan'])
+@pytest.mark.parametrize('header', ['120', 'date', None, 'invalid', '-2', '0', 'nan'])
 def test_real_429_shared_cooldown_expiry_and_no_token_refresh(env, monkeypatch, header):
     clock = [time.time()]
     monkeypatch.setattr(q.time, 'time', lambda: clock[0])
@@ -143,7 +143,8 @@ def test_cached_usage_cannot_resume_new_quota_pause(env):
 def test_bounded_fallback():
     assert q.retry_delay(None, 0, 0) == 30
     assert q.retry_delay('bad', 0, 20) == 300
-    assert q.retry_delay('0', 0, 0) == 0
+    assert q.retry_delay('0', 0, 0) == 30
+    assert q.retry_delay('0', 0, 2) == 120
 
 
 @pytest.mark.parametrize('race', ['replacement', 'rotation', 'rotation_then_error'])

@@ -5,6 +5,7 @@ import { openAccount, openChannel } from '@/links'
 import Badge from '@/components/ui/Badge.vue'
 import Switch from '@/components/ui/Switch.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
+import { useNow } from '@/composables/useNow'
 import OAuthPauseSummary from '@/components/OAuthPauseSummary.vue'
 import { compactPause, pauseTitle } from '@/utils/oauthPause'
 import {
@@ -55,8 +56,9 @@ const wires = computed(() => [...new Set(props.group.items.map((s) => s.outbound
 const rate = computed(() => [...new Set(props.group.items.map(sourceRate).filter(Boolean))].join(' / '))
 const restrictions = computed(() => sourceRestrictions(props.group.items))
 const ready = computed(() => props.group.items.some(sourceReady))
-const pause = computed(() => compactPause(restrictions.value))
-const pauseTooltip = computed(() => pauseTitle(restrictions.value, Date.now(), props.model.identity.type))
+const now = useNow()
+const pause = computed(() => compactPause(restrictions.value, now.value))
+const pauseTooltip = computed(() => pauseTitle(restrictions.value, now.value, props.model.identity.type))
 const reason = computed(() => {
   if (restrictions.value.length) {
     if (!props.group.sourceEnabled) return '本来源已停用这个模型'

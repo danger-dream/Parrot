@@ -11,9 +11,12 @@ import { compact, integer } from '@/utils/format'
 import type { OutcomeItem } from '@/utils/outcomes'
 import { ov } from './data'
 import { promptOf } from './metrics'
+import { useNow } from '@/composables/useNow'
 import { channelRestrictions, compactPause, pauseTitle } from '@/utils/oauthPause'
 
 defineProps<{ ready: boolean }>()
+
+const now = useNow()
 
 type Status = NonNullable<typeof catalog.status>['channels'][number]
 type Failure = NonNullable<OutcomeItem['failures']>[number]
@@ -45,8 +48,8 @@ function problemOf(c: Status, failures: Failure[], tone: string): { label: strin
   const oauth = c.type === 'oauth' || c.id.startsWith('oauth:')
   if (oauth) {
     const restrictions = channelRestrictions(c)
-    const status = compactPause(restrictions)
-    if (status) return { label: `${status.reason} · ${status.timing}`, tone: status.tone === 'red' ? 'r' : status.tone === 'orange' ? 'o' : 'muted', title: pauseTitle(restrictions) }
+    const status = compactPause(restrictions, now.value)
+    if (status) return { label: `${status.reason} · ${status.timing}`, tone: status.tone === 'red' ? 'r' : status.tone === 'orange' ? 'o' : 'muted', title: pauseTitle(restrictions, now.value) }
   }
   const cool = c.cooldowns || []
   if (!oauth && cool.length) {

@@ -40,14 +40,32 @@ watch([() => props.revision, () => props.tick], () => load())
 
 const usable = (c: ResetCard) => !c.status || c.status === 'available'
 const tone = (s: string | null | undefined) => (s === 'available' ? 'green' : s === 'redeeming' ? 'orange' : 'neutral')
-const chosen = computed(() => data.value?.cards.find((c) => c.creditId === selected.value) || null)
+const usableCards = computed(() => (data.value?.cards || []).filter(usable))
+const chosen = computed(() => usableCards.value.find((c) => c.creditId === selected.value) || null)
 const count = computed(() => {
   const d = data.value
   if (!d) return null
-  return d.availableCount ?? d.cards.filter(usable).length
+  if (d.availableCount !== null && d.availableCount !== undefined) return d.availableCount
+  return d.cards.length || d.fetchedAt ? usableCards.value.length : null
+})
+const hasUsableCard = computed(() => {
+  const d = data.value
+  if (!d) return false
+  if (usableCards.value.length > 0) return true
+  return typeof d.availableCount === 'number' && d.availableCount > 0
+})
+const footerHint = computed(() => {
+  const d = data.value
+  if (!d) return ''
+  if (!hasUsableCard.value) {
+    return count.value === null ? '尚未获取到重置卡，请先点右上角「实时查询」' : '当前没有可用的重置卡'
+  }
+  if (chosen.value) return '将使用选中的卡'
+  return usableCards.value.length ? '未选择时由 OpenAI 使用默认卡' : '未返回单卡明细，将由 OpenAI 使用默认卡'
 })
 
 function reset(): void {
+  if (!hasUsableCard.value) return
   const c = chosen.value
   emit('reset', c ? c.creditId : null, c ? `${resetCardType(c.resetType)}（${c.expiresAt ? `${dateTime(c.expiresAt)} 过期` : c.creditId}）` : '由 OpenAI 自动选择的默认卡')
 }
@@ -85,12 +103,12 @@ function reset(): void {
         </ul>
         <p class="faint small">
           {{ data.source === 'live' ? '实时数据' : '缓存数据' }}<template v-if="data.fetchedAt"> · 更新于 {{ relative(data.fetchedAt) }}</template>
-          <template v-if="!data.cards.length"> · 上游没有返回卡片明细</template>
+          <template v-if="!data.cards.length"> · {{ count === 0 ? '当前无可用重置卡' : '上游没有返回卡片明细' }}</template>
         </p>
       </template>
       <template v-if="data" #footer>
-        <span class="faint small hint">{{ chosen ? '将使用选中的卡' : data.cards.length ? '未选择时由 OpenAI 使用默认卡' : '将由 OpenAI 使用默认卡' }}</span>
-        <Btn size="sm" variant="danger" :loading="resetting" @click="reset"><RotateCcw /> 使用重置卡…</Btn>
+        <span class="faint small hint">{{ footerHint }}</span>
+        <Btn size="sm" variant="danger" :disabled="!hasUsableCard || live" :loading="resetting" @click="reset"><RotateCcw /> 使用重置卡…</Btn>
       </template>
     </SubBlock>
   </Teleport>

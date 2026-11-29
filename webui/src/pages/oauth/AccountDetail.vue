@@ -734,16 +734,27 @@ function onPanelChanged(): void {
   margin-top: 2px;
 }
 .banner.red {
-  background: color-mix(in srgb, var(--red) 12%, transparent);
-  color: var(--red);
+  background: color-mix(in srgb, var(--red) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--red) 22%, transparent);
+  color: var(--text-red);
 }
-.banner.neutral { background: var(--fill-3); color: var(--text-2); }
+.banner.neutral {
+  background: var(--fill-3);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+}
 .banner.restriction { align-items: flex-start; flex-wrap: wrap; }
 .restriction-text { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; }
-.restriction-text p { color: var(--text-2); }
+.restriction-text strong { font-weight: 620; }
+.restriction-text p {
+  margin-top: 2px;
+  color: color-mix(in srgb, var(--text) 78%, transparent);
+  font-variant-numeric: tabular-nums;
+}
 .banner.orange {
-  background: color-mix(in srgb, var(--orange) 12%, transparent);
-  color: var(--orange);
+  background: color-mix(in srgb, var(--orange) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--orange) 22%, transparent);
+  color: var(--text-orange);
 }
 .rerrs {
   list-style: none;
