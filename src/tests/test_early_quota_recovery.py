@@ -184,7 +184,6 @@ async def test_claude_monitor_respects_configured_interval_before_reset_and_reco
 async def test_claude_due_reset_window_still_checks_at_sixty_seconds(claude_env, monkeypatch):
     e = claude_env
     quota_error(e)
-    base_ts = 1_800_000_000.0
     reset_iso = "2027-01-15T08:00:30Z"
     reset_ts = om._parse_iso(reset_iso).timestamp()
     state_db.quota_save(e.key, {
@@ -217,7 +216,6 @@ async def test_claude_due_reset_window_still_checks_at_sixty_seconds(claude_env,
     # 60s after last attempt and past reset_ts (reset_due=True): checks promptly without waiting 600s
     assert await om.refresh_due_quota_windows_once(now_s=reset_ts + 2.0) == {e.entry["email"]: "still_over_quota"}
     assert len(calls) == 1
-    assert base_ts > 0
 
 
 @pytest.mark.asyncio

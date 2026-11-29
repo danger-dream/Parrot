@@ -27,7 +27,7 @@ async function load(refresh = false): Promise<void> {
     data.value = (await api.get<ResetCredits>(accountPath(props.accountId, '/openai/reset-credits'), { refresh: refresh || undefined })).data
     error.value = ''
     if (refresh) toast('已从 OpenAI 实时查询重置卡', 'success')
-    if (selected.value && !data.value.cards.some((c) => c.creditId === selected.value)) selected.value = ''
+    if (selected.value && !data.value.cards.some((c) => c.creditId === selected.value && usable(c))) selected.value = ''
   } catch (err) {
     if (refresh) errorToast(err)
     else error.value = errorLine(err)
@@ -51,6 +51,7 @@ const count = computed(() => {
 const hasUsableCard = computed(() => {
   const d = data.value
   if (!d) return false
+  if (typeof d.availableCount === 'number' && d.availableCount <= 0) return false
   if (usableCards.value.length > 0) return true
   return typeof d.availableCount === 'number' && d.availableCount > 0
 })

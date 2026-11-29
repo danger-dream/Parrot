@@ -460,11 +460,27 @@ def quota_save(account_key:str,data:dict[str,Any],*,email:str|None=None,expected
         updates={k:data.get(k) for k in cols}
         if target.startswith(("openai:", "claude:")):
             # A partial active read is not evidence that an omitted window
-            # recovered. Keep its last known value/deadline for recovery checks.
-            # raw_data stays the unmerged fresh response for quota windows, while
-            # Claude's opt-in reset blocks (never returned by plain /usage) are kept.
+            # recovered. Keep its last known value/deadline for recovery checks,
+            # unless a full OpenAI WHAM response omits a retired/zero-use window.
+            incoming_raw = None
+            if target.startswith("openai:") and isinstance(updates.get("raw_data"), str):
+                try:
+                    parsed_raw = json.loads(updates["raw_data"])
+                    incoming_raw = parsed_raw if isinstance(parsed_raw, dict) else None
+                except (TypeError, ValueError):
+                    incoming_raw = None
+            if incoming_raw is not None:
+                from .oauth.openai import is_stale_omitted_openai_window
             for window in ("five_hour", "seven_day", "thirty_day", "sonnet", "opus", "fable"):
                 if updates.get(f"{window}_util") is None:
+                    if (
+                        incoming_raw is not None
+                        and window in ("five_hour", "seven_day", "thirty_day")
+                        and is_stale_omitted_openai_window(row, window, raw=incoming_raw, now_s=active_at / 1000.0)
+                    ):
+                        updates[f"{window}_util"] = None
+                        updates[f"{window}_reset"] = None
+                        continue
                     updates.pop(f"{window}_util", None)
                     updates.pop(f"{window}_reset", None)
         if target.startswith("claude:"):

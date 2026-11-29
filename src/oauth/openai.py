@@ -1378,6 +1378,66 @@ def _is_empty_zero_minute_window(minutes: int | None, used: float | None) -> boo
     return minutes is not None and minutes <= 0 and (used is None or used <= 0)
 
 
+def _parse_iso_ts(value: Any) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    from datetime import datetime, timezone
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def _wham_payload_has_windows(raw: dict | None) -> bool:
+    if not isinstance(raw, dict):
+        return False
+    openai = raw.get("openai")
+    if not isinstance(openai, dict) or openai.get("source") != "wham_usage":
+        return False
+    limits = openai.get("rate_limits")
+    return isinstance(limits, list) and len(limits) > 0
+
+
+def _wham_omits_window(raw: dict, window: str) -> bool:
+    block = (raw.get("openai") or {}).get("thirty_day") if window == "thirty_day" else raw.get(window)
+    return not (isinstance(block, dict) and _coerce_float(block.get("utilization")) is not None)
+
+
+def is_stale_omitted_openai_window(
+    row: dict | None,
+    window: str,
+    *,
+    raw: dict | None = None,
+    now_s: float | None = None,
+) -> bool:
+    """Return True when a cached OpenAI window is absent from the latest full WHAM
+    response and can safely be dropped without weakening active quota protection."""
+    if not isinstance(row, dict) or window not in ("five_hour", "seven_day", "thirty_day"):
+        return False
+    if raw is None:
+        raw_text = row.get("raw_data")
+        if isinstance(raw_text, str) and raw_text:
+            try:
+                parsed = json.loads(raw_text)
+                raw = parsed if isinstance(parsed, dict) else None
+            except (TypeError, ValueError):
+                raw = None
+    if not _wham_payload_has_windows(raw) or not _wham_omits_window(raw, window):
+        return False
+    util = _coerce_float(row.get(f"{window}_util"))
+    if util is None:
+        return False
+    if util <= 0:
+        return True
+    reset_ts = _parse_iso_ts(row.get(f"{window}_reset"))
+    if reset_ts is not None:
+        return reset_ts <= (time.time() if now_s is None else float(now_s))
+    return False
+
+
 def is_bogus_zero_min_openai_5h(row: dict | None) -> bool:
     """Return True when a persisted ``five_hour_util == 0`` row came from a 0-minute placeholder header."""
     if not isinstance(row, dict):

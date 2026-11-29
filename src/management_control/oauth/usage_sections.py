@@ -85,16 +85,19 @@ def raw_usage(row: dict | None) -> dict:
 
 
 def _windows(provider: str, row: dict, backend) -> dict | None:
-    from src.oauth.openai import is_bogus_zero_min_openai_5h
+    from src.oauth.openai import is_bogus_zero_min_openai_5h, is_stale_omitted_openai_window
+    raw = raw_usage(row) if provider == "openai" else None
     items = []
-    for label, used_key, reset_key in (
-        ("5 小时", "five_hour_util", "five_hour_reset"),
-        ("7 天", "seven_day_util", "seven_day_reset"),
-        ("30 天", "thirty_day_util", "thirty_day_reset"),
-        ("Sonnet 7 天", "sonnet_util", "sonnet_reset"),
-        ("Opus 7 天", "opus_util", "opus_reset"),
+    for window, label, used_key, reset_key in (
+        ("five_hour", "5 小时", "five_hour_util", "five_hour_reset"),
+        ("seven_day", "7 天", "seven_day_util", "seven_day_reset"),
+        ("thirty_day", "30 天", "thirty_day_util", "thirty_day_reset"),
+        ("sonnet", "Sonnet 7 天", "sonnet_util", "sonnet_reset"),
+        ("opus", "Opus 7 天", "opus_util", "opus_reset"),
     ):
         if provider == "openai" and used_key == "five_hour_util" and is_bogus_zero_min_openai_5h(row):
+            continue
+        if provider == "openai" and is_stale_omitted_openai_window(row, window, raw=raw):
             continue
         if _num(row.get(used_key)) is not None:
             items.append(item(label, used_percent=row.get(used_key), resets_at=row.get(reset_key)))

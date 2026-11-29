@@ -108,7 +108,7 @@ function queryMeta(program: ClaudeProgram): { time: string; warning: string } {
   const fetched = pick(q, 'fetchedAt')
   const retry = pick(q, 'retryAt')
   const warnParts: string[] = []
-  if (retry) warnParts.push(`查询限流，冷却至 ${when(retry)}（到期不保证上游已解除）`)
+  if (retry) warnParts.push(`查询限流，${countdownClock(retry)}可重试（到期不保证上游已解除）`)
   if (pick(q, 'state') === 'error') warnParts.push('本次查询失败，以下为上次缓存数据')
   return {
     time: fetched ? `更新于 ${when(fetched)}` : '',
@@ -207,11 +207,11 @@ function grantTone(kind: CedarGrantKind): 'purple' | 'teal' | 'blue' | 'neutral'
 }
 function grantReasonCode(g: Rec): string | null {
   if (pick(g, 'paused')) return 'paused'
-  const now = Date.now()
+  const current = now.value
   const end = stampMs(pick(g, 'endsAt'))
-  if (end !== null && end <= now) return 'expired'
+  if (end !== null && end <= current) return 'expired'
   const start = stampMs(pick(g, 'startsAt'))
-  if (start !== null && start > now) return 'not_started'
+  if (start !== null && start > current) return 'not_started'
   const left = pick(g, 'resetsLeft')
   if (typeof left !== 'number' || !Number.isInteger(left) || left <= 0) return 'already_used'
   const rawBlocking = pick<unknown[]>(g, 'blocking')
@@ -255,9 +255,9 @@ const showCedarSectionReason = computed(() => {
   const reason = plans.cedar_ember?.reason
   if (!plans.cedar_ember || plans.cedar_ember.available || !reason || reason === USED) return false
   if (!grants.value.length) return false
-  // Avoid repeating the same reason already explained on every card above.
+  // Avoid repeating a card-level reason when every card above already explains why it is unavailable.
   const cardCodes = grants.value.map(grantReasonCode)
-  if (cardCodes.every((c) => c === reason)) return false
+  if (cardCodes.every(Boolean) && cardCodes.includes(reason)) return false
   return true
 })
 
@@ -274,7 +274,7 @@ const cedarBlockExecutable = computed<boolean>(() => {
   if (state === 'error' || state === 'cached') return false
   if (!cedar.value || pick(cedar.value, 'eligible') !== true) return false
   const cd = stampMs(pick(cedar.value, 'cooldownUntil'))
-  return !(cd !== null && cd > Date.now())
+  return !(cd !== null && cd > now.value)
 })
 function isSelectedGrant(g: Rec): boolean {
   return Boolean(plans.cedar_ember?.available && plans.cedar_ember.grantId && String(pick(g, 'id')) === plans.cedar_ember.grantId)

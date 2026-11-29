@@ -352,21 +352,25 @@ class OAuthControl(
         cooldowns = list(self.backend.cooldown_entries())
         summary = self._with_cards([self._summary(account)], context, blocking=True, cooldowns=cooldowns)[0]
         row = self.backend.quota_load(account_id) or {}
-        from src.oauth.openai import is_bogus_zero_min_openai_5h
+        from src.oauth.openai import is_bogus_zero_min_openai_5h, is_stale_omitted_openai_window
         windows = []
-        for name, used_key, reset_key in (
-            ("fiveHour", "five_hour_util", "five_hour_reset"),
-            ("sevenDay", "seven_day_util", "seven_day_reset"),
-            ("thirtyDay", "thirty_day_util", "thirty_day_reset"),
+        for window, name, used_key, reset_key in (
+            ("five_hour", "fiveHour", "five_hour_util", "five_hour_reset"),
+            ("seven_day", "sevenDay", "seven_day_util", "seven_day_reset"),
+            ("thirty_day", "thirtyDay", "thirty_day_util", "thirty_day_reset"),
         ):
-            used = None if (summary.provider.value == "openai" and name == "fiveHour" and is_bogus_zero_min_openai_5h(row)) else row.get(used_key)
+            omit = summary.provider.value == "openai" and (
+                (name == "fiveHour" and is_bogus_zero_min_openai_5h(row))
+                or is_stale_omitted_openai_window(row, window)
+            )
+            used = None if omit else row.get(used_key)
             used_float = float(used) if isinstance(used, (int, float)) else None
             windows.append(
                 OAuthUsageWindow(
                     name=name,
                     used_percent=used_float,
                     remaining_percent=max(0.0, 100.0 - used_float) if used_float is not None else None,
-                    resets_at=utc_datetime(row.get(reset_key)),
+                    resets_at=None if omit else utc_datetime(row.get(reset_key)),
                 )
             )
         # Match Telegram's BJT accounting month, even while UTC is in the previous month.
