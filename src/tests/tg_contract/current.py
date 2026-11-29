@@ -56,6 +56,7 @@ SYSTEM_ADDITION_CASE_IDS = BODY_RETENTION_ADDITION_CASE_IDS + WEBUI_ADDITION_CAS
 RELEASE_03613_MENU_OVERRIDE_IDS = {
     'system.jsonl': ('TG-SYS-03.003-cch',),
     'channels_apikey.jsonl': ('TG-CH-04.edit-fields-success',),
+    'oauth.jsonl': ('TG-OA-SET-01.settings_toggles',),
 }
 
 

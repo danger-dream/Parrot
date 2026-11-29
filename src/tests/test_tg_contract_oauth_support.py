@@ -31,7 +31,7 @@ from src.telegram import menu_cache, states, ui
 from src.telegram.menus import oauth_account_models_menu as oam
 from src.telegram.menus import oauth_menu as om
 from src.tests.tg_contract import TraceCapture, assert_strict_equal, load_jsonl
-from src.tests.tg_contract.current import load_current_additions
+from src.tests.tg_contract.current import apply_release_03613_menu_overrides, load_current_additions
 
 # v0.31.13 remains the immutable historical recording.  Current model-center
 # deltas live in a sparse overlay so unaffected payload/state assertions still
@@ -320,9 +320,10 @@ def _current_cases():
     archived = load_jsonl(SEGMENT)
     overrides = load_jsonl(CURRENT_OVERRIDES) if CURRENT_OVERRIDES.exists() else []
     archived_ids = {case["caseId"] for case in archived}
-    override_map = {case["caseId"]: case for case in overrides}
-    if len(override_map) != len(overrides):
+    if len({case["caseId"] for case in overrides}) != len(overrides):
         raise AssertionError("duplicate OAuth contract override caseId")
+    overrides = apply_release_03613_menu_overrides(SEGMENT, overrides)
+    override_map = {case["caseId"]: case for case in overrides}
     unknown = set(override_map) - archived_ids
     if unknown:
         raise AssertionError(f"unknown OAuth contract overrides: {sorted(unknown)}")

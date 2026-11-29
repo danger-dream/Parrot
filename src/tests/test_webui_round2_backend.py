@@ -23,14 +23,16 @@ ROUTERS = Path(__file__).resolve().parents[1] / "management_api" / "routers"
 
 
 # ── item 0: nothing slow runs on the event loop ─────────────────────────────
-# Async routes may only touch controls through ``run_in_threadpool`` (or the
-# upstream wrapper passed to it). The listed exceptions only enqueue an
-# in-memory Operation on the running loop (their worker runs elsewhere).
+# Async routes offload synchronous controls or await a verified async owner.
+# Enqueue-only routes create an in-memory Operation whose worker runs elsewhere.
 _ASYNC_ENQUEUE_ONLY = {
     ("channels.py", "discover_channel_models"), ("channels.py", "probe_channel_draft"),
     ("channels.py", "probe_existing_channel"), ("channels.py", "refresh_channel_provider_usage"),
 }
 _CONTROL_NAMES = {"control", "controls", "runtime"}
+_ASYNC_OFFLOAD_CONTROLS = {
+    ("oauth_antigravity.py", "execute", "execute_antigravity_reset_async"),
+}
 
 
 def _owner(node: ast.AST) -> str | None:
@@ -52,12 +54,39 @@ def test_item0_async_routes_never_call_controls_on_the_event_loop():
             for node in ast.walk(fn):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "run_in_threadpool":
                     offloaded.update(id(arg) for arg in ast.walk(node))
+                if isinstance(node, ast.Await) and isinstance(node.value, ast.Call):
+                    target = node.value.func
+                    if (isinstance(target, ast.Attribute) and _owner(target) == "control"
+                            and (path.name, fn.name, target.attr) in _ASYNC_OFFLOAD_CONTROLS):
+                        offloaded.update((id(node.value), id(target)))
             for node in ast.walk(fn):
                 if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                         and _owner(node.func) in _CONTROL_NAMES and id(node) not in offloaded
                         and id(node.func) not in offloaded):
                     violations.append((path.name, fn.name, node.lineno))
     assert violations == []
+
+
+@pytest.mark.parametrize("route, endpoint, method", sorted(_ASYNC_OFFLOAD_CONTROLS))
+async def test_item0_async_control_owner_runs_sync_work_off_loop(route, endpoint, method):
+    from src.management_control.oauth import OAuthControl
+
+    loop_thread = threading.get_ident()
+    calls = []
+    context = object()
+
+    def execute(actual_context, account_id, token):
+        calls.append((actual_context, account_id, token, threading.get_ident()))
+        return {"status": "succeeded"}
+
+    control = SimpleNamespace(execute_antigravity_reset=execute)
+    owner = getattr(OAuthControl, method)
+    assert asyncio.iscoroutinefunction(owner)
+    result = await owner(control, context, "fixture-account", "fixture-token")
+    assert result == {"status": "succeeded"}
+    assert len(calls) == 1
+    assert calls[0][:3] == (context, "fixture-account", "fixture-token")
+    assert calls[0][3] != loop_thread
 
 
 def test_item0_session_dependency_and_sync_routes_run_in_threadpool():
