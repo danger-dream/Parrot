@@ -118,7 +118,7 @@ async def test_global_sync_saves_directory_and_preserves_selection_on_failure(ac
             disabledModels=["fast-model"], label="保留备注")))
     key = om.get_account_key(om.list_accounts()[0])
     monkeypatch.setattr(common, "request", lambda *a, **k: catalog_data())
-    result = await om._discover_account_models_once(key, timeout_s=10)
+    result = await om.refresh_account_models(key, timeout_s=10)
     assert result["action"] == "updated", result
     saved = copy.deepcopy(om.get_account(key))
     assert saved["models"] == ["default-model", "fast-model"]
@@ -128,7 +128,7 @@ async def test_global_sync_saves_directory_and_preserves_selection_on_failure(ac
     assert saved["disabledModels"] == ["fast-model"] and saved["label"] == "保留备注"
     assert saved["last_model_sync"] and not saved["last_model_sync_error"]
     monkeypatch.setattr(common, "request", lambda *a, **k: {"productFeatures": {}})
-    result = await om._discover_account_models_once(key, timeout_s=10)
+    result = await om.refresh_account_models(key, timeout_s=10)
     assert result["action"] == "error", result
     current = om.get_account(key)
     for field in ("models", "disabledModels", "account_model_catalog", "last_model_sync", "label", "access_token", "refresh_token"):

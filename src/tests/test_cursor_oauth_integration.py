@@ -767,7 +767,8 @@ def test_cursor_web_profile_uses_synthesized_workos_cookie(monkeypatch):
     }
 
 
-def test_cursor_model_refresh_updates_real_profile_without_changing_subject(monkeypatch):
+@pytest.mark.parametrize("entry_point", ["sync", "compat_async"])
+def test_cursor_model_refresh_updates_real_profile_without_changing_subject(monkeypatch, entry_point):
     _install_account()
     monkeypatch.setattr(cursor_provider, "fetch_model_catalog_sync", lambda _token: _catalog())
     monkeypatch.setattr(cursor_provider, "fetch_profile_sync", lambda *_args, **_kwargs: {
@@ -778,10 +779,17 @@ def test_cursor_model_refresh_updates_real_profile_without_changing_subject(monk
         "email_verified": True,
     })
 
-    result = oauth_manager.refresh_cursor_models_sync(
-        "cursor:cursor-user-1", force=True, min_interval_seconds=0,
-    )
+    if entry_point == "compat_async":
+        monkeypatch.setattr(oauth_manager, "mock_mode_enabled", lambda: False)
+        result = asyncio.run(oauth_manager.refresh_cursor_models(
+            "cursor:cursor-user-1", force=True, min_interval_seconds=0,
+        ))
+    else:
+        result = oauth_manager.refresh_cursor_models_sync(
+            "cursor:cursor-user-1", force=True, min_interval_seconds=0,
+        )
     account = oauth_manager.get_account("cursor:cursor-user-1")
+    assert result["action"] == "updated", result
     assert result["profile_updated"] is True
     assert account["subject"] == "cursor-user-1"
     assert account["email"] == "real-cursor@example.com"

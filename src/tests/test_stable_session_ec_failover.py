@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import os as _ap_os
 import sys as _ap_sys
@@ -360,11 +361,14 @@ async def test_old_api_failure_falls_back_without_ec_and_rebinds(
         client_key="client-soft", bound_channel_key=owner.key,
     )
     original = _responses_body()
+    original_snapshot = copy.deepcopy(original)
     attempts = []
 
     async def _try_channel(ch, _model, attempt_body, *_args, **_kwargs):
         attempts.append((ch.key, attempt_body))
         if ch is owner:
+            # Simulate attempt-local metadata added while dispatching the owner.
+            attempt_body["_fixture_attempt_metadata"] = ch.key
             return m["runtime"].AttemptResult(
                 outcome="http_auth_error" if first_status == 403 else "http_error",
                 http_status=first_status,
@@ -382,17 +386,20 @@ async def test_old_api_failure_falls_back_without_ec_and_rebinds(
         start_monotonic=time.monotonic(),
     )
     assert response.status_code == 200
-    assert attempts[0][1] is original
-    assert attempts[0][1]["input"][0]["encrypted_content"] == "opaque-owner-only-ec"
-    fallback_body = attempts[1][1]
+    assert [key for key, _ in attempts] == [owner.key, oauth.key]
+    owner_body, fallback_body = (body for _, body in attempts)
+    assert owner_body is not original
+    assert {key: value for key, value in owner_body.items() if not key.startswith("_")} == original_snapshot
+    assert owner_body["input"][0]["encrypted_content"] == "opaque-owner-only-ec"
     assert fallback_body is not original
+    assert "_fixture_attempt_metadata" not in fallback_body
     assert "encrypted_content" not in fallback_body["input"][0]
     assert fallback_body["input"][0]["summary"][0]["text"] == "portable summary"
     assert fallback_body["input"][0]["content"][0]["text"] == "portable content"
     assert [item["type"] for item in fallback_body["input"]] == [
         "reasoning", "message", "function_call", "function_call_output", "message",
     ]
-    assert original["input"][0]["encrypted_content"] == "opaque-owner-only-ec"
+    assert original == original_snapshot
     assert affinity.get(stable_fp)["channel_key"] == oauth.key
 
 

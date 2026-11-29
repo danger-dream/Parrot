@@ -744,7 +744,11 @@ def _anthropic_response(text="anthropic ok"):
     )
 
 
-async def test_anthropic_native_official_fields_passthrough_fake_upstream(m):
+@pytest.mark.parametrize("container", [
+    pytest.param({"skills": [{"type": "anthropic", "skill_id": "pdf"}]}, id="new-container"),
+    pytest.param("container_1", id="unobserved-container"),
+])
+async def test_anthropic_native_official_fields_passthrough_fake_upstream(m, container):
     _setup(m)
     router = MockRouter()
     captured: dict[str, object] = {}
@@ -772,7 +776,7 @@ async def test_anthropic_native_official_fields_passthrough_fake_upstream(m):
         "max_tokens": 32,
         "messages": [{"role": "user", "content": "ping"}],
         "service_tier": "auto",
-        "container": "container_1",
+        "container": copy.deepcopy(container),
         "mcp_servers": [{"type": "url", "url": "https://mcp.example/sse", "name": "docs"}],
         "openai_only_hint": {"drop": True},
     }
@@ -780,11 +784,21 @@ async def test_anthropic_native_official_fields_passthrough_fake_upstream(m):
     await mc.aclose()
 
     assert route.candidates[0][0].protocol == "anthropic"
-    assert resp.status_code == 200
+    if isinstance(container, str):
+        # Unlike new container configuration, an opaque ID needs a known upstream owner.
+        assert resp.status_code == 400, resp.body
+        assert json.loads(resp.body)["error"] == {
+            "type": "invalid_request_error",
+            "message": "Claude continuation history is unavailable and its upstream account cannot be identified",
+        }
+        assert router.requests == []
+        return
+
+    assert resp.status_code == 200, resp.body
     payload = captured["payload"]
     assert payload["model"] == "claude-real"
     assert payload["service_tier"] == "auto"
-    assert payload["container"] == "container_1"
+    assert payload["container"] == container
     assert payload["mcp_servers"] == [{"type": "url", "url": "https://mcp.example/sse", "name": "docs"}]
     assert "openai_only_hint" not in payload
     assert json.loads(resp.body)["content"] == [{"type": "text", "text": "native anthropic pong"}]

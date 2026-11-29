@@ -1,6 +1,10 @@
 """Transport-neutral permissions, audit and single confirmation for AG resets."""
 from datetime import datetime
 
+import anyio
+
+from src.async_owned import await_owned
+
 from src.management_auth import Capability
 from src.management_control.errors import ManagementError, ManagementErrorCode as Code
 
@@ -34,6 +38,9 @@ class AntigravityControlMixin:
             result.update(planToken=token, expiresAt=min(plan.expires_at, datetime.fromisoformat(payload["reset"]["expireTime"])))
         self._audit(context, "oauth.antigravity-reset.plan", account_id, "succeeded" if payload else "unavailable")
         return result
+
+    async def execute_antigravity_reset_async(self, context, account_id: str, token: str) -> dict:
+        return await await_owned(anyio.to_thread.run_sync(self.execute_antigravity_reset, context, account_id, token))
 
     def execute_antigravity_reset(self, context, account_id: str, token: str) -> dict:
         self._require(context, Capability.DESTRUCTIVE)

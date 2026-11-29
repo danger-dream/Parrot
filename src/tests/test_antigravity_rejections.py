@@ -112,7 +112,11 @@ async def test_text_request_boundary_and_account_failover(m, monkeypatch, reason
     from src import failover, scheduler, cooldown
     from src.protocols.runtime import AttemptResult
     om = m["oauth_manager"]
-    keys = [_add_ag_account(om, email=f"rejection{i}@fake.invalid", project=f"r{i}", models=["argon"]) for i in range(2)]
+    # A model pause outlives config fixture resets; each scenario starts with
+    # independent account IDs, and does not bypass the real admission gate.
+    scenario = f"{reason or 'status-only'}-{status}-{http_status}".lower()
+    keys = [_add_ag_account(om, email=f"rejection-{scenario}-{i}@fake.invalid",
+                            project=f"r{i}", models=["argon"]) for i in range(2)]
     channels = [m["AntigravityOAuthChannel"](om.get_account(key)) for key in keys]
     get = m["config"].get
     _patch_failover_runtime(monkeypatch, failover)
@@ -135,7 +139,7 @@ async def test_text_request_boundary_and_account_failover(m, monkeypatch, reason
     monkeypatch.setattr(failover, "_try_channel", attempt)
     route = scheduler.ScheduleResult([(ch, "argon") for ch in channels], None, False)
     response = await failover.run_failover(route, {"model": "argon"}, "reject", "key", "ip", False, time.time(), ingress_protocol="responses")
-    assert len(calls) == (1 if stop else 2)
+    assert calls == [ch.key for ch in (channels[:1] if stop else channels)]
     assert response.status_code == (http_status if stop else 200)
     assert all(om.get_account(key)["enabled"] for key in keys)
     if not stop:

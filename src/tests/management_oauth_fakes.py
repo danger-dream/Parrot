@@ -564,14 +564,14 @@ class InMemoryOAuthBackend(OAuthBackend):
     def claude_build_login_url(self, challenge, state):
         return "https://claude.example.test/authorize?" + urlencode({"state": state})
 
-    def claude_exchange_code(self, code, verifier, state):
+    def claude_exchange_code(self, code, verifier, state, *, account_key=""):
         return {
             "access_token": "claude-access-secret",
             "refresh_token": "claude-refresh-secret",
             "expires_in": 3600,
         }
 
-    async def claude_fetch_profile(self, access_token):
+    async def claude_fetch_profile(self, access_token, *, account_key=""):
         return {"account": {"email": "claude-flow@example.test"}}
 
     def claude_extract_plan(self, profile):

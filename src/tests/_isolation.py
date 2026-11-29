@@ -78,10 +78,11 @@ def isolate() -> str:
     if mod is not None:
         mod.CONFIG_PATH = cfg_path
 
-    # state.db / log_db 通过"config 的 stateDbPath / logDir 取相对路径 + BASE_DIR 组合"决定位置。
-    # 为了让它们也落在 tmpdir，我们把 stateDbPath/logDir 写成绝对路径放进初始 config。
-    # 但 config 还没初始化；先写一份最小 config.json 过去，让 config.get() 读到。
-    write_minimal_config(cfg_path)
+    # Bootstrap/conftest normally created this worker's config before collection.
+    # A helper's first lazy import may run after fixtures have saved accounts.
+    # Only initialize a missing config; never reset an active test's config here.
+    if not Path(cfg_path).is_file():
+        write_minimal_config(cfg_path)
 
     _ISOLATED = True
     print(f"[tests] isolated to {tmp}")

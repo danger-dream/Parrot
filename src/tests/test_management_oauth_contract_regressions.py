@@ -133,7 +133,12 @@ def test_public_times_are_rfc3339_utc_and_permanent_cooldown_is_explicit(tmp_pat
             data["lastModelSync"],
             data["usageWindows"][0]["resetsAt"],
         ]
-        assert all(value.endswith("Z") for value in values)
+        assert values == [
+            "2027-01-15T08:00:00Z",
+            "2027-01-15T00:00:00Z",
+            "2027-01-15T08:00:00Z",
+            "2027-01-15T09:00:00Z",
+        ]
         runtime_error = data["runtimeErrors"][0]
         assert runtime_error == {
             "modelId": "gpt-beta",
@@ -147,6 +152,23 @@ def test_public_times_are_rfc3339_utc_and_permanent_cooldown_is_explicit(tmp_pat
             "ruleId": None,
             "ruleName": None,
             "category": None,
+            "restriction": {
+                "scope": "model",
+                "kind": "frozen",
+                "action": "manual_clear",
+                "modelId": "gpt-beta",
+                "reasonCode": None,
+                "poolId": None,
+                "modelCount": None,
+                "windows": [],
+                "purpose": None,
+                "ruleId": None,
+                "ruleName": None,
+                "ruleCategory": None,
+                "upstreamResetAt": None,
+                "localRetryAt": None,
+                "timingVaries": None,
+            },
         }
         models = request(client, "GET", f"/oauth/accounts/{ACCOUNT_ID}/models", None, headers)
         permanent = next(item for item in models.json()["data"]["items"] if item["modelId"] == "gpt-beta")

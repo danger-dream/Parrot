@@ -197,12 +197,14 @@ def test_runtime_apis_hide_free_form_cooldown_error_and_keep_diagnostics(tmp_pat
         assert channel["cooldowns"][0] == {
             "model": "model-one", "errorCount": 2, "state": "active",
             "until": "2030-03-17T17:46:40Z", "quota": False, "message": None,
+            "restriction": None,
         }
         assert channel["problemReasons"] == ["active"]
         cooldown = cooldown_payload["data"][0]
         assert cooldown["errorCount"] == 2
         assert cooldown["state"] == "active"
         assert cooldown["message"] is None
+        assert cooldown["restriction"] is None
 
         runtime_revision = runtime_payload["data"]["revision"]
         cooldown_item_revision = cooldown["revision"]

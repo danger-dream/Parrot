@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -142,8 +144,12 @@ def _complete_claude(control, flow):
                                        CompleteOAuthLoginCommand(code="provider-code", state=state))
 
 
-def test_item9_relogin_supported_for_browser_providers():
+def test_item9_relogin_supported_for_browser_providers(monkeypatch):
     control, backend = build_control()
+    exchange = Mock(wraps=backend.claude_exchange_code)
+    profile = AsyncMock(wraps=backend.claude_fetch_profile)
+    monkeypatch.setattr(backend, "claude_exchange_code", exchange)
+    monkeypatch.setattr(backend, "claude_fetch_profile", profile)
     target = "claude:claude-flow@example.test"
     backend.accounts.append({"_id": target, "provider": "claude", "type": "claude",
                              "email": "claude-flow@example.test", "access_token": "old", "refresh_token": "old",
@@ -154,11 +160,16 @@ def test_item9_relogin_supported_for_browser_providers():
     result = _complete_claude(control, flow)
     assert result.account_id == target and len(backend.accounts) == before
     assert backend.get_account(target)["access_token"] != "old"
-    # A different identity can never overwrite the account being re-logged-in.
-    mismatch = control.start_login_flow(_ctx(), OAuthProvider.CLAUDE, relogin_account_id="claude:invalid@example.test")
+    assert exchange.call_args.kwargs == profile.await_args.kwargs == {"account_key": target}
+    # The fake profile still returns claude-flow, regardless of the account route.
+    unchanged = deepcopy(backend.accounts)
+    mismatch_target = "claude:invalid@example.test"
+    mismatch = control.start_login_flow(_ctx(), OAuthProvider.CLAUDE, relogin_account_id=mismatch_target)
     with pytest.raises(ManagementError) as conflict:
         _complete_claude(control, mismatch)
     assert conflict.value.code is ManagementErrorCode.IDENTITY_CONFLICT
+    assert exchange.call_args.kwargs == profile.await_args.kwargs == {"account_key": mismatch_target}
+    assert backend.accounts == unchanged
     with pytest.raises(ManagementError) as healthy:  # relogin only for auth-failed accounts
         control.start_login_flow(_ctx(), OAuthProvider.OPENAI, relogin_account_id=OPENAI_ID)
     assert healthy.value.code is ManagementErrorCode.INVALID_OPERATION_STATE

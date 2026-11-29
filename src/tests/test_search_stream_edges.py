@@ -229,7 +229,9 @@ async def test_incomplete_keeps_partial_output_id_details_and_cumulative_usage(m
     assert "".join(part["text"] for item in final["output"] for part in item.get("content", [])) == "beforeFound Python docs"
 
 
-async def test_anthropic_invalid_streamed_json_is_not_executed(monkeypatch):
+@pytest.mark.parametrize("invalid_json", ["[", '{"query":'])
+@pytest.mark.parametrize("index_offset", [0, 5])
+async def test_anthropic_invalid_streamed_json_is_not_executed(monkeypatch, invalid_json, index_offset):
     body = request("anthropic", hosted=True)
     name = next(iter(policy.compile_request(body, "anthropic")[1].values())).name
     invoked = []
@@ -243,7 +245,9 @@ async def test_anthropic_invalid_streamed_json_is_not_executed(monkeypatch):
         async def source():
             for event, data in events(obj, "anthropic"):
                 if (data.get("delta") or {}).get("type") == "input_json_delta":
-                    data["delta"]["partial_json"] = "["
+                    data["delta"]["partial_json"] = invalid_json
+                if "index" in data:
+                    data["index"] += index_offset
                 yield encode(event, data)
         return StreamingResponse(source())
     _, frames = await collect(policy.stream(body, "anthropic", invoke))

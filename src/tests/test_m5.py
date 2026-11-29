@@ -545,7 +545,8 @@ async def test_quota_monitor_resumes_after_reset(m):
     cfg.update(_setup)
 
     orig_fetch = m["oauth_manager"].fetch_usage
-    async def fake_fetch(email):
+    async def fake_fetch(email, *, fresh=False):
+        assert fresh is True
         return _fake_usage(50)   # 低利用率
     m["oauth_manager"].fetch_usage = fake_fetch
     try:

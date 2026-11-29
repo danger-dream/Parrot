@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from src import cache_display, config, model_pricing, probe
 from src.anthropic import rate_limit_headers as headers
+from src.channel.base import UpstreamRequest
 from src.protocols.usage import select_openai_chat_usage, select_openai_responses_usage
 from src.upstream import ResponsesSSEUsageTracker
 
@@ -167,7 +167,7 @@ def fake_probe(monkeypatch):
 
         async def build_upstream_request(self, body, model, **kwargs):
             assert body["stream"] is False
-            return SimpleNamespace(url="https://fixture.invalid/completion", headers={}, body=json.dumps(body).encode())
+            return UpstreamRequest(url="https://fixture.invalid/completion", headers={}, body=json.dumps(body).encode())
 
     class FakeClient:
         async def __aenter__(self): return self

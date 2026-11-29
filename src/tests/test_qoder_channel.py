@@ -216,6 +216,7 @@ async def test_a_real_model_sync_persists_what_every_request_sends(env, monkeypa
     config.update(lambda c: (c.setdefault("oauth", {}).update(mockMode=False),
         c["oauthAccounts"][0].update(models=[], account_model_catalog={}, disabledModels=["mmodel"], label="保留备注")))
     key = ch.account_key
+    expected_state_key = om.account_state_key(om.get_account(key))
     seen = []
 
     def fetch(account, *, account_key="", timeout=15.0):
@@ -223,7 +224,7 @@ async def test_a_real_model_sync_persists_what_every_request_sends(env, monkeypa
         return catalog.records_from_listing(LISTING)
 
     monkeypatch.setattr(qoder_pkg, "fetch_models_sync", fetch)
-    result = await om._discover_account_models_once(key, timeout_s=10)
+    result = await om._discover_account_models_once(key, timeout_s=10, expected_state_key=expected_state_key)
     assert result["action"] == "updated", result
     assert seen == [("fixture-job", key)]
     saved = om.get_account(key)

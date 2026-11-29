@@ -102,7 +102,7 @@ async def cli(env, monkeypatch):
     assert poll.account_preview["workbuddy_client_profile"] == PROFILE
     assert om.get_account(poll.account_id)["models"] == []
     assert om.get_account(ide_key) == old
-    assert (await om._discover_account_models_once(poll.account_id, timeout_s=10))["action"] == "updated"
+    assert (await om.refresh_account_models(poll.account_id, timeout_s=10))["action"] == "updated"
     saved = om.get_account(poll.account_id)
     assert saved["models"] == ["glm-fixture"]
     record = om.account_model_records(saved)[0]

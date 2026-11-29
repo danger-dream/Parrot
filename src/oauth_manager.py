@@ -6772,10 +6772,12 @@ async def refresh_cursor_models(
 ) -> dict:
     """Compatibility entry point using the same lifecycle-bound network worker."""
     try:
-        account_key = _resolve_existing_account_key_or_raise(account_key)
-        if not force:
+        with account_generation_guard(None):
+            account_key = _resolve_existing_account_key_or_raise(account_key)
             account = get_account(account_key)
-            last = _parse_iso((account or {}).get("last_model_sync"))
+            expected_state_key = account_state_key(account)
+        if not force:
+            last = _parse_iso(account.get("last_model_sync"))
             interval = min_interval_seconds
             if interval is None:
                 cfg = config.get().get("cursorOAuth") or {}
@@ -6784,7 +6786,9 @@ async def refresh_cursor_models(
                 age = (datetime.now(timezone.utc) - last.astimezone(timezone.utc)).total_seconds()
                 if age < max(0, int(interval)):
                     return {"action": "skipped_fresh", "account_key": account_key, "age_seconds": int(age)}
-        return await _discover_account_models_once(account_key, timeout_s=timeout_s)
+        return await _discover_account_models_once(
+            account_key, timeout_s=timeout_s, expected_state_key=expected_state_key,
+        )
     except Exception as exc:
         error = _safe_discovery_error(exc)
         return {"action": "error", "account_key": account_key, "error": error}

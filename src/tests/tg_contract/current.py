@@ -52,6 +52,21 @@ UPLOAD_NOTICE_OVERRIDE_CASE_IDS = ('TG-SYS-04.001-notifications',)
 # error.rule.matched (2026-11-20): the notification menu gained one event row.
 ERROR_RULES_OVERRIDE_CASE_IDS = ('TG-SYS-04.001-notifications',)
 SYSTEM_ADDITION_CASE_IDS = BODY_RETENTION_ADDITION_CASE_IDS + WEBUI_ADDITION_CASE_IDS
+# v0.36.13: CCH explains native re-signing; channel protocol selection lists Gemini.
+RELEASE_03613_MENU_OVERRIDE_IDS = {
+    'system.jsonl': ('TG-SYS-03.003-cch',),
+    'channels_apikey.jsonl': ('TG-CH-04.edit-fields-success',),
+}
+
+
+def apply_release_03613_menu_overrides(segment: Path, overrides: list[dict]) -> list[dict]:
+    expected_ids = RELEASE_03613_MENU_OVERRIDE_IDS.get(segment.name)
+    if expected_ids is None:
+        return overrides
+    cases = load_jsonl(segment.parents[2] / 'release-0.36.13/overrides' / segment.name)
+    if tuple(case['caseId'] for case in cases) != expected_ids:
+        raise AssertionError('unexpected v0.36.13 menu overlay scope')
+    return [case for case in overrides if case['caseId'] not in expected_ids] + cases
 
 
 def _load_system_additions(segment: Path, existing: list[dict]) -> list[dict]:
@@ -141,6 +156,7 @@ def load_current_jsonl(segment: str | Path) -> list[dict]:
             raise AssertionError('unexpected error-rules overlay scope')
         replaced = set(ERROR_RULES_OVERRIDE_CASE_IDS)
         overrides = [c for c in overrides if c['caseId'] not in replaced] + rules_cases
+    overrides = apply_release_03613_menu_overrides(segment, overrides)
     by_id = {case['caseId']: case for case in overrides}
     archived_ids = {case['caseId'] for case in archived}
     if len(by_id) != len(overrides):

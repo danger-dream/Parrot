@@ -1,7 +1,4 @@
-"""Catalog filtering, stable selection, source labels and chat details.
-
-The model_center_menu facade owns the one control binding and session state.
-"""
+"""Catalog filtering, stable selection, source labels and chat details."""
 from __future__ import annotations
 
 import math

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from importlib import metadata
+import json
 import os
 from pathlib import Path
 import socket
@@ -160,6 +161,55 @@ def test_snapshots_are_explicitly_isolated():
         path = Path(minimal_config()[name])
         assert path.is_absolute()
         path.relative_to(root)
+
+
+@pytest.mark.parametrize("mode", ["existing", "missing", "unbootstrapped", "escaped"])
+def test_first_isolate_config_lifecycle(tmp_path, monkeypatch, mode):
+    from src import config
+    from src.tests import _isolation
+
+    root = tmp_path / "isolated"
+    data = root / "data"
+    data.mkdir(parents=True)
+    config_path = data / "config.json"
+    for name, value in {
+        "PARROT_TEST_ROOT": root,
+        "ANTHROPIC_PROXY_DATA_DIR": data,
+        "ANTHROPIC_PROXY_CONFIG": config_path,
+        "PARROT_TEST_STATE_PATH": data / "state.db",
+        "PARROT_TEST_LOG_DIR": data / "logs",
+        "PARROT_TEST_IMAGE_PATH": data / "image_logs.db",
+    }.items():
+        monkeypatch.setenv(name, str(value))
+    monkeypatch.setattr(config, "CONFIG_PATH", str(config_path))
+    monkeypatch.setattr(_isolation, "_ISOLATED", False)
+    monkeypatch.setattr(_isolation, "_TMP_DIR", None)
+
+    if mode in {"unbootstrapped", "escaped"}:
+        if mode == "unbootstrapped":
+            monkeypatch.delenv("PARROT_TEST_ISOLATED")
+            message = "test isolation must be installed"
+        else:
+            monkeypatch.setenv("ANTHROPIC_PROXY_DATA_DIR", str(tmp_path / "outside"))
+            message = "isolated data dir escaped root"
+        with pytest.raises(RuntimeError, match=message):
+            _isolation.isolate()
+        assert not config_path.exists()
+        assert not _isolation._ISOLATED
+        return
+
+    expected = _isolation.minimal_config()
+    if mode == "existing":
+        expected["oauthAccounts"] = [
+            {"provider": "xai", "email": "fixture@xai.invalid", "generationId": "fixture-generation"},
+        ]
+        original = json.dumps(expected).encode("utf-8") + b"\n"
+        config_path.write_bytes(original)
+    assert _isolation.isolate() == str(data)
+    assert json.loads(config_path.read_bytes()) == expected
+    assert expected["oauth"]["mockMode"] is True
+    if mode == "existing":
+        assert config_path.read_bytes() == original
 
 
 @pytest.mark.parametrize("name", ["config.json", "state.db", "durable-state.json",

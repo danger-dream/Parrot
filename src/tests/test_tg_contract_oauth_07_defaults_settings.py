@@ -132,7 +132,9 @@ def _run_oa07(case, monkeypatch):
             oam.handle_callback(42, 100, "cb-open", f"oam:bulk:{short}:1:1:all")
             oam.handle_callback(42, 100, "cb-cancel", f"oam:bcancel:{short}:1:1:all")
         elif op == "oam_sync":
-            async def refresh(key): env.events.append(["refresh_models", key]); return {"action": "updated", "models": 14}
+            async def refresh(key, *, expected_state_key=None):
+                env.events.append(["refresh_models", key])
+                return {"action": "updated", "models": 14}
             monkeypatch.setattr(oauth_manager, "refresh_account_models", refresh)
             monkeypatch.setattr(oam.menu_cache, "begin_view", lambda *a: 7)
             monkeypatch.setattr(oam.menu_cache, "is_current_view", lambda *a: True)

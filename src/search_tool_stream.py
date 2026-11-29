@@ -323,7 +323,7 @@ class Round:
         self.pending = {}
         self.terminal = False
         self.stop = {}
-        self.raw_inputs = {}
+        self.anthropic_blocks = {}
         self.call_indices = {}
         self.uncertain = set()
         self.deferred_indices = set()
@@ -478,6 +478,19 @@ class Round:
             await self.chat_feed(data)
             return
         if build:
+            if self.protocol == "anthropic" and event == "content_block_stop" and not data.get("incomplete"):
+                entry = self.builder.state.open
+                if entry is not None:
+                    block = copy.deepcopy(entry["block"])
+                    raw = entry["input_json"]
+                    if raw:
+                        try:
+                            block["input"] = json.loads(raw)
+                        except ValueError:
+                            block["input"] = raw
+                    # Search must return invalid_input for a closed malformed call;
+                    # affinity's builder deliberately excludes it from safe history.
+                    self.anthropic_blocks[data.get("index", 0)] = block
             self.builder.feed(web._sse(event, {**data, "type": event}))
         if self.protocol == "responses":
             if event in ("response.created", "response.in_progress"):
@@ -557,9 +570,6 @@ class Round:
                 self.terminal = True
             elif event.startswith("content_block_"):
                 index = data.get("index", 0)
-                delta = data.get("delta") or {}
-                if delta.get("type") == "input_json_delta":
-                    self.raw_inputs[index] = self.raw_inputs.get(index, "") + (delta.get("partial_json") or "")
                 if event == "content_block_start":
                     item = data.get("content_block") or {}
                     if item.get("type") == "tool_use" and (p.owned(item) or self.duplicate_call(index, item)):
@@ -632,15 +642,10 @@ class Round:
             await p.start(obj)
             items = obj.get("output") or []
         else:
-            obj = {**self.metadata, **self.builder.get_assistant(), **self.stop, "usage": self.usage}
-            items = obj.get("content") or []
-            for index, raw in self.raw_inputs.items():
-                if index < len(items):
-                    try:
-                        items[index]["input"] = json.loads(raw)
-                    except ValueError:
-                        items[index]["input"] = raw
-        for index, item in enumerate(items):
+            items = [self.anthropic_blocks[index] for index in sorted(self.anthropic_blocks)]
+            obj = {**self.metadata, "role": "assistant", "content": items, **self.stop, "usage": self.usage}
+        indexed_items = sorted(self.anthropic_blocks.items()) if self.protocol == "anthropic" else enumerate(items)
+        for index, item in indexed_items:
             if index in self.hidden:
                 continue
             if item.get("type") in ("function_call", "tool_use") and p.owned(item):

@@ -29,6 +29,7 @@ from src.openai.channel.api_channel import OpenAIApiChannel
 from src.telegram import menu_cache, states, ui
 from src.telegram.menus import apikey_menu, channel_menu, channel_wizard
 from src.tests.tg_contract import load_jsonl
+from src.tests.tg_contract.current import apply_release_03613_menu_overrides
 
 
 # Keep the v0.31.13 recording immutable; current approved model-center deltas
@@ -58,6 +59,7 @@ def current_cases() -> list[dict[str, Any]]:
         if tuple(case["caseId"] for case in webui) != WEBUI_OVERRIDE_CASE_IDS:
             raise AssertionError("unexpected webui channel overlay scope")
         overrides = [case for case in overrides if case["caseId"] not in WEBUI_OVERRIDE_CASE_IDS] + webui
+    overrides = apply_release_03613_menu_overrides(SEGMENT, overrides)
     archived_ids = {case["caseId"] for case in archived}
     override_map = {case["caseId"]: case for case in overrides}
     if len(override_map) != len(overrides):

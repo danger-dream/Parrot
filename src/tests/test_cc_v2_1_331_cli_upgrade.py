@@ -174,7 +174,8 @@ async def test_legacy_sdk_cli_downstream_keeps_identity_with_matching_header():
     assert "cc_version=2.1.321.1ed;" in wire_billing
     assert "cc_entrypoint=sdk-cli;" in wire_billing
     assert "cc_turn_origin=sdk;" in wire_billing
-    assert "cc_prompt_index=1; cc_turn_index=1;" in wire_billing
+    # The first local SDK-origin input counts as a turn, not a human prompt.
+    assert "cc_prompt_index=0; cc_turn_index=1;" in wire_billing
     assert cc._billing_prompt_id(wire) == req.headers['x-claude-code-prompt-id'] != pid
     assert wire["system"][1]["text"] == cc.CLAUDE_SDK_IDENTITY_TEXT
     assert wire["system"][2]["cache_control"] == {"type": "ephemeral", "scope": "global"}

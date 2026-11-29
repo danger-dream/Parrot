@@ -6,7 +6,6 @@ from typing import Annotated
 from fastapi import APIRouter, Body, Depends, Path, Request, Response
 from starlette.concurrency import run_in_threadpool
 
-from src.async_owned import await_owned
 from src.management_auth import Capability
 from src.management_control import ManagementContext, ManagementErrorCode as Code
 from src.management_control.oauth import OAuthControl
@@ -63,6 +62,5 @@ async def plan(accountId: AccountId, body: Annotated[AntigravityPlanRequest, Bod
                                  Code.INVALID_OPERATION_STATE, Code.UPSTREAM_ERROR, Code.UPSTREAM_TIMEOUT))
 async def execute(accountId: AccountId, body: Annotated[AntigravityExecuteRequest, Body()], request: Request,
                   context: DestructiveContext, control: Control) -> DataEnvelope[AntigravityActionData]:
-    value = await await_owned(run_in_threadpool(control.execute_antigravity_reset, context, accountId,
-                                                 body.planToken.get_secret_value()))
+    value = await control.execute_antigravity_reset_async(context, accountId, body.planToken.get_secret_value())
     return DataEnvelope(data=AntigravityActionData(**value), meta=meta(request))

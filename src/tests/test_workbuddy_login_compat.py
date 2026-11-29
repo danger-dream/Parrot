@@ -343,7 +343,7 @@ async def test_model_sync_failure_preserves_last_good_catalog_and_selection(acco
         common.WorkBuddyError("request", status=500 if failure == "server500" else 503)]
     request = Mock(side_effect=replies)
     monkeypatch.setattr(common, "request", request)
-    result = await om._discover_account_models_once(account, timeout_s=10)
+    result = await om.refresh_account_models(account, timeout_s=10)
     assert result["action"] == "error", result
     saved = om.get_account(account)
     assert saved["models"] == saved["disabledModels"] == ["last-good"]

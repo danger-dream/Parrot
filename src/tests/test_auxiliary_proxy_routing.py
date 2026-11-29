@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import copy
-from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from src import network, oauth_manager, probe, search_service as search
+from src.channel.base import UpstreamRequest
 from src.management_control.channels.models import ChannelProtocol, DraftProbeCommand
 from src.management_control.channels.service import ChannelControl
 from src.oauth.zhipu import project_tokens
@@ -60,7 +60,7 @@ def draft_probe(routing_env, monkeypatch):
 
         async def build(body, model, **kwargs):
             assert body["model"] == model == "fixture-model"
-            return SimpleNamespace(url="https://fixture.invalid/v1/chat/completions", headers={}, body=b"{}")
+            return UpstreamRequest(url="https://fixture.invalid/v1/chat/completions", headers={}, body=b"{}")
 
         monkeypatch.setattr(ch, "build_upstream_request", build)
         ok, _elapsed, reason = await probe.probe_channel_model(ch, "fixture-model", timeout_s=1)

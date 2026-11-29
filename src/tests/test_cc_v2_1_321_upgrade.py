@@ -141,10 +141,10 @@ async def test_concurrent_retry_identity_history_indices_and_diagnostics():
         wire = decoded(req)
         assert req.headers['x-claude-code-prompt-id'] == cc._billing_prompt_id(wire)
         counters.append(tuple(map(int, re.findall(r'cc_(?:prompt|turn)_index=(\d+);', cc._generated_billing_block(wire)['text']))))
-    assert counters[0] == counters[3] and counters[4] == (1, 1)
-    assert counters[0][0] == counters[1][0]
-    assert {counters[0][0], counters[2][0]} == {1, 2}
-    assert {turn for _, turn in counters[:3]} == {1, 2, 3}
+    # A retry and a tool iteration both reuse the same input indices.
+    assert counters[0] == counters[1] == counters[3]
+    assert counters[4] == (1, 1)
+    assert {counters[0], counters[2]} == {(1, 1), (2, 2)}
     assert 'diagnostics' not in decoded(reqs[1])
     assert 'diagnostics' not in decoded(reqs[2])
     assert decoded(reqs[4])["diagnostics"]["previous_message_id"] is None
@@ -293,11 +293,11 @@ async def test_channel_mixed_tool_continuation_cache_hints_and_second_prompt(aut
     requests = [await ch.build_upstream_request(body, model) for body in bodies]
     ids = [req.headers["x-claude-code-prompt-id"] for req in requests]
     assert ids[0] == ids[1] and ids[2] != ids[1]
-    for turn, (req, prompt_index) in enumerate(zip(requests, [1, 1, 2]), 1):
+    for req, (prompt_index, turn_index) in zip(requests, [(1, 1), (1, 1), (2, 2)], strict=True):
         wire = decoded(req)
         assert cc._billing_prompt_id(wire) == req.headers["x-claude-code-prompt-id"]
         billing = cc._generated_billing_block(wire)['text']
-        assert f"cc_turn_index={turn};" in billing
+        assert f"cc_turn_index={turn_index};" in billing
         assert f"cc_prompt_index={prompt_index};" in billing
     assert bodies == before
 

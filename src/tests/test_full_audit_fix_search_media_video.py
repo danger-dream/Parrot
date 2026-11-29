@@ -103,8 +103,10 @@ async def test_video_late_attempt_health_does_not_change_replacement(monkeypatch
         await asyncio.wait_for(entered.wait(), 2)
         fresh = replace_account(old)
         cooldown.record_error(fresh.state_key, 'grok-imagine-video', 'new generation grace error')
-        before = copy.deepcopy(cooldown._entries)
-        assert before and not cooldown.is_blocked(fresh.state_key, 'grok-imagine-video')
+        # Preserve each opaque revision token while snapshotting the flat rows.
+        before = {key: dict(state) for key, state in cooldown._entries.items()}
+        assert before[(fresh.key, 'grok-imagine-video')]['error_count'] == 1
+        assert not cooldown.is_blocked(fresh.state_key, 'grok-imagine-video')
         release.set()
         response = await asyncio.wait_for(task, 2)
         expected = (502 if poll else 503) if status == 'headers_fail' else status

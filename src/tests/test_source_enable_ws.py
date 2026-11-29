@@ -81,6 +81,7 @@ async def test_codex_sse_continuation_uses_same_source_checks(ws_runtime, monkey
     queued = [(None, next_body, None), None]
     sent = []
     async def turn(websocket, **kwargs):
+        assert kwargs['quota_trial'] is None
         sent.append(kwargs['body'])
         if revoke:
             model_state.set_global_enabled_in_config(cfg, [revoke], False)
@@ -96,6 +97,6 @@ async def test_codex_sse_continuation_uses_same_source_checks(ws_runtime, monkey
         request_id='source-sse', retry_count_so_far=0, affinity_hit=0, api_key_name='ws-key',
         client_ip='127.0.0.1', fp_query=None, client_key=None, retry_attempt_id=None,
         attempt_start_monotonic=mono, turn_capacity=SimpleNamespace(
-            release=capacity, acquire_api_key=capacity, acquire_channel=capacity))
+            release=capacity, acquire_api_key=capacity, acquire_channel=capacity, quota_trial=None))
     assert len(sent) == (1 if revoke else 2)
     assert bool(ws.sent_texts) == bool(revoke)

@@ -62,6 +62,9 @@ def test_source_failed_dependency_install_restores_checkout(monkeypatch, tmp_pat
 
 @pytest.mark.parametrize("cli", [True, False])
 def test_docker_backup_requires_successful_tag(monkeypatch, tmp_path, cli):
+    state = {}
+    monkeypatch.setattr(updater, "load_state", lambda: dict(state))
+    monkeypatch.setattr(updater, "save_state", lambda **fields: state.update(fields))
     monkeypatch.setattr(updater, "_cfg", lambda: {"image": "test:latest"})
     monkeypatch.setattr(updater, "_backup_root", lambda: str(tmp_path))
     monkeypatch.setattr(updater, "_docker_current_image_digest", lambda: "sha256:old")

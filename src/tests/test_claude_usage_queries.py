@@ -1,6 +1,7 @@
 """Isolated production-path Claude usage coordination and reset safety."""
 import asyncio
 import copy
+import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -125,7 +126,6 @@ def test_partial_success_never_erases_other_program(env, monkeypatch):
     monkeypatch.setattr(cr.network, 'get_sync', lambda *a, **kw: response(429))
     second = env.control.refresh_claude_reset_status(env.ctx, env.key, 'juniper_tide')
     assert second['claude_reset_queries']['juniper_tide']['state'] == 'error'
-    import json
     raw = json.loads(state_db.quota_load(env.key)['raw_data'])
     assert raw['cedar_ember'] == first['cedar_ember']
     assert 'juniper_tide' not in raw
@@ -146,20 +146,44 @@ def test_bounded_fallback():
     assert q.retry_delay('0', 0, 0) == 0
 
 
-def test_inflight_replacement_and_token_rotation_cannot_publish(env, monkeypatch):
-    for replace in (False, True):
-        q._accounts.clear()
-        def get(url, **kw):
-            if replace:
+@pytest.mark.parametrize('race', ['replacement', 'rotation', 'rotation_then_error'])
+def test_inflight_replacement_and_token_rotation_cannot_publish(env, monkeypatch, race):
+    expected = om.account_state_key(om.get_account(env.key))
+    stale = {'cedar_ember': {**env.usage['cedar_ember'], 'eligible': False}}
+    calls = []
+
+    def get(url, **kw):
+        calls.append(kw['headers']['Authorization'])
+        if len(calls) == 1:
+            assert calls[0] == 'Bearer fake-at'
+            if race == 'replacement':
                 om.delete_account(env.key)
                 om.add_account(env.entry)
             else:
-                assert om._save_token_fields(env.key, {"access_token": "rotated"})
-            return response(200, copy.deepcopy(env.usage))
-        monkeypatch.setattr(cr.network, 'get_sync', get)
-        with pytest.raises(ValueError, match='stale_'):
+                assert om._save_token_fields(env.key, {'access_token': 'rotated'})
+            return response(200, stale)
+        assert calls == ['Bearer fake-at', 'Bearer rotated']
+        assert state_db.quota_load(env.key) is None  # No publication from the old request.
+        return response(503) if race == 'rotation_then_error' else response(200, env.usage)
+
+    monkeypatch.setattr(cr.network, 'get_sync', get)
+    if race == 'replacement':
+        with pytest.raises(ValueError, match='^stale_generation$'):
             asyncio.run(cr.status(env.key))
-        assert not env.posts
+        assert calls == ['Bearer fake-at']
+        assert om.account_state_key(om.get_account(env.key)) != expected
+        assert state_db.quota_load(env.key) is None
+    else:
+        result = asyncio.run(cr.status(env.key))
+        assert calls == ['Bearer fake-at', 'Bearer rotated']
+        assert result['generation'] == expected == om.account_state_key(om.get_account(env.key))
+        raw = json.loads(state_db.quota_load(env.key)['raw_data'])
+        if race == 'rotation_then_error':
+            assert result['claude_reset_queries']['cedar_ember']['http_status'] == 503
+            assert 'cedar_ember' not in result and 'cedar_ember' not in raw
+        else:
+            assert result['cedar_ember'] == raw['cedar_ember'] == env.usage['cedar_ember']
+    assert not env.posts
 
 
 def test_status_401_once_then_success_and_second_401_stops(env, monkeypatch):
