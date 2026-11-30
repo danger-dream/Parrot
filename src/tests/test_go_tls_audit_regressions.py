@@ -10,9 +10,6 @@ import time
 from types import SimpleNamespace
 import zlib
 
-import h2.config
-import h2.connection
-import h2.events
 import httpx
 import pytest
 
@@ -33,44 +30,50 @@ async def local_server(tls_files, *, early=False, stall_upload=False, body=b"ok"
 
     async def accept(reader, writer):
         state["active"].add(asyncio.current_task())
-        h = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=False))
-        outgoing = {}
-
-        def reply(sid):
-            h.send_headers(sid, [(b":status", b"413" if early else b"200"), *headers])
-            outgoing[sid] = 0
-
         try:
-            h.initiate_connection()
-            writer.write(h.data_to_send())
-            await writer.drain()
-            while data := await reader.read(65536):
-                for event in h.receive_data(data):
-                    if isinstance(event, h2.events.RequestReceived):
-                        state["headers"].append(event.headers)
-                        if early:
-                            reply(event.stream_id)
-                    elif isinstance(event, h2.events.DataReceived):
-                        state["body"].extend(event.data)
-                        if not early and not stall_upload:
-                            h.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
-                    elif isinstance(event, h2.events.StreamEnded) and not early and not stall_upload:
-                        reply(event.stream_id)
-                for sid, pos in list(outgoing.items()):
-                    while pos < len(body):
-                        n = min(h.local_flow_control_window(sid), h.max_outbound_frame_size, len(body) - pos)
-                        if n <= 0:
-                            break
-                        h.send_data(sid, body[pos:pos+n], end_stream=pos+n == len(body))
-                        pos += n
-                    outgoing[sid] = pos
-                    if pos == len(body):
-                        if not body:
-                            h.end_stream(sid)
-                        del outgoing[sid]
-                writer.write(h.data_to_send())
+            while True:
+                try:
+                    raw_head = await reader.readuntil(b"\r\n\r\n")
+                except (asyncio.IncompleteReadError, ConnectionError, asyncio.CancelledError):
+                    break
+                lines = raw_head[:-4].split(b"\r\n")
+                if not lines:
+                    break
+                parsed_headers = []
+                cl = 0
+                for line in lines[1:]:
+                    if b":" in line:
+                        k, v = line.split(b":", 1)
+                        k = k.strip().lower()
+                        v = v.strip()
+                        parsed_headers.append((k, v))
+                        if k == b"content-length":
+                            cl = int(v)
+                state["headers"].append(parsed_headers)
+                if early:
+                    hdr_block = b"HTTP/1.1 413 Payload Too Large\r\n"
+                    for k, v in headers:
+                        hdr_block += k + b": " + v + b"\r\n"
+                    hdr_block += f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    writer.write(hdr_block + body)
+                    await writer.drain()
+                    break
+                if stall_upload:
+                    await asyncio.sleep(5)
+                    break
+                if cl > 0:
+                    data = await reader.readexactly(cl)
+                    state["body"].extend(data)
+                hdr_block = b"HTTP/1.1 200 OK\r\n"
+                has_cl = any(k.lower() == b"content-length" for k, _ in headers)
+                for k, v in headers:
+                    hdr_block += k + b": " + v + b"\r\n"
+                if not has_cl:
+                    hdr_block += f"Content-Length: {len(body)}\r\n".encode("ascii")
+                hdr_block += b"\r\n"
+                writer.write(hdr_block + body)
                 await writer.drain()
-        except (ConnectionError, asyncio.CancelledError):
+        except (ConnectionError, asyncio.CancelledError, asyncio.IncompleteReadError):
             pass
         finally:
             writer.close()

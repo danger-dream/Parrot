@@ -22,6 +22,7 @@ import httpcore
 import httpx
 import socksio
 
+from .. import tcp_keepalive
 from ..async_owned import await_owned
 from .ss2022 import (
     SSError,
@@ -271,6 +272,7 @@ class DirectConnector(Connector):
             transport = httpx.AsyncHTTPTransport(http2=http2)
         else:
             transport = httpx.AsyncHTTPTransport(limits=limits, http2=http2)
+        tcp_keepalive.install(transport)
         if byte_counter is not None:
             transport = CountingAsyncTransport(transport, self._counting_callback(byte_counter))
         return httpx.AsyncClient(transport=transport, trust_env=False, **kw)
@@ -377,6 +379,7 @@ class SOCKS5Connector(Connector):
             transport = httpx.AsyncHTTPTransport(proxy=proxy, http2=http2)
         else:
             transport = httpx.AsyncHTTPTransport(proxy=proxy, limits=limits, http2=http2)
+        tcp_keepalive.install(transport)
         if byte_counter is not None:
             transport = CountingAsyncTransport(transport, self._counting_callback(byte_counter))
         return httpx.AsyncClient(transport=transport, trust_env=False, **kw)

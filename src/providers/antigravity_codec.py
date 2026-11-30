@@ -964,6 +964,8 @@ def wrap_cloud_code(
             if not gen:
                 request.pop("generationConfig", None)
 
+    if isinstance(request.get("systemInstruction"), dict) and not request["systemInstruction"].get("role"):
+        request["systemInstruction"] = {"role": "user", **request["systemInstruction"]}
     _sanitize_request_schemas(request, model=model)
     _sanitize_thought_signatures(request)
     _sanitize_function_responses(request)
@@ -1847,7 +1849,7 @@ class GeminiStreamToResponses:
             self.local_error_code = error["code"]
         if self.request_identity is not None:
             from ..antigravity.request_context import complete_response
-            complete_response(self.request_identity, response)
+            complete_response(self.request_identity, response, request_body=self.request_body)
         ctx = self.local_store_context
         if ctx is None:
             return

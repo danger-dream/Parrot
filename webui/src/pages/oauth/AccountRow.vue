@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { ChevronRight, GripVertical, RefreshCw } from '@lucide/vue'
-import { compact, dateTime, pctValue, usd } from '@/utils/format'
+import { compact, dateTime, dayLabel, pctValue, usd } from '@/utils/format'
 import ProviderIcon from '@/components/ProviderIcon.vue'
 import OAuthPauseSummary from '@/components/OAuthPauseSummary.vue'
 import OutcomeStrip from '@/components/ui/OutcomeStrip.vue'
@@ -102,6 +102,8 @@ function tone(left: number | null): string {
 
     <div class="c-use">
       <dl v-if="stats && stats.total" class="use">
+        <dt>统计自</dt>
+        <dd :title="`${period!.label}，自 ${dateTime(period!.since)} 起`">{{ dayLabel(period!.since) }} 起</dd>
         <dt>Token</dt>
         <dd title="读入（含缓存）/ 写出">↑{{ compact(promptTokens(stats)) }} ↓{{ compact(stats.outputTokens) }}</dd>
         <dt>缓存占比</dt>

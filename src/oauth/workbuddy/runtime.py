@@ -192,7 +192,7 @@ def _evaluate_credits_locked(account_key: str, account: dict, usage: dict, *, fr
         if reason == "quota":
             result["action"] = "still_over_quota"
         else:
-            decision = oauth_manager.set_disabled_by_quota(account_key, None)
+            decision = oauth_manager.set_disabled_by_quota(account_key, credits.get("cycle_end"))
             result["action"] = "disabled" if (decision or {}).get("state") == "disabled" else "disable_failed"
         return result
     if reason == "quota":

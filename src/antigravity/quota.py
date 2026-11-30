@@ -54,6 +54,32 @@ def is_quota_pause_marker(state: dict | None) -> bool:
     return _marker(state).get("code") in {CATALOG_PAUSE, REQUEST_PAUSE}
 
 
+def is_validation_pause_marker(state: dict | None) -> bool:
+    if not isinstance(state, dict):
+        return False
+    marker = _marker(state)
+    return (
+        marker.get("code") == "antigravity_request_rejection"
+        and marker.get("classification") == "validation_required"
+    )
+
+
+def is_account_validation_blocked(account_key: str) -> bool:
+    """Return True when this account is paused at ACCOUNT_SCOPE for VALIDATION_REQUIRED."""
+    if not account_key:
+        return False
+    from .. import channel_state, cooldown
+
+    resolved = channel_state.resolve(f"oauth:{account_key}")
+    state = cooldown.get_exact_state(resolved, cooldown.ACCOUNT_SCOPE)
+    if not is_validation_pause_marker(state):
+        return False
+    until = state.get("cooldown_until")
+    if until == -1:
+        return True
+    return isinstance(until, (int, float)) and int(until) > int(time.time() * 1000)
+
+
 def clear_quota_pauses_for_credits(account_key: str) -> int:
     """Clear only exact-model quota pauses (never manual freezes or non-quota errors)."""
     from .. import channel_state, cooldown
@@ -236,14 +262,26 @@ def apply_request_429(
                 # the upstream body or credentials here.
                 print(f"[antigravity] quota disable failed: {type(exc).__name__}")
             return False
+        if signal["classification"] == "validation_required":
+            # Account-level risk challenge: freeze the entire account until manual
+            # verification/unfreeze so other models and background polling never
+            # keep hammering a challenged account.
+            message = json.dumps({"error": {
+                "code": "antigravity_request_rejection",
+                "classification": "validation_required",
+                "baseUrl": base,
+                "diagnostic": signal["diagnostic"],
+            }}, separators=(",", ":"))
+            cooldown.record_error(channel_key, cooldown.ACCOUNT_SCOPE, message, cooldown_until=-1)
+            return False
         delay = signal.get("retry_after")
         if delay is None:
             delay = parse_google_duration(retry_after)
         if delay is None or not 0 < delay <= MAX_RESET_SECONDS:
             windows = [int(w) for w in (config.get().get("errorWindows") or [1, 3, 5, 10, 15, 0]) if int(w) > 0]
-            if signal["classification"] in {"quota_exhausted", "validation_required"}:
-                # Quota exhaustion or validation challenge without an explicit
-                # reset keeps the maximum finite window; never permanent.
+            if signal["classification"] == "quota_exhausted":
+                # Quota exhaustion without an explicit reset keeps the maximum
+                # finite window; never permanent.
                 delay = min(MAX_RESET_SECONDS, max(windows, default=15) * 60)
             else:
                 # Transient/RPM 429s from Cloud Code often omit retryDelay;

@@ -46,7 +46,8 @@ def test_round_and_retry_have_separate_counters(monkeypatch):
     assert first.epoch_ms == 1000 and retry.epoch_ms == 2000
     for identity in (first, retry, following):
         labels = identity.labels()
-        assert len(labels) == 9 and all(isinstance(value, str) for value in labels.values())
+        assert len(labels) == 10 and all(isinstance(value, str) for value in labels.values())
+        assert labels["trajectory_source"] == "CORTEX_TRAJECTORY_SOURCE_INTERACTIVE_CASCADE"
         assert labels["cascade_id"] == labels["root_cascade_id"] == identity.cascade
         assert int(labels["last_step_index"]) == identity.step - 1
         assert identity.request_id == f"agent/{identity.cascade}/{identity.epoch_ms}/{identity.trajectory}/{identity.step}"

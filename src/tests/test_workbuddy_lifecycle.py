@@ -171,6 +171,17 @@ def test_credits_disable_only_trustworthy_zero_and_recover_from_fresh_positive(a
     assert om.evaluate_and_toggle_by_usage(account, observation(account, 10), fresh=True)["action"] == "resumed"
 
 
+def test_enterprise_credit_pause_records_cycle_reset_for_reset_timer(account):
+    entry = auth.normalize_credential({"realm": "cn", "uid": "fixture-" + uuid.uuid4().hex,
+        "enterprise_id": "fixture-team", "access_token": "fixture-at", "refresh_token": "fixture-rt"})
+    om.add_account(entry)
+    key = om.get_account_key(entry)
+    reset = "2030-01-01T00:00:00Z"
+    usage = observation(key, credits={"scope": "enterprise", "reliable": True, "remaining": 0, "cycle_end": reset})
+    assert om.evaluate_and_toggle_by_usage(key, usage, fresh=True)["action"] == "disabled"
+    assert om.get_account(key)["disabled_until"] == reset
+
+
 @pytest.mark.parametrize("values", [
     {"complete": False}, {"fetched_at": 1}, {"realm": "global"},
     {"credits": {"scope": "personal", "reliable": False, "remaining": 0}},

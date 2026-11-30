@@ -40,8 +40,8 @@ class Wheel(bdist_wheel):
         return "py3", "none", platform
 
 
-setup(name="parrot-go-tls-client", version="0.2.1", python_requires=">=3.10",
-      description="Cancellable LS 2.22.0 TLS/h2 transport primitives",
+setup(name="parrot-go-tls-client", version="0.3.0", python_requires=">=3.10",
+      description="Cancellable LS 2.36.0 TLS/HTTP1.1 transport primitives",
       packages=find_packages("python"), package_dir={"": "python"},
       include_package_data=False, cmdclass={"build_py": Build, "bdist_wheel": Wheel},
       distclass=BinaryDistribution)

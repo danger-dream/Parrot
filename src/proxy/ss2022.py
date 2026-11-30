@@ -24,6 +24,7 @@ from typing import Optional
 
 import blake3
 
+from .. import tcp_keepalive
 from .ss_common import (
     AEAD_OVERHEAD,
     SS2022_CIPHERS,
@@ -106,6 +107,7 @@ class SS2022Connection:
         finally:
             if self._timing is not None:
                 self._timing.record_proxy_tcp(tcp_started, time.monotonic())
+        tcp_keepalive.apply(rw.get_extra_info("socket"))
         self._raw_w = rw
         try:
             ks = self._spec.key_size

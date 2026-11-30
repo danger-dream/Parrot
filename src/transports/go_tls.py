@@ -22,7 +22,37 @@ from .. import config, network
 from ..async_owned import await_owned
 from .http import before_native_handoff
 
-PROFILE = "antigravity-ls-2.22.0"
+PROFILE = "antigravity-ls-2.36.0"
+LEGACY_PROFILES = frozenset({"antigravity-ls-2.22.0"})
+
+
+def is_go_ls_profile(profile: str | None) -> bool:
+    value = str(profile or "").strip()
+    return value == PROFILE or value in LEGACY_PROFILES
+
+
+def _configure_ls_httpx_headers(client: httpx.AsyncClient) -> httpx.AsyncClient:
+    # Remove httpx's Python-specific defaults (Accept: */*, Connection: keep-alive,
+    # Accept-Encoding: gzip, deflate, br) so wire headers match official Go LS 2.36.0.
+    client.headers.pop("accept", None)
+    client.headers.pop("connection", None)
+    client.headers["accept-encoding"] = "gzip"
+    return client
+
+
+def _normalize_native_headers(raw_headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
+    out: list[tuple[bytes, bytes]] = []
+    for key, value in raw_headers:
+        low = key.lower()
+        if low == b"connection":
+            continue
+        if low == b"accept-encoding":
+            val_low = value.lower()
+            if any(tok in val_low for tok in (b"deflate", b"br", b"zstd")):
+                out.append((key, b"gzip"))
+                continue
+        out.append((key, value))
+    return out
 
 
 def _default_native_client_type():
@@ -306,7 +336,7 @@ class GoTLSTransport(httpx.AsyncBaseTransport):
                 # construction. Native poll/close events are retrospective.
                 before_native_handoff(request)
                 native = client.start(
-                    request.method, str(request.url), headers=request.headers.raw, body=content,
+                    request.method, str(request.url), headers=_normalize_native_headers(request.headers.raw), body=content,
                     connect_timeout=None if connect is None else max(1e-9, connect - (time.monotonic() - started)),
                     read_timeout=None if values.get("read") is None else max(1e-9, values["read"]),
                     write_timeout=None if values.get("write") is None else max(1e-9, values["write"]),
@@ -352,8 +382,9 @@ class GoTLSTransport(httpx.AsyncBaseTransport):
             # completes. End the business connection phase without inventing a
             # successful upload trace, including for non-stream/image consumers.
             stream.mark_connection_complete()
+            proto = str(event.get("proto") or "HTTP/1.1").encode("ascii", "replace")
             return httpx.Response(event["status"], headers=event["headers_raw"], stream=stream,
-                                  request=request, extensions={"http_version": b"HTTP/2"})
+                                  request=request, extensions={"http_version": proto})
         except BaseException:
             await stream.aclose()  # Freeze final send state before error/cancel can reach failover.
             raise
@@ -384,8 +415,10 @@ class GoTLSTransport(httpx.AsyncBaseTransport):
 
 
 def create_client(*, timeout: httpx.Timeout, **kwargs) -> httpx.AsyncClient:
-    return httpx.AsyncClient(transport=GoTLSTransport(**kwargs), timeout=timeout,
-                             trust_env=False, follow_redirects=False)
+    return _configure_ls_httpx_headers(
+        httpx.AsyncClient(transport=GoTLSTransport(**kwargs), timeout=timeout,
+                          trust_env=False, follow_redirects=False)
+    )
 
 
 _DEFAULT_CREATE_CLIENT = create_client
@@ -554,7 +587,7 @@ def _return_pooled_entry(entry: _PooledClientEntry) -> bool:
 
 
 def can_use_client_pool(profile: str) -> bool:
-    if str(profile or "").strip() != PROFILE or create_client is not _DEFAULT_CREATE_CLIENT:
+    if not is_go_ls_profile(profile) or create_client is not _DEFAULT_CREATE_CLIENT:
         return False
     try:
         return native_client_type() is _default_native_client_type()
@@ -571,6 +604,7 @@ async def acquire_pooled_client(
     connect_timeout: float,
     byte_counter: Any,
     late_timing: Any,
+    account_scope: str = "",
 ) -> _PooledClientLease:
     _ensure_pool_hook()
     loop = asyncio.get_running_loop()
@@ -593,7 +627,7 @@ async def acquire_pooled_client(
     else:
         route_id = ("direct", "", False)
 
-    key = (id(loop), network._signature(), route_id, (target_host, target_port))
+    key = (id(loop), network._signature(), str(account_scope or ""), route_id, (target_host, target_port))
     entry = _take_pooled_entry(key, loop)
     if entry is not None:
         entry.transport.byte_counter = byte_counter
@@ -636,11 +670,13 @@ async def acquire_pooled_client(
             byte_counter=byte_counter,
             route_owner=ss_lease,
         )
-        client = httpx.AsyncClient(
-            transport=transport,
-            timeout=timeout,
-            trust_env=False,
-            follow_redirects=False,
+        client = _configure_ls_httpx_headers(
+            httpx.AsyncClient(
+                transport=transport,
+                timeout=timeout,
+                trust_env=False,
+                follow_redirects=False,
+            )
         )
         entry = _PooledClientEntry(
             key=key,

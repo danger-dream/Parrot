@@ -17,7 +17,7 @@ from typing import Any
 
 import httpx
 
-from .. import blacklist, config, log_db, network, upstream
+from .. import blacklist, config, log_db, network, tcp_keepalive, upstream
 from ..async_owned import await_owned
 from ..antigravity import DispatchGuardError
 from ..providers import registry as provider_registry
@@ -1652,6 +1652,7 @@ async def open_response_with_proxy_chain(
                 trust_env=False,
                 http2=False,
             )
+            tcp_keepalive.install_client(proxy_client)
             client = proxy_client
             owner.proxy_client = proxy_client
         proxy_attempt_id = None
@@ -1697,6 +1698,11 @@ async def open_response_with_proxy_chain(
                             connect_timeout=round_timeouts.connection + 0.5,
                             byte_counter=fingerprint_counter,
                             late_timing=late_timing,
+                            account_scope=str(
+                                getattr(channel, "state_key", None)
+                                or getattr(channel, "key", None)
+                                or f"channel:{id(channel)}"
+                            ),
                         )
                     else:
                         fingerprint_auth = None

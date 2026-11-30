@@ -144,7 +144,12 @@ async def test_text_request_boundary_and_account_failover(m, monkeypatch, reason
     assert all(om.get_account(key)["enabled"] for key in keys)
     if not stop:
         state = cooldown.get_state(channels[0].key, "argon")
-        assert state["cooldown_until"] > 0
+        if reason == "VALIDATION_REQUIRED" or status == "VALIDATION_REQUIRED":
+            acc_state = cooldown.get_exact_state(channels[0].key, cooldown.ACCOUNT_SCOPE)
+            assert acc_state is not None and acc_state["cooldown_until"] == -1
+            assert cooldown.is_blocked(channels[0].key, "another-model")
+        else:
+            assert state["cooldown_until"] > 0
         assert "private" not in state["last_error_message"]
         assert not cooldown.is_blocked(channels[1].key, "argon")
     else:

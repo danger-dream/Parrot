@@ -60,7 +60,7 @@ DEFAULT_HUB_VERSION = client_profile.HUB_VERSION
 DEFAULT_HUB_PLATFORM = client_profile.HUB_PLATFORM
 DEFAULT_BUILD_CL = client_profile.BUILD_CL
 DEFAULT_USER_AGENT = client_profile.USER_AGENT
-DEFAULT_TLS_PROFILE = "antigravity-ls-2.22.0"
+DEFAULT_TLS_PROFILE = "antigravity-ls-2.36.0"
 OAUTH_USER_AGENT = "Go-http-client/1.1"
 NODE_API_CLIENT_UA = "google-api-nodejs-client/10.3.0"
 GOOG_API_CLIENT_UA = "gl-node/22.21.1"
@@ -103,14 +103,11 @@ def request_sync(method: str, url: str, *, single_attempt: bool = False, **kwarg
     if single_attempt:
         kwargs["single_attempt"] = True
     fingerprint = _ag_cfg().get("tlsFingerprint") or {}
-    if (
-        isinstance(fingerprint, dict) and fingerprint.get("enabled")
-        # Match the generation channel's profile normalization. A padded LS
-        # profile must not silently downgrade control-plane requests to HTTPX.
-        and str(fingerprint.get("profile") or DEFAULT_TLS_PROFILE).strip() == DEFAULT_TLS_PROFILE
-    ):
-        from ..transports.go_tls import request_sync as go_request_sync
-        return go_request_sync(method, url, **kwargs)
+    if isinstance(fingerprint, dict) and fingerprint.get("enabled"):
+        profile = str(fingerprint.get("profile") or DEFAULT_TLS_PROFILE).strip()
+        if profile in {"", "chrome131", "antigravity-ls-2.22.0", DEFAULT_TLS_PROFILE}:
+            from ..transports.go_tls import request_sync as go_request_sync
+            return go_request_sync(method, url, **kwargs)
     request = network.get_sync if method.upper() == "GET" else network.post_sync
     return request(url, **kwargs)
 
@@ -180,10 +177,7 @@ def onboard_user_agent() -> str:
     configured = _cfg_str("onboardUserAgent", "onboard_user_agent", default="")
     if configured:
         return configured
-    base = request_user_agent()
-    if "google-api-nodejs-client/" in base.lower():
-        return base
-    return f"{base} {NODE_API_CLIENT_UA}"
+    return request_user_agent()
 
 
 def goog_api_client() -> str:
@@ -394,8 +388,8 @@ def _post_token_form(token_endpoint: str, data: dict, *, proxy_channel: str = ""
         data=data,
         headers={
             "content-type": "application/x-www-form-urlencoded",
-            "accept": "application/json",
             "user-agent": OAUTH_USER_AGENT,
+            "accept-encoding": "gzip",
         },
         timeout=_TOKEN_HTTP_TIMEOUT,
         proxy_purpose="oauth_antigravity",
@@ -567,13 +561,15 @@ def default_tier_id(load_resp: dict | None) -> str:
 
 
 def _auth_headers(access_token: str, *, user_agent: str | None = None,
-                  extra: dict[str, str] | None = None) -> dict[str, str]:
+                  extra: dict[str, str] | None = None,
+                  include_content_type: bool = True) -> dict[str, str]:
     headers = {
         "Authorization": f"Bearer {access_token}",
-        "Accept": "*/*",
-        "Content-Type": "application/json",
         "User-Agent": user_agent or request_user_agent(),
+        "Accept-Encoding": "gzip",
     }
+    if include_content_type:
+        headers["Content-Type"] = "application/json"
     if extra:
         headers.update(extra)
     return headers
@@ -588,7 +584,7 @@ def fetch_userinfo_sync(access_token: str) -> dict:
         raise ValueError("antigravity userinfo: missing access token")
     resp = request_sync("GET",
         userinfo_url(),
-        headers=_auth_headers(token, user_agent=OAUTH_USER_AGENT),
+        headers=_auth_headers(token, user_agent=OAUTH_USER_AGENT, include_content_type=False),
         timeout=_API_HTTP_TIMEOUT,
         proxy_purpose="oauth_antigravity",
     )
@@ -648,11 +644,11 @@ def onboard_user_sync(access_token: str, tier_id: str | None = None) -> str:
     if not token:
         raise ValueError("antigravity onboardUser: missing access token")
     body = {
-        "tier_id": (tier_id or "free-tier").strip() or "free-tier",
+        "tierId": (tier_id or "free-tier").strip() or "free-tier",
         "metadata": {
-            "ide_type": "ANTIGRAVITY",
-            "ide_version": DEFAULT_HUB_VERSION,
-            "ide_name": "antigravity",
+            "ideType": "ANTIGRAVITY",
+            "ideVersion": DEFAULT_HUB_VERSION,
+            "ideName": "antigravity",
         },
     }
     last_error = "onboard user did not complete"
@@ -663,7 +659,6 @@ def onboard_user_sync(access_token: str, tier_id: str | None = None) -> str:
             headers=_auth_headers(
                 token,
                 user_agent=onboard_user_agent(),
-                extra={"X-Goog-Api-Client": goog_api_client()},
             ),
             timeout=_API_HTTP_TIMEOUT,
             proxy_purpose="oauth_antigravity",

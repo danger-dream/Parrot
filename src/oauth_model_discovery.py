@@ -476,9 +476,9 @@ def discover_antigravity(account: dict, *, timeout: float = _TIMEOUT, proxy_chan
         raise ValueError("missing access token or project_id")
     headers = {
         "authorization": f"Bearer {token}",
-        "accept": "application/json",
         "content-type": "application/json",
         "user-agent": antigravity_provider.request_user_agent(),
+        "accept-encoding": "gzip",
     }
     body = {"project": project_id}
     from . import media_config

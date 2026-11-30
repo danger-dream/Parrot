@@ -10,10 +10,6 @@ import ipaddress
 import os
 import ssl
 
-import h2.config
-import h2.connection
-import h2.events
-import h2.errors
 import httpx
 import pytest
 from cryptography import x509
@@ -58,7 +54,7 @@ def tls_files(tmp_path):
     ))
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(tmp_path / "cert", tmp_path / "key")
-    ctx.set_alpn_protocols(["h2"])
+    ctx.set_alpn_protocols(["http/1.1"])
     return ctx, pem
 
 
@@ -70,53 +66,73 @@ async def h2_server(tls_files):
     async def accept(reader, writer):
         task = asyncio.current_task()
         state["active"].add(task)
-        conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=False, header_encoding="utf-8"))
-        requests = {}
         try:
-            conn.initiate_connection()
-            writer.write(conn.data_to_send())
-            await writer.drain()
             while True:
-                data = await reader.read(65536)
-                if not data:
+                try:
+                    raw_head = await reader.readuntil(b"\r\n\r\n")
+                except (asyncio.IncompleteReadError, ConnectionError, ssl.SSLError):
                     break
-                for event in conn.receive_data(data):
-                    if isinstance(event, h2.events.RequestReceived):
-                        requests[event.stream_id] = dict(event.headers)
-                    elif isinstance(event, h2.events.DataReceived):
-                        conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
-                    elif isinstance(event, h2.events.StreamEnded):
-                        sid = event.stream_id
-                        req = requests[sid]
-                        path = req[":path"]
-                        state["calls"].append(req)
-                        state["request"].set()
-                        if path == "/headers-hang":
-                            continue
-                        if path == "/refused":
-                            conn.reset_stream(sid, h2.errors.ErrorCodes.REFUSED_STREAM)
-                            continue
-                        if path == "/redirect":
-                            conn.send_headers(sid, [(":status", "302"), ("location", "/final")], end_stream=True)
-                            continue
-                        headers = [(":status", "200")]
-                        body = b"local-body"
-                        if path == "/gzip":
-                            body = gzip.compress(body)
-                            headers += [("content-encoding", "gzip"), ("content-length", str(len(body)))]
-                        if path == "/brotli":
-                            import brotli
-                            body = brotli.compress(body)
-                            headers += [("content-encoding", "br"), ("content-length", str(len(body)))]
-                        if path == "/stream":
-                            headers += [("content-type", "text/event-stream")]
-                            body = b"data: first\n\n"
-                        conn.send_headers(sid, headers)
-                        if path != "/read-hang":
-                            conn.send_data(sid, body, end_stream=path != "/stream")
-                writer.write(conn.data_to_send())
+                lines = raw_head[:-4].decode("latin1").split("\r\n")
+                if not lines or not lines[0]:
+                    break
+                parts = lines[0].split(" ")
+                method, path = parts[0], parts[1]
+                req = {":method": method, ":path": path}
+                for line in lines[1:]:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        req[k.strip().lower()] = v.strip()
+                cl = int(req.get("content-length") or "0")
+                if cl > 0:
+                    await reader.readexactly(cl)
+                state["calls"].append(req)
+                state["request"].set()
+                if path == "/headers-hang":
+                    try:
+                        await reader.read(1)
+                    except (ConnectionError, ssl.SSLError):
+                        pass
+                    break
+                if path == "/refused":
+                    break
+                if path == "/redirect":
+                    writer.write(b"HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n")
+                    await writer.drain()
+                    continue
+                body = b"local-body"
+                hdr_lines = ["HTTP/1.1 200 OK"]
+                if path == "/gzip":
+                    body = gzip.compress(body)
+                    hdr_lines += ["Content-Encoding: gzip", f"Content-Length: {len(body)}"]
+                elif path == "/brotli":
+                    import brotli
+                    body = brotli.compress(body)
+                    hdr_lines += ["Content-Encoding: br", f"Content-Length: {len(body)}"]
+                elif path == "/stream":
+                    hdr_lines += ["Content-Type: text/event-stream", "Transfer-Encoding: chunked"]
+                    writer.write(("\r\n".join(hdr_lines) + "\r\n\r\n").encode("latin1"))
+                    chunk = b"data: first\n\n"
+                    writer.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                    await writer.drain()
+                    try:
+                        await reader.read(1)
+                    except (ConnectionError, ssl.SSLError):
+                        pass
+                    break
+                elif path == "/read-hang":
+                    hdr_lines += ["Content-Length: 100"]
+                    writer.write(("\r\n".join(hdr_lines) + "\r\n\r\n").encode("latin1"))
+                    await writer.drain()
+                    try:
+                        await reader.read(1)
+                    except (ConnectionError, ssl.SSLError):
+                        pass
+                    break
+                else:
+                    hdr_lines += [f"Content-Length: {len(body)}"]
+                writer.write(("\r\n".join(hdr_lines) + "\r\n\r\n").encode("latin1") + body)
                 await writer.drain()
-        except (ConnectionError, ssl.SSLError):
+        except (ConnectionError, ssl.SSLError, asyncio.IncompleteReadError):
             pass
         finally:
             writer.close()
@@ -165,7 +181,7 @@ async def test_gzip_decoded_once_no_redirect_and_no_refused_stream_replay(tls_fi
         async with client_for(state) as client:
             response = await client.get(state["url"] + "/gzip", headers={"accept-encoding": "gzip"})
             assert response.content == b"local-body"
-            assert response.http_version == "HTTP/2"
+            assert response.http_version == "HTTP/1.1"
             response = await client.post(state["url"] + "/redirect", content=b"{}")
             assert response.status_code == 302
             with pytest.raises(httpx.HTTPError) as failure:

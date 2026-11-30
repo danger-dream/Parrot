@@ -1,9 +1,9 @@
 package main
 
-// LS 指纹规格：从 Antigravity Hub 2.22.0 language_server 的真实 ClientHello
-// 逆向而来（证据: antigravity-rev/mitm/clienthellos/*.bin, 2026-10-12 实测）。
-// 目标是字节级复刻: cipher 顺序、扩展顺序（含 ext 50）、全部 PQ 曲线组、
-// Google 私有 sigalgs(0x0904-0x0906)、MLKEM key_share、无 session ticket。
+// LS 指纹规格：对齐 Antigravity Hub 2.36.0 language_server 的真实 ClientHello
+// （2026-11-30 实测：除 ext 16 ALPN 改为仅 http/1.1 外，其余 11 个扩展、13 个 cipher、
+// 全部 PQ 曲线组 4588/4587/4589、Google 私有 sigalgs 0x0904-0x0906 与 ext 50、
+// MLKEM key_share、无 session ticket 与 2.32.1/2.22.0 逐字节一致）。
 
 import (
 	"crypto/tls"
@@ -54,7 +54,7 @@ func lsClientHelloSpec() *tlsu.ClientHelloSpec {
 			}},
 			&tlsu.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: lsSigAlgs},
 			&tlsu.SignatureAlgorithmsCertExtension{SupportedSignatureAlgorithms: lsSigAlgsCert},
-			&tlsu.ALPNExtension{AlpnProtocols: []string{"h2", "http/1.1"}},
+			&tlsu.ALPNExtension{AlpnProtocols: []string{"http/1.1"}},
 			&tlsu.SupportedVersionsExtension{Versions: []uint16{
 				tls.VersionTLS13, tls.VersionTLS12,
 			}},

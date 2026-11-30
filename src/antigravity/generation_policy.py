@@ -21,8 +21,9 @@ def prepend_identity(request: dict) -> None:
     first = parts[0] if parts else None
     if isinstance(first, dict) and isinstance(first.get("text"), str):
         if first["text"].startswith(SHORT_IDENTITY):
+            request["systemInstruction"] = {"role": "user", **system, "parts": parts}
             return
         parts[0] = {**first, "text": SHORT_IDENTITY + "\n\n" + first["text"]}
     else:
         parts.insert(0, {"text": SHORT_IDENTITY})
-    request["systemInstruction"] = {**system, "parts": parts}
+    request["systemInstruction"] = {"role": "user", **system, "parts": parts}

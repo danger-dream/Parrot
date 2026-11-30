@@ -17,6 +17,7 @@ from typing import Optional
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
+from .. import tcp_keepalive
 from .ss_common import (
     AEAD_CIPHERS,
     Reader,
@@ -85,6 +86,7 @@ class SSAEADConnection:
         finally:
             if self._timing is not None:
                 self._timing.record_proxy_tcp(tcp_started, time.monotonic())
+        tcp_keepalive.apply(rw.get_extra_info("socket"))
         self._raw_w = rw
         try:
             salt = os.urandom(self._spec.salt_size)

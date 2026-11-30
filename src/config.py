@@ -674,11 +674,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "apiBaseUrl": "https://cloudcode-pa.googleapis.com",
         "dailyApiBaseUrl": "https://daily-cloudcode-pa.googleapis.com",
         "userAgent": _antigravity_client_profile.USER_AGENT,
-        # Existing files with no saved profile retain chrome131 via the
-        # raw-aware load migration; explicitly disabled settings are preserved.
         "tlsFingerprint": {
             "enabled": True,
-            "profile": "antigravity-ls-2.22.0",
+            "profile": "antigravity-ls-2.36.0",
         },
     },
     # Cursor OAuth / AgentService 私有 bridge。模型清单和上下文限制按账号
@@ -826,26 +824,17 @@ def _retire_oauth_default_models(cfg: dict) -> bool:
 
 
 def _migrate_antigravity_client_defaults(cfg: dict, raw: dict | None = None) -> bool:
-    """Upgrade identity defaults without changing an existing implicit TLS backend.
+    """Upgrade identity defaults; a saved TLS profile is never rewritten.
 
-    ``raw`` is supplied only when loading an existing file. Deep-merge has
-    already filled the new LS profile, so absence must be checked in that raw
-    file, not in ``cfg``. A newly created file keeps DEFAULT_CONFIG's LS profile.
+    Legacy profile names (``chrome131``, ``antigravity-ls-2.22.0``) are mapped
+    to the current LS backend at use time, so the file stays readable by an
+    older process that may still be serving from the same config.
     """
     section = cfg.get("antigravityOAuth")
     if not isinstance(section, dict):
         return False
     defaults = DEFAULT_CONFIG["antigravityOAuth"]
     changed = False
-    raw_section = raw.get("antigravityOAuth", {}) if isinstance(raw, dict) else None
-    raw_fingerprint = raw_section.get("tlsFingerprint", {}) if isinstance(raw_section, dict) else None
-    fingerprint = section.get("tlsFingerprint")
-    if (
-        isinstance(raw_fingerprint, dict) and "profile" not in raw_fingerprint
-        and isinstance(fingerprint, dict) and fingerprint.get("profile") != "chrome131"
-    ):
-        fingerprint["profile"] = "chrome131"
-        changed = True
     if section.get("userAgent") in _antigravity_client_profile.LEGACY_USER_AGENTS:
         section["userAgent"] = defaults["userAgent"]
         changed = True

@@ -323,7 +323,7 @@ async def test_argon_supported_intent_preserves_exact_wire_tier_and_summary(m, m
     wire, req, ch = await _wire(m, monkeypatch, body, ingress, models=list(VARIANTS))
     assert wire["model"] == model
     gen = wire["request"]["generationConfig"]
-    assert gen["thinkingConfig"] == {"thinkingLevel": level, "includeThoughts": True}
+    assert gen["thinkingConfig"] == {"thinkingLevel": level.upper(), "includeThoughts": True}
     assert gen["temperature"] == .4 and gen["topP"] == .7
     assert req.dispatch_metadata.outbound_model_id == model
     assert req.translator_ctx["model_for_response"] == model
@@ -356,15 +356,15 @@ async def test_argon_conflicts_budget_and_ambiguous_bare_fail_without_default(m,
 @pytest.mark.asyncio
 async def test_argon_preserves_summary_policy_and_plain_gemini_uses_proto_enums(m, monkeypatch):
     wire, _, _ = await _wire(m, monkeypatch, _body("responses", MODEL))
-    assert wire["request"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "medium", "includeThoughts": True}
+    assert wire["request"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MEDIUM", "includeThoughts": True}
     explicit_none = _body("responses", MODEL)
     explicit_none["reasoning"] = {"summary": "none"}
     wire_none, _, _ = await _wire(m, monkeypatch, explicit_none)
-    assert wire_none["request"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "medium", "includeThoughts": False}
+    assert wire_none["request"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MEDIUM", "includeThoughts": False}
     chat_none = _body("chat", MODEL)
     chat_none["reasoning_summary"] = "none"
     wire_chat_none, _, _ = await _wire(m, monkeypatch, chat_none, "chat")
-    assert wire_chat_none["request"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "medium", "includeThoughts": False}
+    assert wire_chat_none["request"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MEDIUM", "includeThoughts": False}
     wire, _, _ = await _wire(m, monkeypatch, _body("responses", "gemini-3-pro", "minimal"))
     assert wire["request"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MINIMAL", "includeThoughts": True}
     pro_none = _body("responses", "gemini-3-pro", "minimal")
@@ -595,7 +595,7 @@ async def test_bare_tier_schedule_dispatch_response_and_attempt_accounting_agree
         wire = json.loads(request.content)
         seen.append(wire)
         assert wire["model"] == MODEL
-        assert wire["request"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "medium", "includeThoughts": True}
+        assert wire["request"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "MEDIUM", "includeThoughts": True}
         payload = {"response": {"candidates": [{"content": {"role": "model", "parts": [
             {"text": "brief summary", "thought": True, "thoughtSignature": "thought-signature"}, {"text": "OK"}]}, "finishReason": "STOP"}],
             "usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 100, "totalTokenCount": 1100}}}

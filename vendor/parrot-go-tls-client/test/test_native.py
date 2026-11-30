@@ -155,10 +155,10 @@ class NativeTests(unittest.TestCase):
 
     def test_legacy_c_json_input_and_build_identity(self):
         client = self.client()
-        self.assertEqual(__version__, "0.2.1")
+        self.assertEqual(__version__, "0.3.0")
         self.assertEqual(client.native_info["version"], __version__)
         self.assertEqual(client.native_info["abi"], 3)
-        self.assertEqual(client.native_info["profile"], "antigravity-ls-2.22.0")
+        self.assertEqual(client.native_info["profile"], "antigravity-ls-2.36.0")
         self.assertTrue(client.native_info["source_id"])
         payload = json.dumps({"method": "GET", "url": self.info["url"] + "/echo",
                               "headers": [["X-Raw", "legacy"]]}).encode()

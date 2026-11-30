@@ -29,8 +29,8 @@ func TestAuditBackpressureWindowBound(t *testing.T) {
 	s := requestFor(t, cfg, requestIn{Method: "GET", URL: url, Timeout: 3})
 	time.Sleep(200 * time.Millisecond) // never poll, offer 64MiB from constant-sized server buffer
 	n := sent.Load()
-	t.Logf("server progressed %d bytes under unconsumed response (stream window 4MiB)", n)
-	if n == 0 || n > 5<<20 {
+	t.Logf("server progressed %d bytes under unconsumed response (HTTP/1.1 TCP backpressure)", n)
+	if n == 0 || n > 16<<20 {
 		t.Fatalf("unexpected backpressure amount %d", n)
 	}
 	s.cancel()

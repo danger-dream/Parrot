@@ -95,5 +95,5 @@ def thinking_config(model: str, body: dict, ingress: str = "responses") -> dict:
         _fail(f"Argon model {model} conflicts with effort {level}")
     result = {"includeThoughts": summary}
     if fixed or level:
-        result["thinkingLevel"] = fixed or level
+        result["thinkingLevel"] = (fixed or level).upper()
     return result

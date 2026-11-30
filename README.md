@@ -44,7 +44,7 @@ Parrot 的核心价值：**一个进程管住所有 AI 家族的上游复用**�
 
 **运行时保护**
 
-- **四段超时独立**：`connect` / `firstByte` / `idle`（chunk 间）/ `total`（硬上限），任一超时都不会拖死整个请求
+- **四段超时独立**：`connect` / `firstByte` / `idle`（chunk 间）/ `total`（硬上限），任一超时都不会拖死整个请求；上游连接（直连及各类代理）另开 TCP 保活，链路静默丢包时约 30 秒内报错切换，不必等满 `idle`
 - **首包锁**：发任何字节给下游前是"可切换"区；首字节发出后锁渠道，异常转 SSE error 事件收尾
 - **故障转移**：按智能排序依次试候选，`upstream_stream_only` 渠道（如 OAuth Codex）对非流式下游自动走 SSE 聚合
 - **错误阶梯冷却**：`[1, 3, 5, 10, 15, 0]` 分钟，成功一次清零；OAuth 渠道带宽容次数（`oauthGraceCount: 3`）避免偶发抖动误冷却；并带两层爆发保护（阶梯推进最小间隔 `cooldownLadderMinIntervalSeconds` + 永久冷却最小累计 `cooldownPermanentMinAgeSeconds`），挡住客户端秒级重试把渠道打穿
@@ -613,7 +613,7 @@ API Key 还支持启用/停用与单 Key 请求限流：全局默认在「⚙ �
 
 通知最小记录复用现有 JSON durable state，不保存凭据或确认计划秘密；每个管理员独立记录 Telegram 接受/拒绝/结果未知。无持久世代的旧账户在重启后旧写按钮失效，旧批准不会自动重做。未实现新的 Web 通知中心，也不承诺 Telegram 已读或恰好一次投递。
 
-> `quotaMonitor.enabled` **默认关闭** —— 启用后每 N 秒拉一次每个 OAuth 账号的 usage（Claude 走 `/api/oauth/usage`，OpenAI 走 `wham/usage`）。`openaiOAuth.quotaProbe` 是另一个会实际调用模型的诊断入口，默认禁用，只有配置开启且调用方明确请求时才发网。
+> `quotaMonitor.enabled` **默认关闭** —— 启用后每 N 秒拉一次每个 OAuth 账号的 usage（Claude 走 `/api/oauth/usage`，OpenAI 走 `wham/usage`）。关闭时不轮询，但因额度被暂停的账号到了记录的重置时间仍会查一次 usage 并自动恢复；查询失败或仍超限时按 1、2、5、10、30 分钟递增重试，已知下一个重置时间就直接等到那时。`openaiOAuth.quotaProbe` 是另一个会实际调用模型的诊断入口，默认禁用，只有配置开启且调用方明确请求时才发网。
 
 > `apiKeys.*.allowImages` **默认关闭** —— 新建或历史 API Key 不会自动获得图片生成 / 编辑能力，必须在 TG「🔑 管理 API Key」里显式开启。
 

@@ -21,7 +21,7 @@ type clientState struct {
 	mu       sync.Mutex
 	closed   bool
 	requests map[uint64]*requestState
-	idle     map[string][]*idleH2Conn
+	idle     map[string][]*idleH1Conn
 }
 type requestIn struct {
 	Method          string      `json:"method"`
@@ -39,6 +39,7 @@ type requestIn struct {
 type event struct {
 	Kind            string      `json:"kind"`
 	Status          int         `json:"status,omitempty"`
+	Proto           string      `json:"proto,omitempty"`
 	Headers         [][2]string `json:"headers,omitempty"` // Legacy display-only strings.
 	HeadersB64      [][2][]byte `json:"headers_b64"`
 	Data            []byte      `json:"data,omitempty"`
@@ -80,7 +81,7 @@ func newClient(config clientConfig) uint64 {
 	handles.Lock()
 	defer handles.Unlock()
 	handles.next++
-	handles.clients[handles.next] = &clientState{config: config, requests: map[uint64]*requestState{}, idle: map[string][]*idleH2Conn{}}
+	handles.clients[handles.next] = &clientState{config: config, requests: map[uint64]*requestState{}, idle: map[string][]*idleH1Conn{}}
 	return handles.next
 }
 func startRequest(id uint64, in requestIn) (uint64, error) {
@@ -207,7 +208,7 @@ func closeClient(id uint64) {
 		s.cancel()
 		ids = append(ids, id)
 	}
-	var idleConns []*idleH2Conn
+	var idleConns []*idleH1Conn
 	for k, list := range c.idle {
 		idleConns = append(idleConns, list...)
 		delete(c.idle, k)

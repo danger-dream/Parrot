@@ -112,6 +112,8 @@ class AntigravityOAuthChannel(Channel):
             fingerprint = {}
         if bool(fingerprint.get("enabled", False)):
             profile = str(fingerprint.get("profile") or ag_provider.DEFAULT_TLS_PROFILE).strip()
+            if profile in {"", "chrome131", "antigravity-ls-2.22.0"}:
+                profile = ag_provider.DEFAULT_TLS_PROFILE
             self.tls_fingerprint = profile or None
         else:
             self.tls_fingerprint = None
@@ -340,7 +342,7 @@ class AntigravityOAuthChannel(Channel):
             # Override bridge-derived defaults, never the selected wire model.
             payload["reasoning"] = {"summary": "auto" if thinking_config["includeThoughts"] else "none"}
             if policy is argon and thinking_config.get("thinkingLevel"):
-                payload["reasoning"]["effort"] = thinking_config["thinkingLevel"]
+                payload["reasoning"]["effort"] = str(thinking_config["thinkingLevel"]).lower()
         from ..antigravity import quota as ag_quota
         force_credits = bool(requested_body.get("_parrot_antigravity_use_credits"))
         use_credits = ag_quota.should_inject_credits(
@@ -359,12 +361,17 @@ class AntigravityOAuthChannel(Channel):
         validate()
         identity = None
         if not antigravity_codec.is_image_model(resolved_model):
+            history_rounds, history_steps = request_context.history_progress(payload)
+            chain_query = request_context.history_chain_query(payload)
             identity = request_context.next_attempt(
                 identity_context, principal=principal, account=self.state_key,
                 base_url=self.base_url, model=resolved_model,
                 anchor=identity_context.anchor,
                 previous_response_id=previous_response_id,
                 model_enum=generation_metadata.get("modelEnum", ""),
+                chain_query=chain_query,
+                history_rounds=history_rounds,
+                history_steps=history_steps,
             )
         if local_store_context is not None:
             local_store_context["antigravity_identity"] = identity
@@ -423,9 +430,10 @@ class AntigravityOAuthChannel(Channel):
         )
 
     def _build_headers(self, access_token: str, *, stream: bool) -> dict[str, str]:
+        _ = stream
         return {
             "authorization": f"Bearer {access_token}",
-            "accept": "text/event-stream" if stream else "application/json",
             "content-type": "application/json",
             "user-agent": str(_provider_cfg().get("userAgent") or ag_provider.request_user_agent()),
+            "accept-encoding": "gzip",
         }

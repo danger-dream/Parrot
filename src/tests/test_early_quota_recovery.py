@@ -14,7 +14,7 @@ import pytest
 from src import config, cooldown, failover, log_db, network, oauth_manager as om, scheduler, state_db, upstream
 from src.antigravity.quota import apply_request_429
 from src.channel import registry
-from src.oauth import quota_recovery
+from src.oauth import quota_recovery, quota_reset_timer
 from src.openai import handler, responses_ws
 from src.tests.test_antigravity_oauth import _import_modules as ag_modules
 from src.tests.test_antigravity_oauth import _setup as ag_setup, _add_ag_account
@@ -43,6 +43,7 @@ def runtime(monkeypatch):
     monkeypatch.setattr(cooldown, "_entries", {})
     monkeypatch.setattr(quota_recovery, "_trials", {})
     monkeypatch.setattr(om, "_DUE_QUOTA_REFRESH_AT", {})
+    monkeypatch.setattr(quota_reset_timer, "_timers", {})
     monkeypatch.setattr(config, "_reload_callbacks", [])
     registry.install_config_reload_hook()
     monkeypatch.setattr(registry, "_channels", {})
@@ -180,8 +181,172 @@ async def test_claude_monitor_respects_configured_interval_before_reset_and_reco
     assert not e.posts
 
 
+def _header_pause(e, reset_epoch: int, window: str = "5h"):
+    field = "five_hour" if window == "5h" else "seven_day"
+    reset_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(reset_epoch))
+    state_db.quota_patch_passive(e.key, {f"{field}_util": 100.0, f"{field}_reset": reset_iso})
+    failover._maybe_auto_disable_by_headers(e.key, e.entry["email"], {
+        f"anthropic-ratelimit-unified-{window}-utilization": "1.0",
+        f"anthropic-ratelimit-unified-{window}-reset": str(reset_epoch),
+    }, provider="claude", http_status=429)
+    acc = om.get_account(e.key)
+    assert acc["enabled"] is False and acc["disabled_reason"] == "quota"
+    return reset_iso
+
+
+def _usage_calls(e, monkeypatch, clock=None, *, usage=None, fail=lambda: False):
+    calls = []
+
+    def get(url, **kwargs):
+        if url == om.OAUTH_USAGE_URL:
+            calls.append(clock.at if clock else 1)
+            if fail():
+                raise httpx.ReadTimeout("fake usage timeout")
+            if usage is not None:
+                return httpx.Response(200, json=usage(), request=httpx.Request("GET", url))
+        return e.get(url, **kwargs)
+
+    monkeypatch.setattr(network, "get_sync", get)
+    return calls
+
+
 @pytest.mark.asyncio
-async def test_claude_due_reset_window_still_checks_at_sixty_seconds(claude_env, monkeypatch):
+async def test_monitor_disabled_still_recovers_header_pause_at_recorded_reset(claude_env, monkeypatch):
+    e = claude_env
+    clock = Clock(monkeypatch)
+    clock.until = 600
+    config.update(lambda cfg: cfg.update(quotaMonitor={"enabled": False, "intervalSeconds": 60,
+                                                        "disableThresholdPercent": 95}))
+    _header_pause(e, int(time.time()) - 10)
+    calls = _usage_calls(e, monkeypatch, clock)
+    await clock.run()
+    # One query at the first local check after the reset, not a monitor poll.
+    assert calls == [60]
+    assert om.get_account(e.key)["enabled"] and om.get_account(e.key)["disabled_reason"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interval", [10, 15, 60])
+async def test_monitor_round_hands_due_reset_to_timer_at_any_interval(claude_env, monkeypatch, interval):
+    e = claude_env
+    clock = Clock(monkeypatch)
+    clock.until = 600
+    config.update(lambda cfg: cfg.update(quotaMonitor={"enabled": True, "intervalSeconds": interval,
+                                                        "disableThresholdPercent": 95}))
+    _header_pause(e, int(time.time()) - 10)
+    calls = _usage_calls(e, monkeypatch, clock)
+    await clock.run()
+    assert calls == [45]
+    assert om.get_account(e.key)["enabled"]
+
+
+@pytest.mark.asyncio
+async def test_reset_check_also_restarts_the_early_recheck_interval(claude_env, monkeypatch):
+    e = claude_env
+    clock = Clock(monkeypatch)
+    clock.until = 700
+    week_epoch = int(time.time()) + 3 * 86400
+    week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(week_epoch))
+    _header_pause(e, week_epoch, window="7d")
+    # The 5h window resets during the 7d pause: one check, not one plus an early recheck.
+    state_db.quota_patch_passive(e.key, {"five_hour_util": 50.0, "five_hour_reset": time.strftime(
+        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 10))})
+
+    def usage():
+        data = copy.deepcopy(e.usage)
+        data["seven_day"] = {"utilization": 100, "resets_at": week}
+        return data
+
+    calls = _usage_calls(e, monkeypatch, clock, usage=usage)
+    await clock.run()
+    assert calls == [45, 645]
+    assert not om.get_account(e.key)["enabled"]
+
+
+@pytest.mark.asyncio
+async def test_monitor_disabled_rechecks_pause_every_thirty_minutes_for_early_reset(claude_env, monkeypatch):
+    e = claude_env
+    config.update(lambda cfg: cfg.update(quotaMonitor={"enabled": False, "intervalSeconds": 60,
+                                                        "disableThresholdPercent": 95}))
+    now = time.time()
+    reset_iso = _header_pause(e, int(now) + 4 * 3600)
+    om.add_account({**e.entry, "email": "healthy@example.test", "access_token": "healthy-at"})
+    state = {"util": 100}
+
+    def usage():
+        data = copy.deepcopy(e.usage)
+        data["five_hour"] = {"utilization": state["util"], "resets_at": reset_iso}
+        return data
+
+    calls = _usage_calls(e, monkeypatch, usage=usage)
+    email = e.entry["email"]
+
+    async def check(offset):
+        return (await om.refresh_due_quota_windows_once(now_s=now + offset)).get(email)
+
+    # A fresh pause is not queried at once, and a healthy account is never queried.
+    assert await check(0) == "throttled" and await check(1799) == "throttled" and not calls
+    assert await check(1800) == "still_over_quota" and len(calls) == 1
+    assert await check(3599) == "throttled" and len(calls) == 1
+    state["util"] = 0  # The provider reset the window early.
+    assert await check(3600) == "resumed" and len(calls) == 2
+    assert om.get_account(e.key)["enabled"]
+    assert await check(5400) is None and len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_reset_timer_never_queries_early_backs_off_and_waits_for_next_reset(claude_env, monkeypatch):
+    e = claude_env
+    config.update(lambda cfg: cfg.update(quotaMonitor={"enabled": False, "intervalSeconds": 60,
+                                                        "disableThresholdPercent": 95}))
+    reset = int(time.time()) - 100
+    _header_pause(e, reset)
+    state = {"fail": True, "util": 100}
+    next_reset = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(reset + 18000))
+
+    def usage():
+        data = copy.deepcopy(e.usage)
+        data["five_hour"] = {"utilization": state["util"], "resets_at": next_reset}
+        return data
+
+    calls = _usage_calls(e, monkeypatch, usage=usage, fail=lambda: state["fail"])
+    email = e.entry["email"]
+
+    async def check(offset):
+        return (await om.refresh_due_quota_windows_once(now_s=reset + offset)).get(email)
+
+    assert await check(-10) == "throttled" and await check(1) == "throttled" and not calls
+    assert (await check(5)).startswith("fetch_failed") and len(calls) == 1
+    assert await check(64) == "throttled"
+    assert (await check(65)).startswith("fetch_failed") and len(calls) == 2
+    assert await check(184) == "throttled" and len(calls) == 2
+    state["fail"] = False
+    assert await check(185) == "still_over_quota" and len(calls) == 3
+    # The fresh answer names the next reset, so the timer waits for it instead of polling.
+    assert await check(3600) == "throttled" and len(calls) == 3
+    state["util"] = 0
+    assert await check(18005) == "resumed" and len(calls) == 4
+    assert om.get_account(e.key)["enabled"]
+    assert await check(18100) is None and len(calls) == 4
+
+
+@pytest.mark.asyncio
+async def test_codex_pause_checked_at_recorded_reset_with_monitor_disabled(openai_env, monkeypatch):
+    _, key, ch = _codex_paused(openai_env, monkeypatch)
+    config.update(lambda cfg: cfg.update(quotaMonitor={"enabled": False, "intervalSeconds": 600,
+                                                        "disableThresholdPercent": 95}))
+    reset = om._parse_iso(om.get_account(key)["disabled_until"]).timestamp()
+    calls = []
+    _wham(monkeypatch, on_usage=lambda kwargs: calls.append(1))
+    await om.refresh_due_quota_windows_once(now_s=reset - 60)
+    assert not calls
+    await om.refresh_due_quota_windows_once(now_s=reset + 5)
+    assert len(calls) == 1
+    assert _routed(key, CODEX)
+
+
+@pytest.mark.asyncio
+async def test_claude_due_reset_window_backs_off_instead_of_sixty_second_polling(claude_env, monkeypatch):
     e = claude_env
     quota_error(e)
     reset_iso = "2027-01-15T08:00:30Z"
@@ -209,13 +374,17 @@ async def test_claude_due_reset_window_still_checks_at_sixty_seconds(claude_env,
         return orig_get(url, **kwargs)
 
     monkeypatch.setattr(network, "get_sync", get)
-    # Seed a prior attempt before reset arrived, then advance 60s past reset_ts.
+    email = e.entry["email"]
+    # Before the reset, the early recheck keeps the configured 600s cadence.
     om._DUE_QUOTA_REFRESH_AT[om.account_state_key(om.get_account(e.key))] = reset_ts - 59.0
-    # 30s after last attempt: still throttled even when due
-    assert await om.refresh_due_quota_windows_once(now_s=reset_ts - 29.0) == {e.entry["email"]: "throttled"}
-    # 60s after last attempt and past reset_ts (reset_due=True): checks promptly without waiting 600s
-    assert await om.refresh_due_quota_windows_once(now_s=reset_ts + 2.0) == {e.entry["email"]: "still_over_quota"}
+    assert await om.refresh_due_quota_windows_once(now_s=reset_ts - 29.0) == {email: "throttled"}
+    # After the reset: one check after a short grace, then backoff rather than 60s polling.
+    assert await om.refresh_due_quota_windows_once(now_s=reset_ts + 2.0) == {email: "throttled"}
+    assert await om.refresh_due_quota_windows_once(now_s=reset_ts + 5.0) == {email: "still_over_quota"}
+    assert await om.refresh_due_quota_windows_once(now_s=reset_ts + 62.0) == {email: "throttled"}
     assert len(calls) == 1
+    assert await om.refresh_due_quota_windows_once(now_s=reset_ts + 65.0) != {email: "throttled"}
+    assert len(calls) == 2
 
 
 @pytest.mark.asyncio

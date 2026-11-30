@@ -1036,7 +1036,10 @@ def async_client(*, timeout: Any = None, limits: httpx.Limits | None = None,
     if proxy:
         opts["proxy"] = proxy
         opts["trust_env"] = False
-    return httpx.AsyncClient(**opts)
+    client = httpx.AsyncClient(**opts)
+    from . import tcp_keepalive
+    tcp_keepalive.install_client(client)
+    return client
 
 
 def sync_client(*, timeout: Any = None, limits: httpx.Limits | None = None,

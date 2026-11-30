@@ -1907,6 +1907,17 @@ def _quota_refresh_lock(account_key: str) -> asyncio.Lock:
     return lk
 
 
+_ANTIGRAVITY_MIN_QUOTA_POLL_SECONDS = 300.0
+
+
+def _antigravity_validation_blocked(account_key: str) -> bool:
+    try:
+        from .antigravity import quota as ag_quota
+        return ag_quota.is_account_validation_blocked(account_key)
+    except Exception:
+        return False
+
+
 def _access_refresh_throttle_seconds() -> int:
     qm = config.get().get("quotaMonitor") or {}
     try:
@@ -1937,8 +1948,12 @@ async def ensure_quota_fresh(account_key: str, *, timeout_s: float = 5.0) -> boo
         return False
     if _should_skip_access_refresh():
         return False
+    if provider_of(account_key) == "antigravity" and _antigravity_validation_blocked(account_key):
+        return False
 
     throttle_s = _access_refresh_throttle_seconds()
+    if provider_of(account_key) == "antigravity":
+        throttle_s = max(throttle_s, int(_ANTIGRAVITY_MIN_QUOTA_POLL_SECONDS))
     row = state_db.quota_load(account_key)
     if row:
         fetched_at_ms = int(row.get("fetched_at") or 0)
@@ -7535,15 +7550,25 @@ async def quota_monitor_once(*, scheduled: bool = False) -> dict:
         if acc.get("disabled_reason") in ("user", "auth_error"):
             out[email] = f"skipped:{acc['disabled_reason']}"
             continue
+        if provider == "antigravity" and _antigravity_validation_blocked(ak):
+            out[email] = "skipped:validation_required"
+            continue
 
         expected_state_key = account_state_key(acc)
         paused = (provider in quota_recovery.PROVIDERS
                   and quota_recovery.needs_recheck(acc, ak, quota_recovery.quota_entries(ak, provider)))
-        reset_due = has_due_quota_window_reset(ak) if (scheduled and paused) else False
-        paused_interval = _paused_recheck_interval(provider, monitor_cfg, reset_due=reset_due, min_retry_interval_s=60.0)
-        if scheduled and paused and not _due_quota_attempt(expected_state_key, time.monotonic(), paused_interval):
-            out[email] = "throttled"
-            continue
+        if scheduled and provider == "antigravity" and not paused:
+            if not _due_quota_attempt(expected_state_key, time.monotonic(), _ANTIGRAVITY_MIN_QUOTA_POLL_SECONDS):
+                out[email] = "throttled"
+                continue
+        if scheduled and paused:
+            if _quota_reset_check_target(acc, ak, state_db.quota_load(ak), threshold=threshold,
+                                         now_s=time.time()) is not None:
+                out[email] = "reset_timer"  # refresh_due_quota_windows_once backs off after a reset.
+                continue
+            if not _due_quota_attempt(expected_state_key, time.monotonic(), _paused_recheck_interval(monitor_cfg)):
+                out[email] = "throttled"
+                continue
         notification_observation = reporting.observation(ak)
         if provider == "zhipu" and acc.get("credential_mode") == "oauth":
             # Cards and automatic grants share the existing monitor. Neither
@@ -7662,18 +7687,37 @@ _DUE_QUOTA_REFRESH_AT: dict[str, float] = {}
 _EARLY_RECHECK_MIN_SECONDS = 300.0
 
 
-def _paused_recheck_interval(provider: str, monitor_cfg: dict, *, reset_due: bool,
-                             min_retry_interval_s: float = 60.0) -> float:
+def _paused_recheck_interval(monitor_cfg: dict, min_retry_interval_s: float = 60.0) -> float:
     """Before a paused window's reset arrives, follow the configured monitor interval (>= 300s)."""
-    if not reset_due:
-        try:
-            configured = float(monitor_cfg.get("intervalSeconds", 600))
-        except (TypeError, ValueError):
-            configured = 600.0
-        if not math.isfinite(configured) or configured <= 0:
-            configured = 600.0
-        return max(_EARLY_RECHECK_MIN_SECONDS, configured, min_retry_interval_s)
-    return min_retry_interval_s
+    try:
+        configured = float(monitor_cfg.get("intervalSeconds", 600))
+    except (TypeError, ValueError):
+        configured = 600.0
+    if not math.isfinite(configured) or configured <= 0:
+        configured = 600.0
+    return max(_EARLY_RECHECK_MIN_SECONDS, configured, min_retry_interval_s)
+
+
+def _quota_reset_check_target(account: dict, account_key: str, row: dict | None, *,
+                              threshold: float, now_s: float, windows: bool = True) -> float | None:
+    """Reset time whose check is due now; such checks belong to the reset timer."""
+    from .oauth import quota_reset_timer
+
+    target = quota_reset_timer.resume_at(account, row, threshold)
+    if target is not None and target <= now_s:
+        return target
+    return due_quota_window_reset_at(account_key, row, now_s=now_s) if windows else None
+
+
+_IDLE_QUOTA_RECHECK_SECONDS = 1800.0
+
+
+def _idle_quota_recheck_due(state_key: str, now: float) -> bool:
+    """With the monitor off, a quota pause is rechecked every 30 minutes for early provider resets."""
+    if state_key not in _DUE_QUOTA_REFRESH_AT:
+        _DUE_QUOTA_REFRESH_AT[state_key] = now  # A fresh pause waits a full interval first.
+        return False
+    return _due_quota_attempt(state_key, now, _IDLE_QUOTA_RECHECK_SECONDS)
 
 
 def _due_quota_attempt(state_key: str, now: float, interval: float) -> bool:
@@ -7688,11 +7732,18 @@ def has_due_quota_window_reset(account_key: str, row: dict | None = None, *,
                                now_s: float | None = None) -> bool:
     """Return True when a cached quota window with used_percent > 0 has reached its reset_time
     since the snapshot was fetched (so UI shows '已到重置时间' with stale non-zero usage)."""
+    return due_quota_window_reset_at(account_key, row, now_s=now_s) is not None
+
+
+def due_quota_window_reset_at(account_key: str, row: dict | None = None, *,
+                              now_s: float | None = None) -> float | None:
+    """Latest reset time of the cached windows that ``has_due_quota_window_reset`` reports."""
     if row is None:
         row = state_db.quota_load(account_key)
     if not isinstance(row, dict):
-        return False
+        return None
     now_ts = float(now_s if now_s is not None else time.time())
+    due: list[float] = []
     fetched_ms = int(row.get("fetched_at") or 0)
     fetched_s = fetched_ms / 1000.0 if fetched_ms > 0 else 0.0
     prov = provider_of(account_key)
@@ -7722,7 +7773,7 @@ def has_due_quota_window_reset(account_key: str, row: dict | None = None, *,
             continue
         reset_ts = reset_dt.timestamp()
         if reset_ts <= now_ts and (is_fable or fetched_s < reset_ts):
-            return True
+            due.append(reset_ts)
     if prov == "antigravity":
         raw = _raw_usage_from_flat(row)
         ag = raw.get("antigravity") if isinstance(raw.get("antigravity"), dict) else {}
@@ -7745,21 +7796,27 @@ def has_due_quota_window_reset(account_key: str, row: dict | None = None, *,
                     continue
                 reset_ts = reset_dt.timestamp()
                 if fetched_s < reset_ts <= now_ts:
-                    return True
-    return False
+                    due.append(reset_ts)
+    return max(due, default=None)
 
 
 async def refresh_due_quota_windows_once(*, min_retry_interval_s: float = 60.0,
                                          now_s: float | None = None) -> dict[str, str]:
-    """Recheck quota-paused routes and the existing scheduled-window refreshes."""
-    from .oauth import quota_recovery
+    """Check quota pauses at their recorded reset, plus the monitor's early rechecks.
+
+    Pause resets are checked whether or not the quota monitor is enabled; only
+    the monitor adds pre-reset rechecks and refreshes of stale cached windows.
+    """
+    from .oauth import claude_usage_queries, quota_recovery, quota_reset_timer
 
     cfg = config.get()
     monitor_cfg = cfg.get("quotaMonitor") or {}
+    monitoring = bool(monitor_cfg.get("enabled", True))
     threshold = float(monitor_cfg.get("disableThresholdPercent", 95))
     now_ts = float(now_s if now_s is not None else time.time())
     retry_clock = now_ts if now_s is not None else time.monotonic()
     out: dict[str, str] = {}
+    timed: set[str] = set()
     for acc in list_accounts()[:]:
         email = acc.get("email") or (account_key_to_email(_account_key(acc)) if provider_of(acc) in {"workbuddy", "zhipu", "qoder"} else "")
         if not email:
@@ -7771,39 +7828,73 @@ async def refresh_due_quota_windows_once(*, min_retry_interval_s: float = 60.0,
         paused = (provider in quota_recovery.PROVIDERS
                   and quota_recovery.needs_recheck(acc, ak, quota_recovery.quota_entries(ak, provider)))
         row = state_db.quota_load(ak)
-        reset_due = has_due_quota_window_reset(ak, row, now_s=now_ts)
-        if not paused and not reset_due:
-            continue
+        target = _quota_reset_check_target(acc, ak, row, threshold=threshold, now_s=now_ts,
+                                           windows=monitoring)
         expected_state_key = account_state_key(acc)
-        retry_interval = _paused_recheck_interval(
-            provider, monitor_cfg, reset_due=reset_due, min_retry_interval_s=min_retry_interval_s,
-        )
-        if not _due_quota_attempt(expected_state_key, retry_clock, retry_interval):
+        quota_paused = paused or acc.get("disabled_reason") == "quota"
+        if target is None and not quota_paused and not monitoring:
+            _DUE_QUOTA_REFRESH_AT.pop(expected_state_key, None)
+        if target is None and not (paused if monitoring else quota_paused):
+            continue
+        if target is not None:
+            timed.add(expected_state_key)
+            if not quota_reset_timer.due(expected_state_key, target, now_ts):
+                out[email] = "throttled"
+                continue
+            # This query also counts as the early recheck, which then waits a full interval.
+            _DUE_QUOTA_REFRESH_AT[expected_state_key] = retry_clock
+        elif monitoring and not _due_quota_attempt(expected_state_key, retry_clock,
+                                                   _paused_recheck_interval(monitor_cfg, min_retry_interval_s)):
+            out[email] = "throttled"
+            continue
+        elif not monitoring and not _idle_quota_recheck_due(expected_state_key, retry_clock):
             out[email] = "throttled"
             continue
         notification_observation = reporting.observation(ak)
         try:
             if provider == "antigravity" and paused:
                 catalog = await refresh_account_models(ak, expected_state_key=expected_state_key)
-                if not reset_due:
+                if target is None:
                     out[email] = catalog["action"]
                     continue  # Group/credit data is not model recovery evidence.
             usage, result = await _monitor_quota_usage(ak, acc, threshold=threshold, fresh_claude=True)
         except Exception as exc:
-            from .oauth import claude_usage_queries
-            if not isinstance(exc, claude_usage_queries.CoolingDown):
+            cooling = isinstance(exc, claude_usage_queries.CoolingDown)
+            if not cooling:
                 safe_diagnostics.report(exc, operation="refresh_due_quota_windows_once")
+            if target is not None:
+                quota_reset_timer.attempted(expected_state_key, now_ts,
+                                            retry_at=exc.until if cooling else None)
             out[email] = f"fetch_failed:{exc}"
             continue
         action = result["action"]
         if action == "resumed":
             reporting.quota(ak, recovered=True, usage=usage, observation=notification_observation)
+        if target is not None and action == "resumed":
+            quota_reset_timer.finished(expected_state_key)
+        elif target is not None:
+            quota_reset_timer.attempted(expected_state_key, now_ts, next_reset=quota_reset_timer.latest_reset(
+                state_db.quota_load(ak), threshold, after=now_ts))
         out[email] = action
+    quota_reset_timer.keep(timed)
     return out
 
 
+async def _run_due_quota_checks() -> None:
+    try:
+        await refresh_due_quota_windows_once()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        safe_diagnostics.report(exc, operation="quota_monitor_loop")
+
+
 async def quota_monitor_loop() -> None:
-    """后台任务：启动时预热 OpenAI 卡片明细，之后按配置监控额度。"""
+    """后台任务：启动时预热 OpenAI 卡片明细，之后按配置监控额度。
+
+    监控关闭时不轮询，但仍每 15 秒在本地检查一次：额度暂停到了记录的重置时间，
+    就查一次用量。
+    """
     try:
         startup = await preload_openai_reset_credit_details_once()
         refreshed = sum(value == "refreshed" for value in startup.values())
@@ -7827,7 +7918,8 @@ async def quota_monitor_loop() -> None:
         cfg = config.get()
         monitor_cfg = cfg.get("quotaMonitor") or {}
         if not monitor_cfg.get("enabled", True):
-            await asyncio.sleep(60)
+            await asyncio.sleep(15)
+            await _run_due_quota_checks()
             continue
         job_telemetry.started("quotaMonitor")
         quota_error = None
@@ -7839,15 +7931,13 @@ async def quota_monitor_loop() -> None:
         delay = max(1, int(monitor_cfg.get("intervalSeconds", 60)))
         job_telemetry.finished("quotaMonitor", ok=quota_error is None, error=quota_error,
                                next_delay_seconds=delay)
+        # The monitor round skips paused accounts whose reset is due; check them now,
+        # since intervals of 15s or less leave no step for the checks below.
+        await _run_due_quota_checks()
         remaining = float(delay)
         while remaining > 0:
             step = min(15.0, remaining)
             await asyncio.sleep(step)
             remaining -= step
-            if remaining > 0 and (config.get().get("quotaMonitor") or {}).get("enabled", True):
-                try:
-                    await refresh_due_quota_windows_once()
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    safe_diagnostics.report(exc, operation="quota_monitor_loop")
+            if remaining > 0:
+                await _run_due_quota_checks()

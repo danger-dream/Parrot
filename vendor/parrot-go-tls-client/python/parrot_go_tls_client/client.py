@@ -140,7 +140,7 @@ class Client:
         self._lib.ParrotFree.argtypes = [ctypes.c_void_p]
         self._lib.ParrotFree.restype = None
         self.native_info = self._call("ParrotBuildInfo")
-        if self.native_info.get("abi") != 3 or self.native_info.get("version") != "0.2.1":
+        if self.native_info.get("abi") != 3 or self.native_info.get("version") != "0.3.0":
             raise OSError("Go TLS wrapper/native version or ABI mismatch")
         self._lock = threading.Lock()
         self._close_lock = threading.Lock()

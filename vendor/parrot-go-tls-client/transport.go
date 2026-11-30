@@ -12,20 +12,18 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	tlsu "github.com/refraction-networking/utls"
-	"golang.org/x/net/http2"
 	"golang.org/x/net/proxy"
 )
 
-// A connection is owned by exactly one request. ClientConn.RoundTrip deliberately
-// avoids Transport.RoundTrip's transparent h2 retries. No redirect or replay,
-// cross-request pool, or automatic response decompression.
+// A connection is owned by at most one in-flight request. Direct HTTP/1.1
+// framing over uTLS deliberately avoids net/http.Transport's implicit retries.
+// No redirect or replay, or automatic response decompression.
 func (s *requestState) run(in requestIn) {
 	var finalErr error
 	defer func() {
@@ -42,11 +40,16 @@ func (s *requestState) run(in requestIn) {
 		s.cancel()
 		close(s.done)
 	}()
-	req, err := http.NewRequestWithContext(s.ctx, strings.ToUpper(in.Method), in.URL, bytes.NewReader(in.Body))
+	var bodyReader io.Reader
+	if len(in.Body) > 0 {
+		bodyReader = bytes.NewReader(in.Body)
+	}
+	req, err := http.NewRequestWithContext(s.ctx, strings.ToUpper(in.Method), in.URL, bodyReader)
 	if err != nil {
 		finalErr = errors.New("invalid request URL or method")
 		return
 	}
+	req.ContentLength = int64(len(in.Body))
 	if req.URL.Scheme != "https" || req.URL.Hostname() == "" || req.URL.User != nil {
 		finalErr = errors.New("only HTTPS targets without URL credentials are supported")
 		return
@@ -58,12 +61,21 @@ func (s *requestState) run(in requestIn) {
 			headersIn = append(headersIn, [2]string{string(h[0]), string(h[1])})
 		}
 	}
+	hasUserAgent := false
 	for _, h := range headersIn {
 		if strings.EqualFold(h[0], "host") {
 			req.Host = h[1]
+		} else if strings.EqualFold(h[0], "content-length") {
+			continue
 		} else {
+			if strings.EqualFold(h[0], "user-agent") {
+				hasUserAgent = true
+			}
 			req.Header.Add(h[0], h[1])
 		}
+	}
+	if !hasUserAgent {
+		req.Header["User-Agent"] = nil
 	}
 	connectTimeout := in.ConnectTimeout
 	if connectTimeout == 0 {
@@ -79,20 +91,11 @@ func (s *requestState) run(in requestIn) {
 	s.phase.Store("connect")
 	poolKey := originPoolKey(req.URL, in.DialIPs)
 	var conn net.Conn
-	var cc *http2.ClientConn
+	var br *bufio.Reader
 	if pooled := s.owner.takeIdle(poolKey); pooled != nil {
-		usable := pooled.cc.CanTakeNewRequest()
-		if usable && time.Since(pooled.lastUsed) >= idlePingThreshold {
-			pingCtx, cancelPing := context.WithTimeout(connectCtx, idlePingTimeout)
-			err := pooled.cc.Ping(pingCtx)
-			cancelPing()
-			if err != nil {
-				usable = false
-			}
-		}
-		if usable && s.ctx.Err() == nil {
+		if s.ctx.Err() == nil && pooled.probeAlive() {
 			conn = pooled.conn
-			cc = pooled.cc
+			br = pooled.br
 		} else {
 			pooled.close()
 			if s.ctx.Err() != nil {
@@ -102,7 +105,7 @@ func (s *requestState) run(in requestIn) {
 			}
 		}
 	}
-	if cc == nil {
+	if conn == nil {
 		dialedConn, err := dialLS(connectCtx, s.owner.config, req.URL, in)
 		if err != nil {
 			if connectCtx.Err() == context.DeadlineExceeded && s.ctx.Err() == nil {
@@ -112,25 +115,22 @@ func (s *requestState) run(in requestIn) {
 			finalErr = err
 			return
 		}
-		transport := &http2.Transport{MaxReadFrameSize: 1048576, DisableCompression: true}
-		dialedCC, err := transport.NewClientConn(dialedConn)
-		if err != nil {
-			dialedConn.Close()
-			cancelConnect()
-			finalErr = err
-			return
-		}
 		conn = dialedConn
-		cc = dialedCC
+		br = bufio.NewReaderSize(dialedConn, 32*1024)
 	}
 	cancelConnect()
 	reused := false
 	stopClose := context.AfterFunc(s.ctx, func() { conn.Close() })
+	var writeDone chan error
+	writeCollected := false
+	var writeErr error
 	defer func() {
 		if !reused {
 			stopClose()
-			cc.Close()
 			conn.Close()
+		}
+		if writeDone != nil && !writeCollected {
+			<-writeDone
 		}
 	}()
 	s.phase.Store("write")
@@ -149,11 +149,17 @@ func (s *requestState) run(in requestIn) {
 		headerMu.Unlock()
 	}
 	defer finishHeaderWait()
-	trace := &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+	// Conservative boundary: after TLS handshake but before HTTP/1.1 bytes leave.
+	// Later errors must never be advertised as safe for route failover.
+	s.dispatched.Store(true)
+	s.notifyLifecycle()
+	writeDone = make(chan error, 1)
+	go func() {
+		err := req.Write(conn)
 		if uploadTimer != nil {
 			uploadTimer.Stop()
 		}
-		if info.Err == nil {
+		if err == nil {
 			s.phase.Store("read")
 			headerMu.Lock()
 			if !headersDone {
@@ -163,16 +169,19 @@ func (s *requestState) run(in requestIn) {
 			s.uploaded.Store(true)
 			s.notifyLifecycle()
 		}
-	}}
-	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
-	// Conservative boundary: after TLS/preface but before request HEADERS may
-	// leave. Later errors must never be advertised as safe for route failover.
-	s.dispatched.Store(true)
-	s.notifyLifecycle()
-	resp, err := cc.RoundTrip(req)
+		writeDone <- err
+	}()
+	resp, err := http.ReadResponse(br, req)
 	finishHeaderWait()
 	if err != nil {
-		finalErr = err
+		conn.Close()
+		writeErr = <-writeDone
+		writeCollected = true
+		if s.timeoutPhase.Load().(string) == "write" && writeErr != nil {
+			finalErr = writeErr
+		} else {
+			finalErr = err
+		}
 		return
 	}
 	defer resp.Body.Close()
@@ -185,7 +194,11 @@ func (s *requestState) run(in requestIn) {
 			headersB64 = append(headersB64, [2][]byte{[]byte(k), []byte(v)})
 		}
 	}
-	if !s.emit(event{Kind: "headers", Status: resp.StatusCode, Headers: headers, HeadersB64: headersB64}) {
+	proto := resp.Proto
+	if proto == "" {
+		proto = "HTTP/1.1"
+	}
+	if !s.emit(event{Kind: "headers", Status: resp.StatusCode, Proto: proto, Headers: headers, HeadersB64: headersB64}) {
 		finalErr = s.ctx.Err()
 		return
 	}
@@ -199,8 +212,14 @@ func (s *requestState) run(in requestIn) {
 			return
 		}
 		if err == io.EOF {
-			if finalErr == nil && s.ctx.Err() == nil && stopClose() {
-				reused = s.owner.putIdle(poolKey, conn, cc)
+			select {
+			case writeErr = <-writeDone:
+				writeCollected = true
+			default:
+			}
+			if writeCollected && writeErr == nil && finalErr == nil && s.ctx.Err() == nil &&
+				!resp.Close && !req.Close && resp.ProtoAtLeast(1, 1) && br.Buffered() == 0 && stopClose() {
+				reused = s.owner.putIdle(poolKey, conn, br)
 			}
 			return
 		}
@@ -400,8 +419,11 @@ func dialLS(ctx context.Context, cfg clientConfig, target *url.URL, in requestIn
 	if err = uc.ApplyPreset(lsClientHelloSpec()); err == nil {
 		err = uc.HandshakeContext(ctx)
 	}
-	if err == nil && uc.ConnectionState().NegotiatedProtocol != "h2" {
-		err = errors.New("upstream did not negotiate h2; HTTP/1.1 fallback is not implemented")
+	if err == nil {
+		proto := uc.ConnectionState().NegotiatedProtocol
+		if proto != "" && proto != "http/1.1" {
+			err = fmt.Errorf("upstream negotiated unexpected protocol %q; expected http/1.1", proto)
+		}
 	}
 	if err == nil {
 		err = ctx.Err()
@@ -417,23 +439,34 @@ func dialLS(ctx context.Context, cfg clientConfig, target *url.URL, in requestIn
 const (
 	maxIdleConnsPerOrigin = 4
 	idleConnTTL           = 90 * time.Second
-	idlePingThreshold     = 30 * time.Second
-	idlePingTimeout       = 1500 * time.Millisecond
 )
 
-type idleH2Conn struct {
+type idleH1Conn struct {
 	conn     net.Conn
-	cc       *http2.ClientConn
+	br       *bufio.Reader
 	lastUsed time.Time
 }
 
-func (ic *idleH2Conn) close() {
-	if ic.cc != nil {
-		_ = ic.cc.Close()
-	}
+func (ic *idleH1Conn) close() {
 	if ic.conn != nil {
 		_ = ic.conn.Close()
 	}
+}
+
+func (ic *idleH1Conn) probeAlive() bool {
+	if ic.conn == nil || ic.br == nil || ic.br.Buffered() > 0 {
+		return false
+	}
+	if err := ic.conn.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
+		return false
+	}
+	_, err := ic.br.Peek(1)
+	_ = ic.conn.SetReadDeadline(time.Time{})
+	if err == nil {
+		return false
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 func originPoolKey(u *url.URL, dialIPs []string) string {
@@ -448,9 +481,9 @@ func originPoolKey(u *url.URL, dialIPs []string) string {
 	return base + "|" + strings.Join(dialIPs, ",")
 }
 
-func (c *clientState) takeIdle(key string) *idleH2Conn {
-	var stale []*idleH2Conn
-	var chosen *idleH2Conn
+func (c *clientState) takeIdle(key string) *idleH1Conn {
+	var stale []*idleH1Conn
+	var chosen *idleH1Conn
 	now := time.Now()
 	c.mu.Lock()
 	if !c.closed {
@@ -458,7 +491,7 @@ func (c *clientState) takeIdle(key string) *idleH2Conn {
 		for len(list) > 0 {
 			last := list[len(list)-1]
 			list = list[:len(list)-1]
-			if now.Sub(last.lastUsed) > idleConnTTL || !last.cc.CanTakeNewRequest() {
+			if now.Sub(last.lastUsed) > idleConnTTL {
 				stale = append(stale, last)
 				continue
 			}
@@ -478,8 +511,8 @@ func (c *clientState) takeIdle(key string) *idleH2Conn {
 	return chosen
 }
 
-func (c *clientState) putIdle(key string, conn net.Conn, cc *http2.ClientConn) bool {
-	if conn == nil || cc == nil || !cc.CanTakeNewRequest() {
+func (c *clientState) putIdle(key string, conn net.Conn, br *bufio.Reader) bool {
+	if conn == nil || br == nil {
 		return false
 	}
 	c.mu.Lock()
@@ -487,9 +520,9 @@ func (c *clientState) putIdle(key string, conn net.Conn, cc *http2.ClientConn) b
 		c.mu.Unlock()
 		return false
 	}
-	c.idle[key] = append(c.idle[key], &idleH2Conn{
+	c.idle[key] = append(c.idle[key], &idleH1Conn{
 		conn:     conn,
-		cc:       cc,
+		br:       br,
 		lastUsed: time.Now(),
 	})
 	c.mu.Unlock()

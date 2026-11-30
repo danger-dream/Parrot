@@ -17,9 +17,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/hpack"
 )
 
 func auditDrain(t *testing.T, s *requestState) ([]event, event) {
@@ -38,15 +35,14 @@ func auditDrain(t *testing.T, s *requestState) ([]event, event) {
 	t.Fatal("drain stalled")
 	return nil, event{}
 }
-func auditRaw(t *testing.T, handler func(net.Conn, *http2.Framer)) (string, clientConfig, *atomic.Int64) {
+func auditRawH1(t *testing.T, nextProtos []string, handler func(net.Conn)) (string, clientConfig, *atomic.Int64) {
 	t.Helper()
 	base := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	base.EnableHTTP2 = true
 	base.StartTLS()
 	cert := base.TLS.Certificates[0]
 	cfg := clientConfig{CAPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: base.Certificate().Raw}))}
 	base.Close()
-	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"h2"}})
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: nextProtos})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,14 +62,7 @@ func auditRaw(t *testing.T, handler func(net.Conn, *http2.Framer)) (string, clie
 				defer active.Delete(c)
 				defer c.Close()
 				c.SetDeadline(time.Now().Add(5 * time.Second))
-				p := make([]byte, len(http2.ClientPreface))
-				if _, e := io.ReadFull(c, p); e != nil {
-					return
-				}
-				if string(p) != http2.ClientPreface {
-					return
-				}
-				handler(c, http2.NewFramer(c, c))
+				handler(c)
 			}()
 		}
 	}()
@@ -142,17 +131,17 @@ func TestAuditHeaderWaitCancelAndTotal(t *testing.T) {
 	}
 }
 func TestAuditBlockedUploadCancelAndTimeout(t *testing.T) {
-	url, cfg, _ := auditRaw(t, func(c net.Conn, f *http2.Framer) {
-		f.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 0})
-		for {
-			if _, e := f.ReadFrame(); e != nil {
-				return
-			}
+	url, cfg, _ := auditRawH1(t, []string{"http/1.1"}, func(c net.Conn) {
+		tc := c.(*tls.Conn)
+		if err := tc.Handshake(); err != nil {
+			return
 		}
+		// Never read body so TCP send buffer fills and blocks req.Write.
+		time.Sleep(3 * time.Second)
 	})
 	for _, mode := range []string{"cancel", "write", "total"} {
 		t.Run(mode, func(t *testing.T) {
-			in := requestIn{Method: "POST", URL: url, Body: make([]byte, 1<<20)}
+			in := requestIn{Method: "POST", URL: url, Body: make([]byte, 16<<20)}
 			if mode == "write" {
 				in.WriteTimeout = .06
 			}
@@ -177,25 +166,17 @@ func TestAuditBlockedUploadCancelAndTimeout(t *testing.T) {
 	}
 }
 func TestAuditNoReplayResetGoAway(t *testing.T) {
-	for _, mode := range []string{"refused", "goaway"} {
+	for _, mode := range []string{"eof", "close_after_headers"} {
 		t.Run(mode, func(t *testing.T) {
 			var requests atomic.Int64
-			url, cfg, count := auditRaw(t, func(c net.Conn, f *http2.Framer) {
-				f.WriteSettings()
-				for {
-					fr, e := f.ReadFrame()
-					if e != nil {
-						return
-					}
-					if h, ok := fr.(*http2.HeadersFrame); ok {
-						requests.Add(1)
-						if mode == "refused" {
-							f.WriteRSTStream(h.StreamID, http2.ErrCodeRefusedStream)
-						} else {
-							f.WriteGoAway(0, http2.ErrCodeNo, nil)
-						}
-						return
-					}
+			url, cfg, count := auditRawH1(t, []string{"http/1.1"}, func(c net.Conn) {
+				r := bufio.NewReader(c)
+				if _, e := http.ReadRequest(r); e != nil {
+					return
+				}
+				requests.Add(1)
+				if mode == "close_after_headers" {
+					_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
 				}
 			})
 			s := requestFor(t, cfg, requestIn{Method: "POST", URL: url, Body: []byte("x"), Timeout: 1})
@@ -237,13 +218,79 @@ func TestAuditCertHostnameAndALPN(t *testing.T) {
 	if e.Code != "certificate" || e.Dispatched {
 		t.Fatal(e)
 	}
-	base := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("h1 fallback") }))
+	// Verify ClientHello offers strictly ["http/1.1"] and never negotiates h2 even when server supports both.
+	var offered []string
+	var proto string
+	base := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proto = r.Proto
+		w.WriteHeader(200)
+	}))
+	base.EnableHTTP2 = true
+	base.TLS = &tls.Config{
+		GetConfigForClient: func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+			offered = append([]string(nil), chi.SupportedProtos...)
+			return nil, nil
+		},
+	}
+	base.StartTLS()
 	defer base.Close()
 	cfg.CAPEM = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: base.Certificate().Raw}))
 	s = requestFor(t, cfg, requestIn{Method: "GET", URL: base.URL})
 	_, e = auditDrain(t, s)
-	if e.Dispatched || !strings.Contains(e.Message, "did not negotiate h2") {
+	if e.Kind != "eof" {
 		t.Fatal(e)
+	}
+	if len(offered) != 1 || offered[0] != "http/1.1" || proto != "HTTP/1.1" {
+		t.Fatalf("offered=%v proto=%q", offered, proto)
+	}
+}
+func TestAuditH1KeepAliveReuseAndStaleRecovery(t *testing.T) {
+	var handshakes atomic.Int64
+	var closeFirst atomic.Bool
+	base := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/close" {
+			w.Header().Set("Connection", "close")
+		}
+		_, _ = io.WriteString(w, "ok")
+	}))
+	base.Config.ConnState = func(c net.Conn, st http.ConnState) {
+		if st == http.StateNew {
+			handshakes.Add(1)
+		}
+		if st == http.StateIdle && closeFirst.Swap(false) {
+			c.Close()
+		}
+	}
+	base.StartTLS()
+	defer base.Close()
+	cfg := clientConfig{CAPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: base.Certificate().Raw}))}
+	cid := newClient(cfg)
+	defer closeClient(cid)
+
+	doReq := func(path string) {
+		rid, err := startRequest(cid, requestIn{Method: "GET", URL: base.URL + path, Timeout: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := getRequest(rid)
+		_, end := auditDrain(t, s)
+		closeRequest(rid)
+		if end.Kind != "eof" {
+			t.Fatalf("path=%s end=%+v", path, end)
+		}
+	}
+	doReq("/1")
+	doReq("/2")
+	if handshakes.Load() != 1 {
+		t.Fatalf("expected HTTP/1.1 Keep-Alive reuse (1 handshake), got %d", handshakes.Load())
+	}
+	// Server closes idle connection before 3rd request; probeAlive must redial cleanly without failure.
+	closeFirst.Store(true)
+	doReq("/3")
+	time.Sleep(30 * time.Millisecond)
+	doReq("/4")
+	if handshakes.Load() < 2 {
+		t.Fatalf("expected redial after server closed idle conn, handshakes=%d", handshakes.Load())
 	}
 }
 func TestAuditSlowConsumerDoesNotReadTimeout(t *testing.T) {
@@ -319,27 +366,18 @@ func TestAuditOversizedProxyHeader(t *testing.T) {
 	}
 }
 func TestAuditEarlyResponseUploadedOrder(t *testing.T) {
-	url, cfg, _ := auditRaw(t, func(c net.Conn, f *http2.Framer) {
-		f.WriteSettings(http2.Setting{ID: http2.SettingInitialWindowSize, Val: 0})
+	url, cfg, _ := auditRawH1(t, []string{"http/1.1"}, func(c net.Conn) {
+		r := bufio.NewReader(c)
+		// Read only request line + headers, then reply 413 immediately without draining the 4MiB body.
 		for {
-			fr, e := f.ReadFrame()
-			if e != nil {
-				return
-			}
-			if h, ok := fr.(*http2.HeadersFrame); ok {
-				var b bytes.Buffer
-				enc := hpack.NewEncoder(&b)
-				enc.WriteField(hpack.HeaderField{Name: ":status", Value: "413"})
-				f.WriteHeaders(http2.HeadersFrameParam{StreamID: h.StreamID, BlockFragment: b.Bytes(), EndHeaders: true, EndStream: true})
-				for {
-					if _, e = f.ReadFrame(); e != nil {
-						return
-					}
-				}
+			line, e := r.ReadString('\n')
+			if e != nil || line == "\r\n" {
+				break
 			}
 		}
+		_, _ = io.WriteString(c, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
 	})
-	s := requestFor(t, cfg, requestIn{Method: "POST", URL: url, Body: make([]byte, 1<<20), Timeout: 1, WriteTimeout: .1})
+	s := requestFor(t, cfg, requestIn{Method: "POST", URL: url, Body: make([]byte, 4<<20), Timeout: 2, WriteTimeout: .5})
 	es, end := auditDrain(t, s)
 	t.Logf("early response events=%+v terminal=%+v", es, end)
 	if end.Kind != "eof" {

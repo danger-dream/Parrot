@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { ChevronDown, ChevronUp, GripVertical } from '@lucide/vue'
-import { compact, pctValue, usd } from '@/utils/format'
+import { compact, dateTime, dayLabel, pctValue, usd } from '@/utils/format'
 import Badge from '@/components/ui/Badge.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
 import OAuthPauseSummary from '@/components/OAuthPauseSummary.vue'
@@ -77,7 +77,7 @@ const projection = computed(() => card.value?.weeklyProjection || null)
 
     <div v-if="period" class="local">
       <p class="lrow">
-        <span class="lk">本期</span>
+        <span class="lk" :title="`自 ${dateTime(period.since)} 起`">{{ period.label }} · {{ dayLabel(period.since) }} 起</span>
         <template v-if="stats && stats.total">
           <span class="mono">↑{{ compact(promptTokens(stats)) }}</span>
           <span class="mono">↓{{ compact(stats.outputTokens) }}</span>
