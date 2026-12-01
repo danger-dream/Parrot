@@ -248,6 +248,14 @@ class OAuthAccountOrchestrationControlMixin:
         tolerate_evaluation_error: bool = False,
     ) -> dict:
         """Own fetch, provider enrichment, persistence and quota evaluation."""
+        account = self.backend.get_account(account_id)
+        if account and self.backend.provider_of(account) == "antigravity":
+            from src.oauth import antigravity as ag_provider
+            if not ag_provider.is_oauth_enabled():
+                raise ManagementError(
+                    ManagementErrorCode.INVALID_OPERATION_STATE,
+                    ag_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+                )
         provider = self.backend.provider_of(account_id)
         details = None
         detail_error = None
@@ -438,9 +446,19 @@ class OAuthAccountOrchestrationControlMixin:
         *,
         continue_on_error: bool = False,
     ) -> dict:
+        from src.oauth import antigravity as ag_provider
+
         results = []
-        refreshed = failed = 0
+        refreshed = failed = skipped = 0
         for account_id in account_ids:
+            if (
+                continue_on_error
+                and self.backend.provider_of(account_id) == "antigravity"
+                and not ag_provider.is_oauth_enabled()
+            ):
+                skipped += 1
+                results.append({"accountId": account_id, "status": "skipped", "reason": "channel_disabled"})
+                continue
             try:
                 self._refresh_usage_account(account_id)
             except Exception:
@@ -461,9 +479,85 @@ class OAuthAccountOrchestrationControlMixin:
                     pass
             refreshed += 1
             results.append({"accountId": account_id, "status": "refreshed"})
-        return {
+        out = {
             "accounts": results,
             "total": len(results),
             "refreshed": refreshed,
             "failed": failed,
         }
+        if skipped:
+            out["skipped"] = skipped
+        return out
+
+    def get_settings(self, context: ManagementContext):
+        from src.management_control.oauth.models import CchMode, OAuthSettings
+        from src.management_control.oauth.control import _revision
+
+        self._require(context, Capability.READ)
+        enabled, interval, threshold, mode, fingerprint_enabled = self.backend.get_settings()
+        raw = (enabled, interval, threshold, mode, fingerprint_enabled)
+        return OAuthSettings(
+            enabled, interval, threshold, CchMode(mode), fingerprint_enabled, _revision(raw),
+        )
+
+    def update_settings(
+        self,
+        context: ManagementContext,
+        *,
+        quota_enabled: bool | None = None,
+        interval_seconds: int | None = None,
+        threshold_percent: float | None = None,
+        cch_mode=None,
+        antigravity_tls_fingerprint_enabled: bool | None = None,
+        expected_revision: str | None = None,
+    ):
+        from src.management_auth.principal import AuthMethod
+
+        self._require(context, Capability.WRITE)
+        if context.actor.auth_method is AuthMethod.TELEGRAM_ADMIN:
+            current = self.get_settings(context)
+            if expected_revision and expected_revision != current.revision:
+                raise ManagementError(ManagementErrorCode.REVISION_CONFLICT)
+            if interval_seconds is not None and not 10 <= interval_seconds <= 86400:
+                raise ManagementError(ManagementErrorCode.VALIDATION_FAILED)
+            if threshold_percent is not None and not 1 <= threshold_percent <= 100:
+                raise ManagementError(ManagementErrorCode.VALIDATION_FAILED)
+            self.backend.update_settings(
+                quota_enabled=quota_enabled,
+                interval_seconds=interval_seconds,
+                threshold_percent=threshold_percent,
+                cch_mode=cch_mode.value if cch_mode else None,
+                antigravity_tls_fingerprint_enabled=antigravity_tls_fingerprint_enabled,
+            )
+            self._audit(context, "oauth.settings.update", "oauthSettings")
+            return self.get_settings(context)
+        try:
+            current = self.get_settings(context)
+            if expected_revision and expected_revision != current.revision:
+                raise ManagementError(ManagementErrorCode.REVISION_CONFLICT)
+            if interval_seconds is not None and not 10 <= interval_seconds <= 86400:
+                raise ManagementError(ManagementErrorCode.VALIDATION_FAILED)
+            if threshold_percent is not None and not 1 <= threshold_percent <= 100:
+                raise ManagementError(ManagementErrorCode.VALIDATION_FAILED)
+            expected = (
+                current.quota_monitor_enabled,
+                current.quota_monitor_interval_seconds,
+                current.quota_monitor_threshold_percent,
+                current.cch_mode.value,
+                current.antigravity_tls_fingerprint_enabled,
+            )
+            outcome = self.backend.update_settings_conditional(
+                expected,
+                quota_enabled=quota_enabled,
+                interval_seconds=interval_seconds,
+                threshold_percent=threshold_percent,
+                cch_mode=cch_mode.value if cch_mode else None,
+                antigravity_tls_fingerprint_enabled=antigravity_tls_fingerprint_enabled,
+            )
+            self._raise_conditional_status(outcome)
+            result = self.get_settings(context)
+        except BaseException:
+            self._audit(context, "oauth.settings.update", "oauthSettings", "failed")
+            raise
+        self._audit(context, "oauth.settings.update", "oauthSettings")
+        return result

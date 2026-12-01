@@ -87,9 +87,14 @@ def sources(cfg: dict | None = None, *, kind: str = 'image') -> list[ImageSource
             out.append(ImageSource(model, real, entry.get('providerId') or 'openai', key,
                 entry['name'], enabled and bool(entry.get('enabled', True)) and not entry.get('disabled_reason') and generation not in (images.get('disabledSources') or []),
                 model_state.is_source_enabled(key, model, cfg), generation))
+    from .oauth import antigravity as ag_provider
+
+    ag_enabled = ag_provider.is_oauth_enabled(cfg)
     for account in cfg.get('oauthAccounts') or []:
         provider = account.get('provider', 'anthropic')
         if provider not in (('openai', 'xai', 'antigravity') if kind == 'image' else ('xai',)): continue
+        if provider == 'antigravity' and not ag_enabled:
+            continue
         key = 'oauth:' + account_key(account)
         label = oauth_source_label(account, cfg)
         state = media_config.oauth_state(account, kind, cfg)

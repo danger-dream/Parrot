@@ -186,6 +186,13 @@ class OAuthControl(
         defer_post_save: bool = False,
     ) -> dict:
         self._require(context, Capability.SECRETS_WRITE)
+        if self.backend.provider_of(entry) == "antigravity":
+            from src.oauth import antigravity as ag_provider
+            if not ag_provider.is_oauth_enabled():
+                raise ManagementError(
+                    ManagementErrorCode.INVALID_OPERATION_STATE,
+                    ag_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+                )
         self._ensure_legacy_identity_safe(entry)
         result = self.backend.add_account_if_absent(copy.deepcopy(entry))
         if result.get("status") == "added":
@@ -211,6 +218,13 @@ class OAuthControl(
         authenticated_login: bool = False,
     ) -> dict:
         self._require(context, Capability.SECRETS_WRITE)
+        if self.backend.provider_of(entry) == "antigravity":
+            from src.oauth import antigravity as ag_provider
+            if not ag_provider.is_oauth_enabled():
+                raise ManagementError(
+                    ManagementErrorCode.INVALID_OPERATION_STATE,
+                    ag_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+                )
         self._ensure_legacy_identity_safe(entry)
         result = (self.backend.replace_exact_identity_conditional(account_id, copy.deepcopy(entry), expected_account,
                       **({"authenticated_login": True} if authenticated_login else {}))
@@ -234,7 +248,14 @@ class OAuthControl(
         reason: str | None = None,
     ) -> None:
         self._require(context, Capability.WRITE)
-        self._legacy_account(account_id)
+        acc = self._legacy_account(account_id)
+        if enabled and self.backend.provider_of(acc) == "antigravity":
+            from src.oauth import antigravity as ag_provider
+            if not ag_provider.is_oauth_enabled():
+                raise ManagementError(
+                    ManagementErrorCode.INVALID_OPERATION_STATE,
+                    ag_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+                )
         self.backend.set_enabled(account_id, enabled, reason=reason)
         self._audit(context, "oauth.account.enable", account_id)
 
@@ -251,7 +272,14 @@ class OAuthControl(
 
     def reset_quota_now(self, context: ManagementContext, account_id: str) -> dict:
         self._require(context, Capability.DESTRUCTIVE)
-        self._legacy_account(account_id)
+        acc = self._legacy_account(account_id)
+        if self.backend.provider_of(acc) == "antigravity":
+            from src.oauth import antigravity as ag_provider
+            if not ag_provider.is_oauth_enabled():
+                raise ManagementError(
+                    ManagementErrorCode.INVALID_OPERATION_STATE,
+                    ag_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+                )
         result = self.backend.reset_quota(account_id)
         self._audit(context, "oauth.quota.reset", account_id)
         return result
@@ -279,15 +307,22 @@ class OAuthControl(
         models = self.backend.account_model_selection(account).get("models") or []
         reason = account.get("disabled_reason")
         disabled_until = utc_datetime(account.get("disabled_until"))
+        ag_channel_disabled = False
+        if provider is OAuthProvider.ANTIGRAVITY:
+            from src.oauth import antigravity as ag_provider
+            ag_channel_disabled = not ag_provider.is_oauth_enabled()
         persistent = pause_display.account_restriction(provider.value, account)
         pause = self.backend.cooldown_state(f"oauth:{account_id}", ACCOUNT_SCOPE) or {}
         if not reason:
-            until = utc_datetime(pause.get("cooldown_until"))
-            if until is not None and until > self._clock():
-                if is_account_restriction(provider.value, pause):
-                    reason, disabled_until = "供应商限制", until
-                else:
-                    reason, disabled_until = "account_paused", until
+            if ag_channel_disabled:
+                reason = "渠道开关已关闭"
+            else:
+                until = utc_datetime(pause.get("cooldown_until"))
+                if until is not None and until > self._clock():
+                    if is_account_restriction(provider.value, pause):
+                        reason, disabled_until = "供应商限制", until
+                    else:
+                        reason, disabled_until = "account_paused", until
         return OAuthAccountSummary(
             account_id=account_id,
             provider=provider,
@@ -297,7 +332,7 @@ class OAuthControl(
             disabled_reason=sanitize_text(reason) if reason else None,
             disabled_until=disabled_until,
             max_concurrent=max(0, int(account.get("maxConcurrent") or 0)),
-            available=bool(account.get("enabled", True)) and not reason and (provider is not OAuthProvider.ZHIPU or bool((account.get("model_key") or account.get("project_key_id"))) and (account.get("credential_mode") == "api_key" or account.get("entitlement") == "available")),
+            available=bool(account.get("enabled", True)) and not ag_channel_disabled and not reason and (provider is not OAuthProvider.ZHIPU or bool((account.get("model_key") or account.get("project_key_id"))) and (account.get("credential_mode") == "api_key" or account.get("entitlement") == "available")),
             quota_limited=reason == "quota",
             invalid=invalid_account(account, provider.value),
             model_count=len(models),
@@ -519,6 +554,13 @@ class OAuthControl(
     def refresh_token(self, context: ManagementContext, account_id: str) -> OAuthMutationResult:
         self._require(context, Capability.WRITE)
         account = self._account(account_id)
+        if self.backend.provider_of(account) == "antigravity":
+            from src.oauth import antigravity as ag_provider
+            if not ag_provider.is_oauth_enabled():
+                raise ManagementError(
+                    ManagementErrorCode.INVALID_OPERATION_STATE,
+                    ag_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+                )
         if not self._refresh_enabled_for(self.backend.provider_of(account)):
             raise ManagementError(ManagementErrorCode.INVALID_OPERATION_STATE,
                 fields=[ErrorField("instance", "REFRESH_DISABLED", "PARROT_NO_REFRESH=1; no refresh was performed")])
@@ -571,7 +613,14 @@ class OAuthControl(
         self, context: ManagementContext, account_id: str, store: OperationStore,
     ) -> ManagementOperation:
         self._require(context, Capability.WRITE)
-        self._account(account_id)
+        account = self._account(account_id)
+        if self.backend.provider_of(account) == "antigravity":
+            from src.oauth import antigravity as ag_provider
+            if not ag_provider.is_oauth_enabled():
+                raise ManagementError(
+                    ManagementErrorCode.INVALID_OPERATION_STATE,
+                    ag_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+                )
         return self._start_operation(
             context, store, kind="oauth.usage.refresh", worker=lambda: self._refresh_usage_worker([account_id]),
         )
@@ -886,13 +935,27 @@ class OAuthControl(
     ) -> ManagementOperation:
         self._require(context, Capability.WRITE)
         from src import oauth_manager
-        expected = oauth_manager.account_state_key(self._account(account_id))
+        account = self._account(account_id)
+        if self.backend.provider_of(account) == "antigravity":
+            from src.oauth import antigravity as ag_provider
+            if not ag_provider.is_oauth_enabled():
+                raise ManagementError(
+                    ManagementErrorCode.INVALID_OPERATION_STATE,
+                    ag_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+                )
+        expected = oauth_manager.account_state_key(account)
 
         def worker() -> dict:
             result = asyncio.run(self.backend.refresh_account_models(
                 account_id, expected_state_key=expected))
             action = str((result or {}).get("action") or "error")
             if action != "updated":
+                if action == "skipped:channel_disabled":
+                    from src.oauth import antigravity as ag_provider
+                    raise ManagementError(
+                        ManagementErrorCode.INVALID_OPERATION_STATE,
+                        ag_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+                    )
                 if action == "timeout":
                     raise ManagementError(
                         ManagementErrorCode.UPSTREAM_TIMEOUT, retryable=True,
@@ -909,74 +972,3 @@ class OAuthControl(
             return result
 
         return self._start_operation(context, store, kind="oauth.models.sync", worker=worker)
-
-    def get_settings(self, context: ManagementContext) -> OAuthSettings:
-        self._require(context, Capability.READ)
-        enabled, interval, threshold, mode, fingerprint_enabled = self.backend.get_settings()
-        raw = (enabled, interval, threshold, mode, fingerprint_enabled)
-        return OAuthSettings(
-            enabled, interval, threshold, CchMode(mode), fingerprint_enabled, _revision(raw),
-        )
-
-    def update_settings(
-        self,
-        context: ManagementContext,
-        *,
-        quota_enabled: bool | None = None,
-        interval_seconds: int | None = None,
-        threshold_percent: float | None = None,
-        cch_mode: CchMode | None = None,
-        antigravity_tls_fingerprint_enabled: bool | None = None,
-        expected_revision: str | None = None,
-    ) -> OAuthSettings:
-        self._require(context, Capability.WRITE)
-        if context.actor.auth_method is AuthMethod.TELEGRAM_ADMIN:
-            # Preserve the frozen Telegram setter path, including fake/domain
-            # callback behavior.  Management API requests use the atomic CAS
-            # path below even when If-Match is omitted.
-            current = self.get_settings(context)
-            if expected_revision and expected_revision != current.revision:
-                raise ManagementError(ManagementErrorCode.REVISION_CONFLICT)
-            if interval_seconds is not None and not 10 <= interval_seconds <= 86400:
-                raise ManagementError(ManagementErrorCode.VALIDATION_FAILED)
-            if threshold_percent is not None and not 1 <= threshold_percent <= 100:
-                raise ManagementError(ManagementErrorCode.VALIDATION_FAILED)
-            self.backend.update_settings(
-                quota_enabled=quota_enabled,
-                interval_seconds=interval_seconds,
-                threshold_percent=threshold_percent,
-                cch_mode=cch_mode.value if cch_mode else None,
-                antigravity_tls_fingerprint_enabled=antigravity_tls_fingerprint_enabled,
-            )
-            self._audit(context, "oauth.settings.update", "oauthSettings")
-            return self.get_settings(context)
-        try:
-            current = self.get_settings(context)
-            if expected_revision and expected_revision != current.revision:
-                raise ManagementError(ManagementErrorCode.REVISION_CONFLICT)
-            if interval_seconds is not None and not 10 <= interval_seconds <= 86400:
-                raise ManagementError(ManagementErrorCode.VALIDATION_FAILED)
-            if threshold_percent is not None and not 1 <= threshold_percent <= 100:
-                raise ManagementError(ManagementErrorCode.VALIDATION_FAILED)
-            expected = (
-                current.quota_monitor_enabled,
-                current.quota_monitor_interval_seconds,
-                current.quota_monitor_threshold_percent,
-                current.cch_mode.value,
-                current.antigravity_tls_fingerprint_enabled,
-            )
-            outcome = self.backend.update_settings_conditional(
-                expected,
-                quota_enabled=quota_enabled,
-                interval_seconds=interval_seconds,
-                threshold_percent=threshold_percent,
-                cch_mode=cch_mode.value if cch_mode else None,
-                antigravity_tls_fingerprint_enabled=antigravity_tls_fingerprint_enabled,
-            )
-            self._raise_conditional_status(outcome)
-            result = self.get_settings(context)
-        except BaseException:
-            self._audit(context, "oauth.settings.update", "oauthSettings", "failed")
-            raise
-        self._audit(context, "oauth.settings.update", "oauthSettings")
-        return result

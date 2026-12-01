@@ -344,7 +344,15 @@ class ModelCenterControl(DomainControl):
                     if outbound in selection.get("models", ()):
                         aliases_by_target.setdefault(outbound, []).append(alias)
             label = str(account.get("label") or account_id)
-            container_enabled = bool(account.get("enabled", True)) and not bool(account.get("disabled_reason"))
+            ag_channel_disabled = False
+            if provider == "antigravity":
+                from src.oauth import antigravity as ag_provider
+                ag_channel_disabled = not ag_provider.is_oauth_enabled(cfg)
+            container_enabled = (
+                bool(account.get("enabled", True))
+                and not bool(account.get("disabled_reason"))
+                and not ag_channel_disabled
+            )
             disabled = set(selection.get("disabled_models") or ())
             # The public ZCode catalog is not an account's entitlement. Keep
             # every catalog row visible, but use the same eligibility as routing.
@@ -380,11 +388,13 @@ class ModelCenterControl(DomainControl):
                     restrictions=tuple(fact for fact in (*account_gates, pause_display.runtime_restriction(
                         provider, exact.get(model_names.canonical_id(provider, outbound)) or {}, now_ms=now_ms,
                     )) if fact),
-                    unavailable_reason="account_restricted" if account_restricted else (
-                        "account_paused" if account_paused else (
-                            "model_key_missing" if not (account.get("model_key") or account.get("project_key_id")) else
-                            "entitlement_" + str(account.get("entitlement") or "unknown")
-                        ) if zhipu_effective is not None and outbound not in zhipu_effective and source_enabled else None
+                    unavailable_reason="channel_disabled" if ag_channel_disabled else (
+                        "account_restricted" if account_restricted else (
+                            "account_paused" if account_paused else (
+                                "model_key_missing" if not (account.get("model_key") or account.get("project_key_id")) else
+                                "entitlement_" + str(account.get("entitlement") or "unknown")
+                            ) if zhipu_effective is not None and outbound not in zhipu_effective and source_enabled else None
+                        )
                     ),
                 ))
 

@@ -102,6 +102,7 @@ def validate_request(parsed: Any, *, action: str) -> None:
 
 async def prepare_edit_inputs(parsed: Any) -> Any:
     """Resolve and validate references before any paid AG generation attempt."""
+    ag_provider.require_oauth_enabled()
     import copy
 
     prepared = copy.copy(parsed)
@@ -288,6 +289,8 @@ def _decoded_body_headers(headers: Any) -> dict[str, str]:
 
 
 def _validate_image_dispatch(state_key: str, base_url: str) -> None:
+    if not ag_provider.is_oauth_enabled():
+        raise DispatchGuardError(400, "invalid_request_error", ag_provider.ANTIGRAVITY_DISABLED_MESSAGE, scope="candidate")
     from .. import channel_state, oauth_manager
     from .quota import guard_account_validation
 

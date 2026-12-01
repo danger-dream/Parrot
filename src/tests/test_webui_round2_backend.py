@@ -256,7 +256,9 @@ def _admin():
 
 
 @pytest.mark.parametrize("provider", ["claude", "openai", "xai", "cursor", "antigravity"])
-def test_item1_browser_flows_poll_and_cancel(provider):
+def test_item1_browser_flows_poll_and_cancel(provider, monkeypatch):
+    from src.oauth import antigravity as ag_provider
+    monkeypatch.setattr(ag_provider, "is_oauth_enabled", lambda cfg=None: True)
     from src.management_control.oauth import OAuthProvider
     from src.tests.management_oauth_fakes import build_control
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 
 _MODEL_ENUM = re.compile(r"MODEL_[A-Z0-9_]+\Z")
+_MODEL_PROVIDER = re.compile(r"MODEL_PROVIDER_[A-Z0-9_]+\Z")
 
 
 def disabled(model: str, record: dict) -> bool:
@@ -12,6 +13,10 @@ def disabled(model: str, record: dict) -> bool:
 
 def model_enum(value: object) -> str:
     return value if isinstance(value, str) and _MODEL_ENUM.fullmatch(value) else ""
+
+
+def model_provider(value: object) -> str:
+    return value if isinstance(value, str) and _MODEL_PROVIDER.fullmatch(value) else ""
 
 
 def thinking_level(value: object) -> str | int | None:

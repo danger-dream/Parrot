@@ -344,7 +344,23 @@ def _file_part_from_content_item(item: dict, typ: str) -> dict[str, Any] | None:
     return None
 
 
-def _tool_output_parts(output: Any) -> tuple[dict, list[dict]]:
+def _format_antigravity_tool_output(output: Any) -> str:
+    if output is None:
+        return ""
+    if isinstance(output, str):
+        try:
+            parsed = json.loads(output)
+        except json.JSONDecodeError:
+            return output
+        if isinstance(parsed, dict) and len(parsed) == 1 and isinstance(parsed.get("output"), str):
+            return parsed["output"]
+        return output
+    if isinstance(output, dict) and len(output) == 1 and isinstance(output.get("output"), str):
+        return output["output"]
+    return _json_dumps(output)
+
+
+def _tool_output_parts(output: Any, *, antigravity_policy: bool = True) -> tuple[dict, list[dict]]:
     """Extract only protocol content parts, never image-shaped tool JSON data."""
     from ..openai.transform.guard import GuardError
     from . import remote_image
@@ -377,7 +393,10 @@ def _tool_output_parts(output: Any) -> tuple[dict, list[dict]]:
                     "Antigravity tool results support text and images, not opaque files or unknown content parts",
                     scope="candidate", code="antigravity_unsupported_tool_result",
                 )
-        return {"result": "\n".join(texts)}, images
+        key = "output" if antigravity_policy else "result"
+        return {key: "\n".join(texts)}, images
+    if antigravity_policy:
+        return {"output": _format_antigravity_tool_output(output)}, images
     if isinstance(output, str):
         try:
             response = json.loads(output)
@@ -699,6 +718,103 @@ def _restore_tool_identity(item: dict, plan: Any = None) -> dict:
     return restore_output_item(item, plan)
 
 
+def _is_fr_only_content(content: dict[str, Any]) -> bool:
+    parts = content.get("parts")
+    return isinstance(parts, list) and bool(parts) and all(
+        isinstance(p, dict) and ("functionResponse" in p or "function_response" in p)
+        for p in parts
+    )
+
+
+def _normalize_model_parts(raw_parts: list[dict[str, Any]], *, claude: bool) -> list[dict[str, Any]]:
+    """Align Hub 2.36.0 model-turn replay: Claude keeps thought=True and attaches
+    the turn signature to the following non-thought part; Gemini drops thought
+    prose while preserving its signature on the following call/text part."""
+    out: list[dict[str, Any]] = []
+    pending_sig = ""
+    for part in raw_parts:
+        if not isinstance(part, dict):
+            continue
+        if part.get("thought") is True:
+            sig = _part_thought_signature(part)
+            if sig:
+                pending_sig = sig
+            text = str(part.get("text") or "")
+            if claude and text:
+                out.append({"text": text, "thought": True})
+            continue
+        cloned = dict(part)
+        if pending_sig and not _part_thought_signature(cloned):
+            cloned["thoughtSignature"] = pending_sig
+            pending_sig = ""
+        out.append(cloned)
+    if pending_sig:
+        attached = False
+        for existing in reversed(out):
+            if existing.get("thought") is not True and not _part_thought_signature(existing):
+                existing["thoughtSignature"] = pending_sig
+                attached = True
+                break
+        if not attached:
+            if claude and out and out[-1].get("thought") is True:
+                out[-1]["thoughtSignature"] = pending_sig
+            else:
+                out.append({"text": "", "thoughtSignature": pending_sig})
+    return out
+
+
+def _normalize_antigravity_contents(
+    contents: list[dict[str, Any]], *, claude: bool,
+) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    idx = 0
+    total = len(contents)
+    while idx < total:
+        cur = contents[idx]
+        role = cur.get("role")
+        parts = cur.get("parts") or []
+        if role == "model" and not _is_fr_only_content(cur):
+            grouped_parts = list(parts)
+            idx += 1
+            while idx < total and contents[idx].get("role") == "model" and not _is_fr_only_content(contents[idx]):
+                grouped_parts.extend(contents[idx].get("parts") or [])
+                idx += 1
+            merged = _normalize_model_parts(grouped_parts, claude=claude)
+            if merged:
+                normalized.append({"role": "model", "parts": merged})
+            continue
+        if _is_fr_only_content(cur):
+            fr_parts = list(parts)
+            trailing_images: list[dict[str, Any]] = []
+            idx += 1
+            while idx < total:
+                nxt = contents[idx]
+                if _is_fr_only_content(nxt) and nxt.get("role") == role:
+                    fr_parts.extend(nxt.get("parts") or [])
+                    idx += 1
+                    continue
+                if nxt.get("_ag_tool_images"):
+                    trailing_images.extend(nxt.get("parts") or [])
+                    idx += 1
+                    continue
+                break
+            if claude:
+                normalized.append({"role": "user", "parts": [*fr_parts, *trailing_images]})
+            else:
+                normalized.append({"role": "model", "parts": fr_parts})
+                if trailing_images:
+                    normalized.append({"role": "user", "parts": trailing_images})
+            continue
+        if cur.get("_ag_tool_images"):
+            if parts:
+                normalized.append({"role": "user", "parts": list(parts)})
+            idx += 1
+            continue
+        normalized.append(cur)
+        idx += 1
+    return normalized
+
+
 def responses_to_gemini(payload: dict, *, antigravity_policy: bool = True,
                         opaque_scope: ReplayScope | None = None, namespace_tool_map: Any = None) -> dict[str, Any]:
     """Convert an internal Responses-like request into Gemini generateContent.
@@ -809,8 +925,12 @@ def responses_to_gemini(payload: dict, *, antigravity_policy: bool = True,
                 or raw_name.startswith("codex_apps_")
             )
             if (not call_id or call_id not in call_names) and is_standalone_fco:
-                response, image_parts = _tool_output_parts(item.get("output"))
-                text_val = response if isinstance(response, str) else str(response)
+                response, image_parts = _tool_output_parts(item.get("output"), antigravity_policy=antigravity_policy)
+                text_val = (
+                    response["output"]
+                    if isinstance(response, dict) and set(response.keys()) == {"output"} and isinstance(response["output"], str)
+                    else response if isinstance(response, str) else str(response)
+                )
                 label = f"[{raw_name}]\n{text_val}" if raw_name else text_val
                 parts_list: list[dict[str, Any]] = []
                 if label:
@@ -820,18 +940,27 @@ def responses_to_gemini(payload: dict, *, antigravity_policy: bool = True,
                     contents.append({"role": "user", "parts": parts_list})
                 continue
             name = call_names.get(call_id) or raw_name or "tool"
-            response, image_parts = _tool_output_parts(item.get("output"))
+            response, image_parts = _tool_output_parts(item.get("output"), antigravity_policy=antigravity_policy)
             function_response: dict[str, Any] = {
                 "name": name,
-                "response": response if isinstance(response, dict) else {"result": response},
+                "response": response if isinstance(response, dict) else {"output" if antigravity_policy else "result": response},
             }
             if call_id:
                 function_response["id"] = call_id
-            contents.append({
-                "role": "user",
-                "parts": [{"functionResponse": function_response}, *image_parts],
-            })
+            if antigravity_policy:
+                fr_role = "user" if "claude" in model.lower() else "model"
+                contents.append({"role": fr_role, "parts": [{"functionResponse": function_response}]})
+                if image_parts:
+                    contents.append({"role": "user", "parts": image_parts, "_ag_tool_images": True})
+            else:
+                contents.append({
+                    "role": "user",
+                    "parts": [{"functionResponse": function_response}, *image_parts],
+                })
             continue
+
+    if antigravity_policy:
+        contents = _normalize_antigravity_contents(contents, claude="claude" in model.lower())
 
     tools_out: list[dict[str, Any]] = []
     declarations: list[dict[str, Any]] = []
@@ -898,14 +1027,22 @@ def responses_to_gemini(payload: dict, *, antigravity_policy: bool = True,
     return out
 
 
+def _fnv64a_signed(text: str) -> str:
+    h = 0xCBF29CE484222325
+    for b in text.encode("utf-8"):
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    if h >= 0x8000000000000000:
+        h -= 0x10000000000000000
+    return str(h)
+
+
 def format_session_id(anchor: str) -> str:
-    """Map a client conversation anchor to Antigravity's negative int64 sessionId."""
+    """Map a cascade/session anchor to Hub 2.36.0's signed FNV-1a 64-bit sessionId."""
     text = str(anchor or "").strip()
     if not text:
         return ""
-    digest = hashlib.sha256(f"parrot:antigravity:session\x00{text}".encode("utf-8")).digest()
-    value = int.from_bytes(digest[:8], "big") & 0x7FFFFFFFFFFFFFFF
-    return f"-{value}"
+    return _fnv64a_signed(text)
 
 
 def _stable_session_id(gemini: dict) -> str:
@@ -919,10 +1056,8 @@ def _stable_session_id(gemini: dict) -> str:
                 continue
             first = parts[0]
             if isinstance(first, dict) and isinstance(first.get("text"), str) and first["text"]:
-                digest = hashlib.sha256(first["text"].encode("utf-8")).digest()
-                value = int.from_bytes(digest[:8], "big") & 0x7FFFFFFFFFFFFFFF
-                return f"-{value}"
-    return f"-{int.from_bytes(uuid.uuid4().bytes[:8], 'big') & 0x7FFFFFFFFFFFFFFF}"
+                return _fnv64a_signed(first["text"])
+    return _fnv64a_signed(str(uuid.uuid4()))
 
 
 def is_image_model(model: str) -> bool:
@@ -951,11 +1086,6 @@ def wrap_cloud_code(
     model_low = str(model or "").lower()
     claude = "claude" in model_low
     if claude:
-        tool_config = request.setdefault("toolConfig", {})
-        if isinstance(tool_config, dict):
-            fcc = tool_config.setdefault("functionCallingConfig", {})
-            if isinstance(fcc, dict) and not fcc.get("mode"):
-                fcc["mode"] = "VALIDATED"
         gen = request.get("generationConfig")
         thinking = gen.get("thinkingConfig") if isinstance(gen, dict) else None
         if isinstance(thinking, dict) and thinking.get("thinkingBudget") is not None:
@@ -1058,6 +1188,36 @@ def _finish_to_status(reason: str | None) -> tuple[str, dict | None]:
 
 def _is_canned_gemini_filter_block(text: str | None) -> bool:
     return str(text or "").lstrip().startswith("This request was blocked by Gemini's filters.")
+
+
+def _is_canned_account_restricted(text: str | None) -> bool:
+    return str(text or "").lstrip().startswith("Request is blocked due to the account restrictions")
+
+
+def _is_canned_model_retired(text: str | None) -> bool:
+    return " is no longer available. Please switch to " in str(text or "")
+
+
+def _is_canned_client_unsupported(text: str | None) -> bool:
+    return str(text or "").lstrip().startswith("This version of Antigravity is no longer supported.")
+
+
+def _canned_roleless_notice_error(content: dict[str, Any], reason: str | None) -> tuple[str, str] | None:
+    if content.get("role"):
+        return None
+    parts = content.get("parts")
+    if not isinstance(parts, list) or len(parts) != 1 or not isinstance(parts[0], dict):
+        return None
+    text = parts[0].get("text")
+    if not isinstance(text, str) or not text:
+        return None
+    if _is_canned_account_restricted(text):
+        return "antigravity_account_restricted", "Antigravity account is restricted by upstream policy"
+    if _is_canned_client_unsupported(text):
+        return "antigravity_client_unsupported", "Antigravity client version is no longer supported by upstream"
+    if not reason and _is_canned_model_retired(text):
+        return "antigravity_model_retired", "Antigravity model is no longer available"
+    return None
 
 
 def _terminal_details(
@@ -1224,13 +1384,16 @@ def gemini_to_responses(payload: dict, *, model: str, namespace_tool_map: Any = 
     if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
         candidate = candidates[0]
     content = candidate.get("content") if isinstance(candidate.get("content"), dict) else {}
-    parts = content.get("parts") if isinstance(content.get("parts"), list) else []
+    reason = candidate.get("finishReason") or candidate.get("finish_reason")
+    canned_notice = _canned_roleless_notice_error(content, reason)
+    parts = [] if canned_notice else (content.get("parts") if isinstance(content.get("parts"), list) else [])
     items = [_restore_tool_identity(item, namespace_tool_map) for item in gemini_parts_to_output_items(
         parts, opaque_scope=opaque_scope, namespace_tool_map=namespace_tool_map,
     )]
-    reason = candidate.get("finishReason") or candidate.get("finish_reason")
     feedback = data.get("promptFeedback", data.get("prompt_feedback"))
     error = data.get("error", payload.get("error"))
+    if canned_notice and error is None:
+        error = {"code": canned_notice[0], "message": canned_notice[1]}
     invalid_calls = [it for it in items if it["type"] == "function_call" and not _complete_call(it)]
     if invalid_calls and reason == "STOP" and error is None:
         error = {"code": "gemini_malformed_function_call", "message": "Invalid Gemini function call arguments"}
@@ -1316,10 +1479,12 @@ class GeminiStreamToResponses:
         # Trusted, per-attempt original error, separate from Responses/SSE text.
         self.google_error = None
         self.local_error_code = None
+        self.account_restricted = False
         # Per-attempt observation read by the failover runtime.
         self.request_failure: tuple[str, str] | None = None
         self.item_status = "completed"
         self.usage_meta: dict[str, Any] = {}
+        self.prior_usage_meta: dict[str, int] = {}
         self.usage: dict[str, Any] | None = None
 
     def _next_seq(self) -> int:
@@ -1393,6 +1558,8 @@ class GeminiStreamToResponses:
                 self.google_error = GoogleErrorObservation.capture(error)
             response = gemini_to_responses(payload, model=self.model, namespace_tool_map=self.namespace_tool_map,
                                            opaque_scope=self.opaque_scope)
+            if isinstance(response.get("error"), dict) and response["error"].get("code") == "antigravity_account_restricted":
+                self.account_restricted = True
             self.request_failure = request_failure_info(response)
             self._save_local_response(response)
             return _json_dumps(response).encode("utf-8")
@@ -1470,7 +1637,7 @@ class GeminiStreamToResponses:
         meta = data.get("usageMetadata") or data.get("usage_metadata")
         if isinstance(meta, dict):
             _merge_usage_metadata(self.usage_meta, meta)
-            self.usage = _usage_from_gemini(self.usage_meta)
+            self.usage = _usage_from_gemini(self._combined_usage_meta())
         if data.get("error") is not None:
             from .antigravity_errors import GoogleErrorObservation
             self.google_error = GoogleErrorObservation.capture(data["error"])
@@ -1486,6 +1653,14 @@ class GeminiStreamToResponses:
         if candidate.get("finishMessage"):
             self.finish_message = str(candidate["finishMessage"])
         content = candidate.get("content") if isinstance(candidate.get("content"), dict) else {}
+        canned_notice = _canned_roleless_notice_error(content, reason)
+        if canned_notice is not None:
+            code, msg = canned_notice
+            self.local_error_code = code
+            if code == "antigravity_account_restricted":
+                self.account_restricted = True
+            yield from self._finalize(error={"code": code, "message": msg})
+            return
         parts = content.get("parts") if isinstance(content.get("parts"), list) else []
         fc_seen = 0
         for part in parts:
@@ -1508,12 +1683,38 @@ class GeminiStreamToResponses:
             image = _inline_image_part(part)
             if image:
                 yield from self._on_image(image)
+        if self.finish_reason == "CONTINUATION" and self.upstream_error is None:
+            for key in (
+                "promptTokenCount", "candidatesTokenCount", "thoughtsTokenCount",
+                "cachedContentTokenCount", "totalTokenCount",
+            ):
+                val = self.usage_meta.get(key)
+                if type(val) in (int, float) and val > 0:
+                    self.prior_usage_meta[key] = self.prior_usage_meta.get(key, 0) + int(val)
+            self.usage_meta = {}
+            self.finish_reason = None
+            self.finish_message = None
+            return
         blocked = (self.prompt_feedback or {}).get("blockReason") or (self.prompt_feedback or {}).get("block_reason")
         terminal_reason = self.finish_reason and self.finish_reason != "FINISH_REASON_UNSPECIFIED"
         if self.upstream_error is not None or (blocked and blocked != "BLOCK_REASON_UNSPECIFIED"):
             yield from self._finalize()
         elif terminal_reason and not self.defer_completion and not _is_zero_usage_placeholder(meta, self.usage):
             yield from self._finalize()
+
+    def _combined_usage_meta(self) -> dict[str, Any]:
+        if not self.prior_usage_meta:
+            return self.usage_meta
+        combined: dict[str, Any] = dict(self.prior_usage_meta)
+        for key, val in self.usage_meta.items():
+            if type(val) in (int, float) and not isinstance(val, bool) and key in (
+                "promptTokenCount", "candidatesTokenCount", "thoughtsTokenCount",
+                "cachedContentTokenCount", "totalTokenCount",
+            ):
+                combined[key] = combined.get(key, 0) + int(val)
+            elif key not in combined:
+                combined[key] = val
+        return combined
 
     def _close_text(self) -> Iterator[bytes]:
         item = self.text_item

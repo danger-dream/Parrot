@@ -3174,6 +3174,24 @@ export interface paths {
         patch: operations["updateWebUiSettings"];
         trace?: never;
     };
+    "/api/management/v1/settings/channel-switches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Channel Switch Settings */
+        get: operations["getChannelSwitchSettings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update Channel Switch Settings */
+        patch: operations["updateChannelSwitchSettings"];
+        trace?: never;
+    };
     "/api/management/v1/search": {
         parameters: {
             query?: never;
@@ -5388,6 +5406,20 @@ export interface components {
             /** Weakmodels */
             weakModels?: components["schemas"]["WeakModelData"][];
         };
+        /** ChannelSwitchSettingsData */
+        ChannelSwitchSettingsData: {
+            /** Antigravityoauthenabled */
+            antigravityOAuthEnabled: boolean;
+            /** Revision */
+            revision: string;
+        };
+        /** ChannelSwitchSettingsPatch */
+        ChannelSwitchSettingsPatch: {
+            /** Antigravityoauthenabled */
+            antigravityOAuthEnabled?: boolean | null;
+            /** Confirmantigravityrisk */
+            confirmAntigravityRisk?: boolean | null;
+        };
         /** ChannelUpdateRequest */
         ChannelUpdateRequest: {
             /** Name */
@@ -5777,6 +5809,11 @@ export interface components {
         /** DataEnvelope[ChannelOrderData] */
         DataEnvelope_ChannelOrderData_: {
             data: components["schemas"]["ChannelOrderData"];
+            meta: components["schemas"]["ResponseMeta"];
+        };
+        /** DataEnvelope[ChannelSwitchSettingsData] */
+        DataEnvelope_ChannelSwitchSettingsData_: {
+            data: components["schemas"]["ChannelSwitchSettingsData"];
             meta: components["schemas"]["ResponseMeta"];
         };
         /** DataEnvelope[ClaudeResetPlanData] */
@@ -36463,6 +36500,164 @@ export interface operations {
                      *     }
                      */
                     "application/json": components["schemas"]["DataEnvelope_WebUiSettingsData_"];
+                };
+            };
+            /** @description Management API error: SESSION_REQUIRED, SESSION_EXPIRED */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: ORIGIN_DENIED, CAPABILITY_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: REVISION_CONFLICT */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: VALIDATION_FAILED */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: DEPENDENCY_UNAVAILABLE, SERVICE_NOT_READY */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getChannelSwitchSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "data": {
+                     *         "antigravityOAuthEnabled": false,
+                     *         "revision": "rev_example"
+                     *       },
+                     *       "meta": {
+                     *         "requestId": "request-example"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DataEnvelope_ChannelSwitchSettingsData_"];
+                };
+            };
+            /** @description Management API error: SESSION_REQUIRED, SESSION_EXPIRED */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: ORIGIN_DENIED, CAPABILITY_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: REVISION_CONFLICT */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: VALIDATION_FAILED */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: DEPENDENCY_UNAVAILABLE, SERVICE_NOT_READY */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    updateChannelSwitchSettings: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChannelSwitchSettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "data": {
+                     *         "antigravityOAuthEnabled": false,
+                     *         "revision": "rev_example"
+                     *       },
+                     *       "meta": {
+                     *         "requestId": "request-example"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DataEnvelope_ChannelSwitchSettingsData_"];
                 };
             };
             /** @description Management API error: SESSION_REQUIRED, SESSION_EXPIRED */

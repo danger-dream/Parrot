@@ -135,12 +135,15 @@ def view(account: dict) -> dict:
 
 
 def _read(account: dict, target: QuotaTarget) -> tuple[dict | None, dict]:
+    provider.require_oauth_enabled()
     started = time.time_ns()
     access = str(account.get("access_token") or "").strip()
     if not access:
         return None, cache.observation(target, started, error="missingToken")
     try:
         usage = provider.fetch_usage_sync(access, account_key=target.account_id, **target.wire_route())
+    except provider.AntigravityOAuthDisabledError:
+        raise
     except Exception as exc:
         return None, cache.observation(target, started, error=cache.safe_error(provider._safe_quota_error(exc)))
     cache.attach_observation(usage, target, started)
@@ -156,6 +159,7 @@ def _publish_status(target: QuotaTarget, before: dict, live: dict, query: dict) 
 
 
 def refresh_status(account: dict) -> dict:
+    provider.require_oauth_enabled()
     target = QuotaTarget.from_account(account)
     with manager.account_generation_guard(target.state_key) as current:
         if not current:

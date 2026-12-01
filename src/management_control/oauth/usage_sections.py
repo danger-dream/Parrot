@@ -258,13 +258,15 @@ _AG_ORDER = {"5h": 0, "daily": 1, "weekly": 2, "monthly": 3}
 
 
 def _antigravity(usage: dict) -> list[dict | None]:
+    from ...oauth.antigravity import active_quota_buckets
+
     block = usage.get("antigravity") if isinstance(usage.get("antigravity"), dict) else {}
     sections = []
     for index, group in enumerate(block.get("quota_groups") or []):
         if not isinstance(group, dict):
             continue
         items = []
-        buckets = [b for b in group.get("buckets") or [] if isinstance(b, dict)]
+        buckets = active_quota_buckets(group)
         for bucket in sorted(buckets, key=lambda b: _AG_ORDER.get(str(b.get("window") or "").strip(), 9)):
             fraction = _num(bucket.get("remaining_fraction"))
             window = str(bucket.get("window") or "").strip()

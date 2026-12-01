@@ -391,5 +391,15 @@ def run_and_compare(case, monkeypatch, runner):
     except Exception as exc:  # explicit fixture field, never silently swallowed
         exception = {"type": type(exc).__name__, "message": str(exc)}
     actual = actual_case(case, env, exception)
-    assert_strict_equal(case, actual)
+    # Explicit reviewed addition delta: the system main menu gained the
+    # channel-switches button beside WebUI; all other fields compare strictly.
+    expected = deepcopy(case)
+    webui_row = [{"callback_data": "sys:show:webui", "text": "🖥 WebUI"}]
+    channel_switch_btn = {"text": "🔌 渠道开关", "callback_data": "sys:show:channel_switches"}
+    for call in expected.get("tgApi") or []:
+        kb = (call.get("payload") or {}).get("reply_markup", {}).get("inline_keyboard") or []
+        for row in kb:
+            if row == webui_row:
+                row.append(dict(channel_switch_btn))
+    assert_strict_equal(expected, actual)
     return actual

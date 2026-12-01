@@ -18,6 +18,7 @@ HUB_236_USER_AGENT = "antigravity/hub/2.36.0 (aidev_client; os_type=linux; arch=
 
 
 def _flow(monkeypatch, *, official=False):
+    monkeypatch.setattr(ag, "is_oauth_enabled", lambda cfg=None: True)
     backend = InMemoryOAuthBackend()
     if official:
         monkeypatch.setattr(backend, "antigravity_redirect_uri", lambda: ag.OFFICIAL_REDIRECT_URI)
@@ -50,7 +51,7 @@ def test_pkce_challenge_and_version_identity(monkeypatch):
 
 def test_pkce_verifier_exchange_and_oauth_ua(monkeypatch):
     monkeypatch.setattr(ag, "_mock_mode_enabled", lambda: False)
-    monkeypatch.setattr(ag, "_ag_cfg", lambda: {})
+    monkeypatch.setattr(ag, "_ag_cfg", lambda: {"enabled": True})
     calls = []
 
     def post(url, **kwargs):
@@ -139,7 +140,7 @@ def test_quota_uses_project_from_load_response(monkeypatch):
 
 def test_quota_body_carries_only_known_project(monkeypatch):
     monkeypatch.setattr(ag, "_mock_mode_enabled", lambda: False)
-    monkeypatch.setattr(ag, "_ag_cfg", lambda: {})
+    monkeypatch.setattr(ag, "_ag_cfg", lambda: {"enabled": True})
     calls = []
 
     def post(url, **kwargs):
@@ -175,12 +176,12 @@ def test_control_plane_selects_go_for_converged_profiles_and_fails_closed_on_unk
         ({"enabled": True, "profile": " " + ag.DEFAULT_TLS_PROFILE + "\t"}, "go-result"),
         ({"enabled": False, "profile": " " + ag.DEFAULT_TLS_PROFILE + " "}, "old-result"),
     ]:
-        monkeypatch.setattr(ag, "_ag_cfg", lambda: {"tlsFingerprint": setting})
+        monkeypatch.setattr(ag, "_ag_cfg", lambda: {"enabled": True, "tlsFingerprint": setting})
         assert ag.request_sync("POST", "https://example.invalid", json={}, proxy_purpose="oauth_antigravity", proxy_channel="oauth:account") == expected
         assert calls[-1][2]["proxy_channel"] == "oauth:account"
 
     before = len(calls)
-    monkeypatch.setattr(ag, "_ag_cfg", lambda: {"tlsFingerprint": {"enabled": True, "profile": "operator-custom"}})
+    monkeypatch.setattr(ag, "_ag_cfg", lambda: {"enabled": True, "tlsFingerprint": {"enabled": True, "profile": "operator-custom"}})
     with pytest.raises(ValueError, match="unsupported TLS fingerprint profile"):
         ag.request_sync("POST", "https://example.invalid", json={})
     assert len(calls) == before
@@ -193,7 +194,7 @@ def test_padded_ls_profile_matches_generation_and_never_falls_back(monkeypatch, 
     from src.channel import antigravity_oauth_channel as channel
     from src.transports.fingerprint import FingerprintBackendUnavailable
 
-    setting = {"tlsFingerprint": {"enabled": True, "profile": " " + ag.DEFAULT_TLS_PROFILE + " "}}
+    setting = {"enabled": True, "tlsFingerprint": {"enabled": True, "profile": " " + ag.DEFAULT_TLS_PROFILE + " "}}
     monkeypatch.setattr(ag, "_ag_cfg", lambda: setting)
     monkeypatch.setattr(channel, "_provider_cfg", lambda: setting)
     monkeypatch.setattr(channel.oauth_manager, "account_state_key", lambda account: "test-state")
@@ -259,7 +260,7 @@ def test_minimal_enabled_legacy_file_get_converges_control_plane_to_go(tmp_path,
     from src import config
 
     path = tmp_path / "legacy.json"
-    path.write_text('{"antigravityOAuth":{"tlsFingerprint":{"enabled":true}}}', encoding="utf-8")
+    path.write_text('{"antigravityOAuth":{"enabled":true,"tlsFingerprint":{"enabled":true}}}', encoding="utf-8")
     monkeypatch.setattr(config, "CONFIG_PATH", str(path))
     monkeypatch.setattr(config, "_cache", None)
     monkeypatch.setattr(config, "_mtime", 0.0)
@@ -358,7 +359,7 @@ def test_generation_preserves_existing_credit_and_id_policy():
     assert "enabledCreditTypes" not in result
     assert "userPromptId" not in result
     assert result["requestId"].startswith("agent-")
-    assert result["request"]["sessionId"].startswith("-")
+    assert -(1 << 63) <= int(result["request"]["sessionId"]) < (1 << 63)
 
 
 @pytest.mark.parametrize("raw_payload, expected_enabled", [
@@ -416,6 +417,7 @@ def test_malformed_antigravity_and_tls_fingerprint_config_never_silently_downgra
     assert oauth_menu._antigravity_tls_fingerprint_enabled() is expected_enabled
 
     calls = []
+    monkeypatch.setattr(ag, "is_oauth_enabled", lambda cfg=None: True)
     monkeypatch.setattr(go_tls, "request_sync", lambda *a, **kw: calls.append("go") or "ok")
     monkeypatch.setattr(ag.network, "post_sync", lambda *a, **kw: calls.append("ordinary") or "ok")
     ag.request_sync("POST", "https://example.invalid/control")

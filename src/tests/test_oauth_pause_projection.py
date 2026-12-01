@@ -199,6 +199,7 @@ def test_media_api_partial_all_expired_and_account_pause_agree(center, provider,
     account = {"provider": provider, "email": "media@example.invalid", "enabled": True,
                "access_token": "fixture", "workspace_id": "fixture", "project_id": "fixture"}
     config.update(lambda cfg: cfg.update(oauthAccounts=[account], modelCenter={},
+        antigravityOAuth={**dict(cfg.get("antigravityOAuth") or {}), "enabled": True},
         image_models={provider: ["media-a", "media-b"]}, video_models={provider: ["media-a", "media-b"]}))
     key = "oauth:" + oauth_manager.get_account_key(account)
     until = int((datetime.now(timezone.utc) + timedelta(hours=1)).timestamp() * 1000)

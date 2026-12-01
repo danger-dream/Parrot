@@ -467,9 +467,9 @@ def test_p05_openapi_keeps_counts_ids_and_uses_the_seven_camelcase_templates():
     # All seven pre-existing templates below stay exact.
     # WebUI adds six paths/eight operations (login options, session devices,
     # revoke-others, web-ui settings, stats timeseries, stats compare).
-    assert len(management_paths) == 232  # Includes prompt rewrite and error handling rules (with skipped-rule deletion), saved-account project selection, WebUI rounds 1-4, the notification inbox and four Antigravity reset endpoints.
-    assert len(operations) == 300
-    assert len(set(operation_ids)) == 300
+    assert len(management_paths) == 233  # Includes prompt rewrite and error handling rules (with skipped-rule deletion), saved-account project selection, WebUI rounds 1-4, the notification inbox, four Antigravity reset endpoints and channel switches.
+    assert len(operations) == 302
+    assert len(set(operation_ids)) == 302
     assert set(operation_ids) == expected_ids
     assert sum(len(ids) for ids in expected.values()) == 14
     for path, ids in expected.items():

@@ -17,6 +17,12 @@ import httpx
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _enable_ag_oauth_for_gemini_audit(monkeypatch):
+    from src.oauth import antigravity as ag_provider
+    monkeypatch.setattr(ag_provider, "is_oauth_enabled", lambda cfg=None: True)
+
 from src.providers.antigravity_codec import (
     GeminiStreamToResponses,
     gemini_to_responses,
@@ -389,7 +395,8 @@ async def test_namespace_local_store_and_previous_response_round_trip(local_chan
     contents = json.loads(next_req.body)["request"]["contents"]
     assert contents[0]["parts"][0]["text"] == "Read file"
     assert contents[1]["parts"][0]["functionCall"] == {"id": "tool-one", "name": flat, "args": {"path": "fs__Read"}}
-    assert contents[2]["parts"][0]["functionResponse"] == {"id": "tool-one", "name": flat, "response": {"result": "file bytes"}}
+    assert contents[2]["role"] == "model"
+    assert contents[2]["parts"][0]["functionResponse"] == {"id": "tool-one", "name": flat, "response": {"output": "file bytes"}}
     with pytest.raises(GuardError) as forbidden:
         await local_channel.build_upstream_request({**followup, "_api_key_name": key + "-other"}, "gemini-fixture", ingress_protocol="responses")
     assert forbidden.value.status == 403
@@ -685,7 +692,7 @@ def test_historical_malformed_function_call_arguments_replay_as_gemini_struct(ra
     fc_part = wire["contents"][1]["parts"][0]["functionCall"]
     fr_part = wire["contents"][2]["parts"][0]["functionResponse"]
     assert fc_part == {"name": "Servers", "args": expected_args, "id": "call_bad_1"}
-    assert fr_part == {"name": "Servers", "id": "call_bad_1", "response": {"result": "error: 工具参数必须是 JSON 对象"}}
+    assert fr_part == {"name": "Servers", "id": "call_bad_1", "response": {"output": "error: 工具参数必须是 JSON 对象"}}
 
 
 def test_function_call_without_valid_name_still_fails_with_typed_guard_code():

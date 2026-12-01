@@ -1357,12 +1357,19 @@ def _antigravity_error_evidence(result: AttemptResult):
            or result.error_detail)
     # The decoder exists before connection setup; its presence is not evidence
     # that any HTTP response was received. Committed streams pass upstream_status.
-    signal = parse_antigravity_error(raw, http_status=result.http_status)
+    signal = parse_antigravity_error(
+        raw, http_status=result.http_status, retry_after=getattr(result, "retry_after_seconds", None),
+    )
     failure = decoder.request_failure if isinstance(decoder, GeminiStreamToResponses) else None
     if failure and failure[0] in REQUEST_FAILURE_CODES:
         signal["diagnostic"]["generation_code"] = failure[0]
     from .providers.antigravity_errors import LOCAL_ERROR_MESSAGES
     local_code = decoder.local_error_code if isinstance(decoder, GeminiStreamToResponses) else None
+    if isinstance(decoder, GeminiStreamToResponses) and getattr(decoder, "account_restricted", False):
+        signal["classification"] = "account_restricted"
+        local_code = "antigravity_account_restricted"
+    elif local_code in {"antigravity_model_retired", "antigravity_client_unsupported"}:
+        signal["stop_failover"] = True
     if not local_code and signal["classification"] == "unknown":
         if isinstance(result.error_code, str) and result.error_code in LOCAL_ERROR_MESSAGES:
             local_code = result.error_code
@@ -1375,7 +1382,7 @@ def _antigravity_error_evidence(result: AttemptResult):
 
 
 def _freeze_antigravity_validation(channel, signal: dict) -> bool:
-    if signal["classification"] != "validation_required":
+    if signal["classification"] not in {"validation_required", "account_restricted"}:
         return False
     from .antigravity.quota import freeze_account_validation
     freeze_account_validation(channel.account_key, signal,
@@ -2929,9 +2936,15 @@ async def run_failover(
                 if not result.stream_started and ag_signal["diagnostic"].get("http_status") == 200:
                     semantic_status = {
                         "request_rejected": 400, "validation_required": 403,
+                        "account_restricted": 403, "content_rejected": 429,
                         "quota_exhausted": 429, "account_quota_exhausted": 429,
                         "rate_limit": 429,
                     }.get(ag_signal["classification"])
+                    if semantic_status is None:
+                        semantic_status = {
+                            "antigravity_model_retired": 404,
+                            "antigravity_client_unsupported": 502,
+                        }.get(ag_signal["diagnostic"].get("local_code"))
                     if semantic_status is None and isinstance(ag_raw, dict) and isinstance(ag_raw.get("error"), dict) and ag_raw["error"].get("code") == 429:
                         semantic_status = 429  # Unknown rate rejection: bounded pause, never credits.
                     if semantic_status is not None:
@@ -3244,7 +3257,7 @@ async def run_failover(
         recovery_closed = (
             zhipu_body_started
             or result.outcome in ("guard_error", "request_invalid")
-            or (ag_signal is not None and ag_signal["classification"] == "validation_required")
+            or (ag_signal is not None and ag_signal["classification"] in {"validation_required", "account_restricted"})
         )
 
         # Only a raw request-setup model 401 may reject a PAT. A mapped 2xx

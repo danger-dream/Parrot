@@ -66,7 +66,7 @@ def test_all_53_tg_capabilities_map_to_the_complete_production_api_surface():
         PRODUCTION_OPERATIONS.read_text(encoding="utf-8").splitlines()
     )
     actual_operations = _management_operation_ids()
-    assert len(mapped_operations) == 296
+    assert len(mapped_operations) == 298
     assert not (mapped_operations & ANTIGRAVITY_MANAGEMENT_ONLY)
     assert mapped_operations | ANTIGRAVITY_MANAGEMENT_ONLY == expected_operations == actual_operations
 

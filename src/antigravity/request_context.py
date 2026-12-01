@@ -21,6 +21,29 @@ def _digest(*parts: str) -> str:
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
 
 
+def _execution_uuid(cascade: str, index: int) -> str:
+    digest = bytearray(hashlib.sha256(f"execution:{cascade}:{index}".encode("utf-8")).digest()[:16])
+    digest[6] = (digest[6] & 0x0F) | 0x40
+    digest[8] = (digest[8] & 0x3F) | 0x80
+    return str(uuid.UUID(bytes=bytes(digest)))
+
+
+def _model_family_flags(model: str, model_provider: str) -> tuple[bool, bool]:
+    provider = str(model_provider or "").strip().upper()
+    if provider == "MODEL_PROVIDER_ANTHROPIC":
+        return True, True
+    if provider == "MODEL_PROVIDER_GOOGLE":
+        return False, False
+    if provider:
+        return False, True
+    lowered = str(model or "").strip().lower()
+    if "claude" in lowered:
+        return True, True
+    if lowered.startswith("gemini-"):
+        return False, False
+    return False, True
+
+
 @dataclass
 class _Session:
     owner: str
@@ -30,6 +53,7 @@ class _Session:
     trajectory: str = field(default_factory=lambda: str(uuid.uuid4()))
     round: int = -1
     step: int = 0
+    execution: int = -1
     next_events: int = 1
     touched: float = field(default_factory=time.monotonic)
 
@@ -38,6 +62,7 @@ class _Session:
 class _Round:
     session: _Session
     index: int
+    execution: int = 0
 
 
 @dataclass
@@ -60,6 +85,9 @@ class RequestIdentity:
     step: int
     epoch_ms: int
     model_enum: str
+    model: str = ""
+    model_provider: str = ""
+    last_execution_id: str = ""
 
     @property
     def request_id(self) -> str:
@@ -68,7 +96,8 @@ class RequestIdentity:
     def labels(self) -> dict[str, str]:
         if not self.model_enum:
             return {}
-        return {
+        used_claude, used_non_gemini = _model_family_flags(self.model, self.model_provider)
+        out = {
             "cascade_id": self.cascade,
             "root_cascade_id": self.cascade,
             "trajectory_id": self.trajectory,
@@ -76,11 +105,13 @@ class RequestIdentity:
             "request_id": f"{self.trajectory}-{self.round}",
             "last_step_index": str(self.step - 1),
             "model_enum": self.model_enum,
-            # Observed top-level Hub values, not inferred model classifications.
-            "used_claude": "false",
-            "used_claude_conservative": "false",
-            "used_non_gemini_model": "true",
+            "used_claude": "true" if used_claude else "false",
+            "used_claude_conservative": "true" if used_claude else "false",
+            "used_non_gemini_model": "true" if used_non_gemini else "false",
         }
+        if self.last_execution_id:
+            out["last_execution_id"] = self.last_execution_id
+        return out
 
 
 _sessions: OrderedDict[str, _Session] = OrderedDict()
@@ -113,6 +144,28 @@ def history_progress(body: dict | None) -> tuple[int, int]:
         if item.get("role") == "assistant" or item.get("type") == "function_call"
     )
     return max(1, assistant_turns), len(prior)
+
+
+def history_execution_info(body: dict | None) -> tuple[int, bool]:
+    """Return (execution_index, is_new_user_turn) matching Hub 2.36.0 semantics.
+
+    Only user-authored turns advance execution; tool-result continuations stay
+    on the preceding execution so last_execution_id appears starting at the
+    second user prompt in a cascade.
+    """
+    items = [
+        item for item in _responses_items(body)
+        if item.get("role") not in {"system", "developer"}
+    ]
+    if not items:
+        return 0, False
+    user_turns = sum(
+        1 for item in items
+        if item.get("role") == "user" and item.get("type") != "function_call_output"
+    )
+    last = items[-1]
+    is_user_turn = last.get("role") == "user" and last.get("type") != "function_call_output"
+    return max(0, user_turns - 1), is_user_turn
 
 
 def _chain_content(content) -> list:
@@ -273,7 +326,8 @@ def _prune(now: float) -> None:
 def next_attempt(
     context: RequestContext, *, principal: str, account: str, base_url: str,
     model: str, anchor: str = "", previous_response_id: str = "", model_enum: str = "",
-    chain_query: str = "", history_rounds: int = 0, history_steps: int = 0,
+    model_provider: str = "", chain_query: str = "", history_rounds: int = 0,
+    history_steps: int = 0, history_execution: int | None = None, is_user_turn: bool = False,
 ) -> RequestIdentity:
     owner = _digest(principal, account, base_url)
     now = time.monotonic()
@@ -303,27 +357,39 @@ def next_attempt(
                 session = _sessions.get(key)
             if session is None or session.model != model:
                 init_step = max(0, int(history_steps)) if history_steps > 0 else 0
+                init_exec = max(0, int(history_execution)) if history_execution is not None else -1
                 session = _Session(
                     owner=owner, key=key, model=model,
-                    step=init_step,
+                    step=init_step, execution=init_exec,
                 )
                 _sessions[key] = session
-            elif session.round >= 0:
-                session.step += session.next_events
+            else:
+                if session.round >= 0:
+                    session.step += session.next_events
+                if is_user_turn:
+                    session.execution = max(0, session.execution + 1)
+                elif session.execution < 0:
+                    session.execution = 0
             if history_steps > 0:
                 session.step = max(session.step, int(history_steps))
+            if history_execution is not None:
+                session.execution = max(session.execution, int(history_execution))
+            elif session.execution < 0:
+                session.execution = 0
             session.next_events = 1
             session.round += 1
-            current = _Round(session, session.round)
+            current = _Round(session, session.round, session.execution)
             context.rounds[round_key] = current
         session = current.session
         session.step += 1
         session.touched = now
         if _sessions.get(session.key) is session:
             _sessions.move_to_end(session.key)
+        last_exec_id = _execution_uuid(session.cascade, current.execution - 1) if current.execution > 0 else ""
         identity = RequestIdentity(
             owner, session.key, session.cascade, session.trajectory,
             current.index, session.step, int(time.time() * 1000), model_enum,
+            model=model, model_provider=model_provider, last_execution_id=last_exec_id,
         )
         _prune(now)
         return identity

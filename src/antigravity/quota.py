@@ -60,7 +60,7 @@ def is_validation_pause_marker(state: dict | None) -> bool:
     marker = _marker(state)
     return (
         marker.get("code") == "antigravity_request_rejection"
-        and marker.get("classification") == "validation_required"
+        and marker.get("classification") in {"validation_required", "account_restricted"}
     )
 
 
@@ -93,7 +93,8 @@ def freeze_account_validation(
     base_url: str | None = None, access_token: str | None = None,
 ) -> None:
     """Persist trusted validation evidence for the account/route that received it."""
-    if signal.get("classification") != "validation_required":
+    classification = signal.get("classification")
+    if classification not in {"validation_required", "account_restricted"}:
         return
     from .. import channel_state, cooldown, oauth_manager
     from ..oauth import antigravity as provider
@@ -115,7 +116,7 @@ def freeze_account_validation(
         if state.get("cooldown_until") == -1:
             return  # Preserve an existing operator/rule freeze or recorded challenge.
         message = json.dumps({"error": {
-            "code": "antigravity_request_rejection", "classification": "validation_required",
+            "code": "antigravity_request_rejection", "classification": classification,
             "baseUrl": base, "diagnostic": signal["diagnostic"],
         }}, separators=(",", ":"))
         cooldown.record_error(key, cooldown.ACCOUNT_SCOPE, message, cooldown_until=-1)
@@ -280,7 +281,7 @@ def apply_request_429(
     from .. import channel_state, config, cooldown, oauth_manager
     from ..oauth import antigravity as provider
 
-    signal = parse_antigravity_error(raw, http_status=http_status)
+    signal = parse_antigravity_error(raw, http_status=http_status, retry_after=retry_after)
     if signal["stop_failover"]:
         return False  # Request errors must not penalize accounts or spend credits.
     if signal["classification"] == "validation_required":

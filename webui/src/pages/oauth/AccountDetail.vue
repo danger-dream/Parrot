@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Check, Eraser, KeyRound, Link2Off, ListFilter, LogIn, Pencil, RefreshCw, RotateCcw, Sparkles, Trash2, TriangleAlert, X } from '@lucide/vue'
 import { api, ApiError, type Schemas } from '@/api/client'
-import { goLogs, openModel } from '@/links'
+import { goLogs, goPage, openModel } from '@/links'
 import { confirmAction } from '@/stores/dialogs'
 import { closeInspector, inspector, toast } from '@/stores/ui'
 import { compact, dateTime, dollars, integer, pctValue, relative, usd } from '@/utils/format'
@@ -101,6 +101,22 @@ watch(
 const acc = computed(() => data.value?.account)
 const state = computed(() => (acc.value ? accountState(acc.value) : null))
 const provider = computed(() => acc.value?.provider || '')
+const agSwitchEnabled = ref<boolean | null>(null)
+const agChannelDisabled = computed(() => provider.value === 'antigravity' && (agSwitchEnabled.value === false || acc.value?.disabledReason === '渠道开关已关闭'))
+watch(
+  provider,
+  (p) => {
+    if (p !== 'antigravity') {
+      agSwitchEnabled.value = null
+      return
+    }
+    api
+      .get<Schemas['ChannelSwitchSettingsData']>('/settings/channel-switches')
+      .then((r) => (agSwitchEnabled.value = Boolean(r.data.antigravityOAuthEnabled)))
+      .catch(() => (agSwitchEnabled.value = null))
+  },
+  { immediate: true },
+)
 const sections = computed(() => allSections(data.value?.usageSections, data.value?.usageWindows))
 /** 概要 keeps subscription facts; quota numbers, IDs and model counts live in their own sections below. */
 const ELSEWHERE = new Set(['积分', '积分观测于', 'Credits', 'Credits 观测于', '官方重置', '重置卡', '组织 / 项目', 'Project', '模型', '模型目录', '凭据', '站点', '区域', '官方账户类型', '接入', '自动签到'])
@@ -472,7 +488,12 @@ function onPanelChanged(): void {
       </section>
 
       <!-- 2. what needs attention -->
-      <div v-if="accountGates.length || notices.length || needsLogin" class="banners">
+      <div v-if="agChannelDisabled || accountGates.length || notices.length || needsLogin" class="banners">
+        <p v-if="agChannelDisabled" class="banner red">
+          <TriangleAlert />
+          <span>Antigravity OAuth 渠道开关已关闭，该账号暂不接入或调度，相关刷新与重登操作已禁用（API 渠道不受影响）。</span>
+          <Btn size="sm" variant="primary" @click="goPage('/settings?section=channel-switches')">前往系统设置</Btn>
+        </p>
         <section v-for="(fact, i) in accountGates" :key="i" class="banner restriction" :class="pauseTone(fact)">
           <TriangleAlert />
           <div class="restriction-text">
@@ -504,8 +525,8 @@ function onPanelChanged(): void {
       <!-- 4. 设置: everything that is switched or typed in -->
       <DetailSection title="设置">
         <div class="settings">
-          <SettingRow title="启用账号" hint="停用后不再调度到这个账号">
-            <Switch :model-value="acc.enabled" :loading="busy === 'enabled'" label="启用账号" @update:model-value="setEnabled" />
+          <SettingRow title="启用账号" :hint="agChannelDisabled ? 'Antigravity OAuth 渠道开关已关闭，无法启用接入' : '停用后不再调度到这个账号'">
+            <Switch :model-value="acc.enabled" :disabled="agChannelDisabled && !acc.enabled" :loading="busy === 'enabled'" label="启用账号" @update:model-value="setEnabled" />
           </SettingRow>
           <SettingRow title="最大并发" hint="同时处理的请求上限，0 表示不限">
             <span class="cc-in" @keydown.enter="saveConcurrency"><NumberInput v-model="ccDraft" :min="0" :max="10000" integer width="92px" /></span>
@@ -528,7 +549,7 @@ function onPanelChanged(): void {
       <!-- 5. 额度: official quota, credits, reset cards and check-ins; refreshed in one place -->
       <DetailSection title="额度" :note="data.usageFetchedAt ? `更新于 ${relative(data.usageFetchedAt, now)}` : '官方用量'">
         <template #actions>
-          <Btn variant="ghost" size="sm" :loading="busy === 'usage'" @click="refreshUsage"><RefreshCw /> 刷新额度</Btn>
+          <Btn variant="ghost" size="sm" :disabled="agChannelDisabled" :loading="busy === 'usage'" @click="refreshUsage"><RefreshCw /> 刷新额度</Btn>
         </template>
         <p v-if="usageNote" class="progress"><span class="spin" /> {{ usageNote }}</p>
         <p v-if="!quotaSections.length && provider !== 'claude'" class="faint small">暂无额度数据，点「刷新额度」从官方拉取。</p>
@@ -587,7 +608,7 @@ function onPanelChanged(): void {
       </DetailSection>
 
       <!-- 7. 模型 -->
-      <AccountModels :account-id="id" :last-sync="data.lastModelSync" />
+      <AccountModels :account-id="id" :last-sync="data.lastModelSync" :channel-disabled="agChannelDisabled" />
 
       <!-- 8. Exact model restrictions, independent from account gates and model switches. -->
       <DetailSection v-if="poolGates.length || runtimeRows.length" title="模型运行状态" :note="`${runtimeRows.length} 条模型限制`">
@@ -622,8 +643,8 @@ function onPanelChanged(): void {
         <KeyValue :items="fields" />
         <div :id="`${scope}-info`" class="slot stack" />
         <div class="maint">
-          <Btn v-if="needsLogin" size="sm" variant="primary" @click="startRelogin()"><LogIn /> 重新登录</Btn>
-          <Btn v-else size="sm" :loading="busy === 'token'" @click="refreshToken"><KeyRound /> {{ provider === 'zhipu' ? '更新凭据' : '刷新令牌' }}</Btn>
+          <Btn v-if="needsLogin" size="sm" variant="primary" :disabled="agChannelDisabled" @click="startRelogin()"><LogIn /> 重新登录</Btn>
+          <Btn v-else size="sm" :disabled="agChannelDisabled" :loading="busy === 'token'" @click="refreshToken"><KeyRound /> {{ provider === 'zhipu' ? '更新凭据' : '刷新令牌' }}</Btn>
           <Btn size="sm" :loading="busy === 'affinity'" title="让之前固定走这个账号的会话重新分配" @click="simple('/actions/clear-affinity', 'affinity', '已清除亲和绑定')"><Link2Off /> 清除亲和绑定</Btn>
           <span :id="`${scope}-maint`" class="slot-inline" />
           <Btn size="sm" variant="ghost" @click="goLogs({ channel: `oauth:${id}` })"><ListFilter /> 查看相关请求</Btn>
@@ -647,7 +668,7 @@ function onPanelChanged(): void {
       <OpenAiCreditsPanel v-if="provider === 'openai'" :account-id="id" :revision="acc.revision" :scope="scope" :tick="panelTick" :resetting="busy === 'reset'" @reset="quotaReset" />
       <WorkBuddyPanel v-if="provider === 'workbuddy'" :account-id="id" :revision="acc.revision" :scope="scope" :tick="panelTick" @changed="onPanelChanged" />
       <ZhipuPanel v-if="provider === 'zhipu'" :account-id="id" :revision="acc.revision" :scope="scope" :tick="panelTick" @changed="onPanelChanged" />
-      <AntigravityPanel v-if="provider === 'antigravity'" :account-id="id" :name="acc.displayName" :revision="acc.revision" :scope="scope" :tick="panelTick" @changed="onPanelChanged" />
+      <AntigravityPanel v-if="provider === 'antigravity'" :account-id="id" :name="acc.displayName" :revision="acc.revision" :scope="scope" :tick="panelTick" :channel-disabled="agChannelDisabled" @changed="onPanelChanged" />
       <QoderPanel v-if="provider === 'qoder'" :account-id="id" :revision="acc.revision" :scope="scope" :tick="panelTick" @changed="onPanelChanged" @relogin="startRelogin" />
 
       <AddAccountModal :open="Boolean(relogin)" :relogin="relogin" @close="relogin = null" @created="(relogin = null), load()" />

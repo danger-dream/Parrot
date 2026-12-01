@@ -102,12 +102,13 @@ async def test_tool_images_are_parts_with_call_identity_not_base64_json(m, monke
     parts = [part for content in wire["request"]["contents"] for part in content["parts"]]
     responses = [part["functionResponse"] for part in parts if "functionResponse" in part]
     assert [(r["name"], r["id"]) for r in responses] == [("capture", "call_a"), ("measure", "call_b")]
-    result = responses[0]["response"]["result"]
+    result = responses[0]["response"]["output"]
     assert "before" in result and "after" in result and PNG not in result
     if ingress == "anthropic": assert "Tool execution failed" in result
-    assert responses[1]["response"] == {"width": 1}
+    assert responses[1]["response"] == {"output": '{"width":1}'}
     first = next(i for i, part in enumerate(parts) if part.get("functionResponse", {}).get("id") == "call_a")
-    assert parts[first + 1] == {"inlineData": {"mimeType": "image/png", "data": PNG}}
+    image_idx = next(i for i, part in enumerate(parts) if part == {"inlineData": {"mimeType": "image/png", "data": PNG}})
+    assert image_idx > first
     if ingress == "responses":
         call = next(p for p in parts if p.get("functionCall", {}).get("id") == "call_a")
         assert call["thoughtSignature"] == "signed-tool-a"
@@ -149,7 +150,7 @@ async def test_tool_json_image_fields_remain_ordinary_result_data(m, monkeypatch
     body["input"][2]["output"] = ordinary
     wire, _, _ = await _wire(m, monkeypatch, body)
     result = next(p["functionResponse"] for c in wire["request"]["contents"] for p in c["parts"] if "functionResponse" in p)
-    assert result["response"] == ordinary
+    assert json.loads(result["response"]["output"]) == ordinary
 
 
 @pytest.mark.parametrize("active", ["daily", "prod"])

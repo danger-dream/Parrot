@@ -214,6 +214,13 @@ class OAuthAccountMutationControlMixin:
                 if not hmac.compare_digest(supplied, payload["flow_secret_verifier"]):
                     raise ManagementError(ManagementErrorCode.INVALID_OPERATION_STATE)
         bound_entry = payload["entry"]
+        if self.backend.provider_of(bound_entry) == "antigravity":
+            from src.oauth import antigravity as ag_provider
+            if not ag_provider.is_oauth_enabled():
+                raise ManagementError(
+                    ManagementErrorCode.INVALID_OPERATION_STATE,
+                    ag_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+                )
         self._ensure_legacy_identity_safe(bound_entry)
         if candidate is not None and (
             self.backend.account_id(candidate) != payload["candidate_identity"]
@@ -251,6 +258,13 @@ class OAuthAccountMutationControlMixin:
         replace_plan_token: str | None = None,
         flow_binding: tuple[str, str] | None = None,
     ) -> OAuthMutationResult:
+        if self.backend.provider_of(entry) == "antigravity":
+            from src.oauth import antigravity as ag_provider
+            if not ag_provider.is_oauth_enabled():
+                raise ManagementError(
+                    ManagementErrorCode.INVALID_OPERATION_STATE,
+                    ag_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+                )
         if entry.get("provider") == "zhipu":
             entry = self.backend.zhipu_normalize_credential(entry)
         fields_required = () if entry.get("provider") == "zhipu" else ("uid", "access_token", "refresh_token") if entry.get("provider") == "workbuddy" else ("uid", "access_token", "machine_id") if entry.get("provider") == "qoder" else ("email", "access_token", "refresh_token")
@@ -458,6 +472,13 @@ class OAuthAccountMutationControlMixin:
             current = copy.deepcopy(self._account(account_id))
             if expected_revision and expected_revision != revision(current):
                 raise ManagementError(ManagementErrorCode.REVISION_CONFLICT)
+            if command.enabled is True and self.backend.provider_of(current) == "antigravity":
+                from src.oauth import antigravity as ag_provider
+                if not ag_provider.is_oauth_enabled():
+                    raise ManagementError(
+                        ManagementErrorCode.INVALID_OPERATION_STATE,
+                        ag_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+                    )
             allow_credits = getattr(command, "allow_credits", None)
             if allow_credits is not None and self.backend.provider_of(current) not in {"openai", "antigravity"}:
                 raise ManagementError(ManagementErrorCode.UNSUPPORTED_VALUE, fields=[

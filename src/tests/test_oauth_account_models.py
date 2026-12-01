@@ -442,7 +442,9 @@ def test_discovery_adapters_empty_error_and_timeout_policy(monkeypatch, provider
     monkeypatch.setattr(oauth_model_discovery.network, "get_sync", response)
     monkeypatch.setattr(oauth_model_discovery.network, "post_sync", response)
     if provider == "antigravity":
+        from src.oauth import antigravity as ag_provider
         from src.transports import go_tls
+        monkeypatch.setattr(ag_provider, "is_oauth_enabled", lambda cfg=None: True)
         monkeypatch.setattr(go_tls, "request_sync", lambda method, url, **kwargs: response(url, **kwargs))
     if provider == "cursor":
         if failure == "timeout":

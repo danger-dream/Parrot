@@ -121,9 +121,14 @@ def channel_offers(channel: dict) -> list[Offer]:
 
 
 def collect(cfg: Mapping[str, Any]) -> list[Offer]:
+    from ..oauth import antigravity as ag_provider
+
+    ag_enabled = ag_provider.is_oauth_enabled(cfg if isinstance(cfg, dict) else dict(cfg))
     offers: list[Offer] = []
     for account in cfg.get("oauthAccounts") or ():
         if isinstance(account, dict):
+            if str(account.get("provider") or "").strip().lower() == "antigravity" and not ag_enabled:
+                continue
             try:
                 offers.extend(account_offers(account))
             except (KeyError, ValueError, TypeError):

@@ -1055,6 +1055,8 @@ def _refresh_sync_locked(account_key: str, force: bool, *, expected_state_key: s
             acc = copy.deepcopy(get_account(account_key))
             if acc is None:
                 raise ValueError(f"unknown OAuth account: {account_key}")
+            if provider_of(acc) == "antigravity":
+                antigravity_provider.require_oauth_enabled()
             expected_state_key = account_state_key(acc)
             validate_antigravity_automatic_request(account_key)
             validate_antigravity_business_refresh(account_key)
@@ -1314,6 +1316,8 @@ async def ensure_valid_token(account_key: str, *, expected_state_key: str | None
         acc = copy.deepcopy(get_account(account_key))
         if acc is None:
             raise ValueError(f"unknown OAuth account: {account_key}")
+        if provider_of(acc) == "antigravity":
+            antigravity_provider.require_oauth_enabled()
         expected_state_key = account_state_key(acc)
 
     if provider_of(acc) in {"workbuddy", "zhipu", "qoder"}:
@@ -1932,6 +1936,8 @@ def _automatic_quota_block_reason(account_key: str, account: dict | None) -> str
     if reason not in (None, "quota") or (not account.get("enabled", True) and reason != "quota"):
         return reason or "disabled"
     if provider_of(account) == "antigravity":
+        if not antigravity_provider.is_oauth_enabled():
+            return "channel_disabled"
         from . import cooldown
         from .antigravity.quota import is_account_validation_blocked
         if is_account_validation_blocked(account_key):
@@ -5635,6 +5641,8 @@ def reset_quota(account_key: str) -> dict:
 
     canonical = _canonical_key(acc)
     reason = acc.get("disabled_reason")
+    if provider_of(acc) == "antigravity" and not antigravity_provider.is_oauth_enabled():
+        return {"action": "channel_disabled", "account_key": canonical, "disabled_reason": reason}
     if reason in ("user", "auth_error"):
         return {"action": f"noop_{reason}", "account_key": canonical,
                 "disabled_reason": reason}
@@ -6557,6 +6565,8 @@ async def refresh_account_models(
         canonical = _resolve_existing_account_key_or_raise(account_key)
         before = copy.deepcopy(get_account(canonical))
         expected_state_key = account_state_key(before)
+    if provider_of(before or {}) == "antigravity" and not antigravity_provider.is_oauth_enabled():
+        return {"action": "skipped:channel_disabled", "account_key": canonical}
     # A guarded background request and an explicit diagnostic read must
     # never inherit one another's eligibility or wire dispatch policy.
     flight_key = (canonical, _automatic_antigravity_target.get() is not None)
@@ -7009,6 +7019,8 @@ async def oauth_model_sync_once(
     selected: list[tuple[str, dict]] = []
     for account in accounts:
         if provider_of(account) not in {"claude", "openai", "xai", "antigravity", "cursor", "workbuddy", "zhipu", "qoder"}:
+            continue
+        if provider_of(account) == "antigravity" and not antigravity_provider.is_oauth_enabled():
             continue
         key = _account_key(account)
         if requested is not None and key not in requested:

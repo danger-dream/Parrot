@@ -197,7 +197,8 @@ def _main_text_and_kb() -> tuple[str, dict]:
          ui.btn("🆕 版本更新", "menu:update")],
         [ui.btn("🔎 搜索工具", "srch:show"),
          ui.btn("🔌 MCP 服务", "mcp:show")],
-        [ui.btn("🖥 WebUI", "sys:show:webui")],
+        [ui.btn("🖥 WebUI", "sys:show:webui"),
+         ui.btn("🔌 渠道开关", "sys:show:channel_switches")],
         [ui.btn("🔁 重试设置", "sys:show:retry"),
          ui.btn("◀ 返回主菜单", "menu:main")],
     ])
@@ -2483,6 +2484,74 @@ def _run_monitor_now(chat_id: int, message_id: int, cb_id: str) -> None:
     ui.edit(chat_id, message_id, ui.truncate(_runtime_control.format_monitor_results(results)), reply_markup=ui.inline_kb([[ui.btn("◀ 返回网络检测", "sys:mon:show")]]))
 
 
+# ─── 渠道开关 ─────────────────────────────────────────────────────
+
+
+def _channel_switches_text_and_kb(chat_id: int) -> tuple[str, dict]:
+    state = _settings_control.get(_control_context(chat_id), "channel-switches")
+    enabled = bool(state.antigravityOAuthEnabled)
+    status = "✅ 已启用" if enabled else "🚫 已关闭"
+    text = (
+        "🔌 <b>渠道开关</b>\n\n"
+        "单独控制高风险 OAuth 渠道的全局接入状态，修改后立即生效；API 渠道不受影响。\n\n"
+        f"✨ <b>Antigravity OAuth</b>：{status}\n"
+        "关闭时禁止接入和使用 Antigravity OAuth（包括已登录的账号）。\n"
+        "开启前需确认上游检测风险提示。"
+    )
+    action_btn = (
+        ui.btn("🚫 关闭 Antigravity OAuth", "sys:chsw:ag_disable")
+        if enabled
+        else ui.btn("⚠️ 开启 Antigravity OAuth", "sys:chsw:ag_confirm")
+    )
+    kb = ui.inline_kb([
+        [action_btn],
+        [ui.btn("◀ 返回系统设置", "menu:settings")],
+    ])
+    return text, kb
+
+
+def _show_channel_switches(chat_id: int, message_id: int, cb_id: str) -> None:
+    if cb_id != "-":
+        ui.answer_cb(cb_id)
+    text, kb = _channel_switches_text_and_kb(chat_id)
+    ui.edit(chat_id, message_id, text, reply_markup=kb)
+
+
+def _show_ag_enable_confirm(chat_id: int, message_id: int, cb_id: str) -> None:
+    ui.answer_cb(cb_id)
+    text = (
+        "⚠️ <b>风险提示：开启 Antigravity OAuth</b>\n\n"
+        "该功能<b>疑似会被 Google 上游检测到</b>，开启后可能触发账号验证挑战、限流或封禁风险。\n\n"
+        "开启后将恢复已登录 Antigravity OAuth 账号的接入，并允许新登录（API 渠道不受影响）。\n\n"
+        "请确认已知晓上述风险并决定开启？"
+    )
+    kb = ui.inline_kb([
+        [ui.btn("✅ 已知晓风险，确认开启", "sys:chsw:ag_enable")],
+        [ui.btn("❌ 取消", "sys:show:channel_switches")],
+    ])
+    ui.edit(chat_id, message_id, text, reply_markup=kb)
+
+
+def _on_ag_enable_confirm(chat_id: int, message_id: int, cb_id: str) -> None:
+    _settings_control.update_channel_switches(
+        _control_context(chat_id),
+        {"antigravityOAuthEnabled": True, "confirmAntigravityRisk": True},
+    )
+    ui.answer_cb(cb_id, "Antigravity OAuth 已开启")
+    text, kb = _channel_switches_text_and_kb(chat_id)
+    ui.edit(chat_id, message_id, text, reply_markup=kb)
+
+
+def _on_ag_disable(chat_id: int, message_id: int, cb_id: str) -> None:
+    _settings_control.update_channel_switches(
+        _control_context(chat_id),
+        {"antigravityOAuthEnabled": False},
+    )
+    ui.answer_cb(cb_id, "Antigravity OAuth 已关闭")
+    text, kb = _channel_switches_text_and_kb(chat_id)
+    ui.edit(chat_id, message_id, text, reply_markup=kb)
+
+
 # ─── 路由 ─────────────────────────────────────────────────────────
 
 def handle_callback(chat_id: int, message_id: int, cb_id: str, data: str) -> bool:
@@ -2639,6 +2708,12 @@ def handle_callback(chat_id: int, message_id: int, cb_id: str, data: str) -> boo
     if data == "sys:webui:toggle":            _on_webui_toggle(chat_id, message_id, cb_id); return True
     if data == "sys:webui:key":               _show_key_reset(chat_id, message_id, cb_id); return True
     if data == "sys:webui:key_reset":         _on_key_reset(chat_id, message_id, cb_id); return True
+
+    # 渠道开关
+    if data == "sys:show:channel_switches":   _show_channel_switches(chat_id, message_id, cb_id); return True
+    if data == "sys:chsw:ag_confirm":         _show_ag_enable_confirm(chat_id, message_id, cb_id); return True
+    if data == "sys:chsw:ag_enable":          _on_ag_enable_confirm(chat_id, message_id, cb_id); return True
+    if data == "sys:chsw:ag_disable":         _on_ag_disable(chat_id, message_id, cb_id); return True
 
     # WS 模式
     if data == "sys:show:ws_mode":            _show_ws_mode(chat_id, message_id, cb_id); return True

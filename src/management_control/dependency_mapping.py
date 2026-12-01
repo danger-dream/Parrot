@@ -15,6 +15,8 @@ def dependency_result(callable_: Callable[[], _Result]) -> _Result:
     failed = False
     try:
         value = callable_()
+    except ManagementError:
+        raise
     except Exception:
         failed = True
     if failed:

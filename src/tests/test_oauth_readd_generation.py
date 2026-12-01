@@ -18,6 +18,8 @@ from src.oauth.workbuddy import auth, common, runtime
 def clean_accounts(monkeypatch):
     before = copy.deepcopy(config.get())
     monkeypatch.delenv("PARROT_NO_REFRESH", raising=False)
+    from src.oauth import antigravity as ag_provider
+    monkeypatch.setattr(ag_provider, "is_oauth_enabled", lambda cfg=None: True)
     state_db.init(); scorer.init(); cooldown.init(); affinity.init(); affinity.client_init()
     config.update(lambda c: c.update(oauthAccounts=[], channels=[]))
     yield

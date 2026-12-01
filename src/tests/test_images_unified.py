@@ -29,6 +29,7 @@ def ref(raw=None): return 'data:image/png;base64,'+b64(raw)
 @pytest.fixture
 def setup(monkeypatch, tmp_path):
     cfg=copy.deepcopy(config.DEFAULT_CONFIG)
+    cfg['antigravityOAuth']['enabled']=True
     cfg['images'].update({'toolModel':'gpt-image-2','enabled':True,'cachePath':str(tmp_path/'cache')})
     cfg['oauthAccounts']=[{'provider':'openai','email':'image@example.test','chatgpt_account_id':'test-workspace','enabled':True,'access_token':'test'},
         {'provider':'xai','email':'grok@example.test','enabled':True,'access_token':'test'},

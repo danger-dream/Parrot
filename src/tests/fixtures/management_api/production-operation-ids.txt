@@ -298,3 +298,5 @@ getOAuthAntigravityAccount
 refreshOAuthAntigravityStatus
 planOAuthAntigravityReset
 executeOAuthAntigravityReset
+getChannelSwitchSettings
+updateChannelSwitchSettings

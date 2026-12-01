@@ -84,6 +84,8 @@ def freeze_cache_inheritance(root: dict, kind: str) -> None:
 
 
 def oauth_state(account: dict, kind: str, root: dict | None = None) -> dict:
+    from .oauth import antigravity as ag_provider
+
     root = config.get() if root is None else root
     cfg = settings(kind, root)
     state_key = oauth_manager.account_state_key(account)
@@ -98,11 +100,16 @@ def oauth_state(account: dict, kind: str, root: dict | None = None) -> dict:
     identity_missing = account.get('provider') == 'openai' and not (account.get('workspace_id') or account.get('chatgpt_account_id'))
     credentials_missing = not (account.get('access_token') or account.get('refresh_token'))
     retired = channel_state.is_deleted(state_key)
-    eligible = (ordinary or manual) and not (identity_missing or credentials_missing or retired)
-    purpose = not excluded and (ordinary or (manual and independent))
+    ag_channel_disabled = (
+        str(account.get('provider') or '').strip().lower() == 'antigravity'
+        and not ag_provider.is_oauth_enabled(root)
+    )
+    eligible = (ordinary or manual) and not (identity_missing or credentials_missing or retired or ag_channel_disabled)
+    purpose = not excluded and not ag_channel_disabled and (ordinary or (manual and independent))
     noun = '图片' if kind == 'image' else '视频'
     reason = None
-    if retired: reason = '账户已删除，旧身份授权不能复用。'
+    if ag_channel_disabled: reason = ag_provider.ANTIGRAVITY_DISABLED_MESSAGE
+    elif retired: reason = '账户已删除，旧身份授权不能复用。'
     elif identity_missing or credentials_missing: reason = '账户身份或凭据缺失，请重新登录；用途开关不能绕过。'
     elif not ordinary and not manual: reason = '账户认证/配额异常或非用户停用；不能绕过，请先在账户管理中修复。'
     elif not purpose: reason = f'{noun}用途已停用；{noun}独立启用仅授权本用途，不启用对话或另一媒体用途。'

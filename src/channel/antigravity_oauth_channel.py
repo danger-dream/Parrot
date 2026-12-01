@@ -14,7 +14,7 @@ from dataclasses import replace
 from typing import Optional
 
 from .. import cache_hints, config, json_bytes, media_config, oauth_manager
-from ..antigravity import DispatchGuardError, generation_policy, request_context
+from ..antigravity import DispatchGuardError, continuation, generation_policy, request_context
 from ..antigravity.opaque_replay import ReplayScope
 from ..oauth import antigravity as ag_provider
 from ..oauth_ids import account_key as _account_key
@@ -142,6 +142,8 @@ class AntigravityOAuthChannel(Channel):
 
     def validate_dispatch(self, resolved_model: str, requested_models: tuple[str, ...]) -> None:
         """Recheck this prepared route after awaits; never retarget the request."""
+        if not ag_provider.is_oauth_enabled():
+            raise DispatchGuardError(400, "invalid_request_error", ag_provider.ANTIGRAVITY_DISABLED_MESSAGE, scope="candidate")
         from .. import channel_state, model_state
         from ..antigravity import quota as ag_quota
         ag_quota.guard_account_validation(self.account_key)
@@ -268,6 +270,8 @@ class AntigravityOAuthChannel(Channel):
         previous_response_id = str(requested_body.get("previous_response_id") or "") if ingress_protocol == "responses" else ""
         # Gemini inlineData cannot consume ordinary remote URLs.  Resolve them at
         # this provider boundary so other bridges retain their existing policy.
+        if not ag_provider.is_oauth_enabled():
+            raise DispatchGuardError(400, "invalid_request_error", ag_provider.ANTIGRAVITY_DISABLED_MESSAGE, scope="candidate")
         if ingress_protocol in ("chat", "responses"):
             requested_body = await remote_image.prepare_antigravity_images(requested_body)
         translator_ctx: Optional[dict]
@@ -360,6 +364,7 @@ class AntigravityOAuthChannel(Channel):
         identity = None
         if not antigravity_codec.is_image_model(resolved_model):
             history_rounds, history_steps = request_context.history_progress(payload)
+            history_exec, is_user_turn = request_context.history_execution_info(payload)
             chain_query = request_context.history_chain_query(
                 payload, ingress=ingress_protocol, namespace_tool_map=namespace_tool_map,
             )
@@ -369,9 +374,12 @@ class AntigravityOAuthChannel(Channel):
                 anchor=identity_context.anchor,
                 previous_response_id=previous_response_id,
                 model_enum=generation_metadata.get("modelEnum", ""),
+                model_provider=generation_metadata.get("modelProvider", ""),
                 chain_query=chain_query,
                 history_rounds=history_rounds,
                 history_steps=history_steps,
+                history_execution=history_exec,
+                is_user_turn=is_user_turn,
             )
         if local_store_context is not None:
             local_store_context["antigravity_identity"] = identity
@@ -415,7 +423,7 @@ class AntigravityOAuthChannel(Channel):
             dispatch_metadata=build_dispatch_metadata(
                 envelope, "openai-responses", headers,
             ),
-            stream_context_hook=lambda request, factory: _guarded_stream_context(request, factory, validate),
+            stream_context_hook=lambda request, factory: continuation.guarded_continuation_context(request, factory, validate),
         )
 
     async def restore_response(self, chunk: bytes,

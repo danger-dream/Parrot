@@ -16,7 +16,7 @@ import {
   type AntigravityView, type AntigravityPlan, type AntigravityReset, type AntigravityAction,
 } from './antigravityReset'
 
-const props = defineProps<{ accountId: string; name: string; revision: string; scope: string; tick?: number }>()
+const props = defineProps<{ accountId: string; name: string; revision: string; scope: string; tick?: number; channelDisabled?: boolean }>()
 const emit = defineEmits<{ changed: [] }>()
 const view = ref<AntigravityView | null>(null)
 const loading = ref(false)
@@ -149,7 +149,8 @@ async function execute(): Promise<void> {
 <template>
   <Teleport defer :to="`#${scope}-quota`">
     <SubBlock title="官方额度重置" class="ag-reset">
-      <template #actions><Btn size="sm" variant="ghost" :loading="refreshing" :disabled="busy" @click="refresh"><RefreshCw /> 刷新状态</Btn></template>
+      <template #actions><Btn size="sm" variant="ghost" :loading="refreshing" :disabled="busy || Boolean(channelDisabled)" @click="refresh"><RefreshCw /> 刷新状态</Btn></template>
+      <p v-if="channelDisabled" class="message warning">Antigravity OAuth 渠道开关已关闭，请先在「系统设置 → 渠道开关」开启后再刷新状态或使用重置卡。</p>
       <Skeleton v-if="loading && !view" h="32px" />
       <p v-if="error" class="message warning">状态加载失败：{{ error }}。旧数据不能直接使用。</p>
       <p v-if="queryNote" class="message" :class="{ warning: view?.queryStatus === 'failed' }">{{ queryNote }}</p>
@@ -160,7 +161,7 @@ async function execute(): Promise<void> {
           <p class="small muted">{{ resetCount(reset) }} · {{ resetExpiry(reset) }}</p>
           <p class="small muted">范围：{{ resetScope(reset) }}</p>
         </div>
-        <Btn size="sm" :loading="preparing === reset.resetId" :disabled="!canUse(reset)" @click="prepare(reset)">使用</Btn>
+        <Btn size="sm" :loading="preparing === reset.resetId" :disabled="Boolean(channelDisabled) || !canUse(reset)" @click="prepare(reset)">使用</Btn>
       </div>
       <p class="small muted">仅手动使用，只重置官方指定范围，不保证所有模型同时恢复。</p>
       <p v-if="view?.snapshot?.fetchedAt" class="small muted">{{ view.snapshot.stale ? '上次数据' : '更新于' }} {{ dateTime(view.snapshot.fetchedAt) }}</p>

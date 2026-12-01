@@ -42,8 +42,11 @@ SEARCH_MCP_BUTTON_ROW = [
     {"text": "🔎 搜索工具", "callback_data": "srch:show"},
     {"text": "🔌 MCP 服务", "callback_data": "mcp:show"},
 ]
-# WebUI（2026-10-22）在「重试设置 / 返回主菜单」之前单独新增一行入口。
-WEBUI_BUTTON_ROW = [{"text": "🖥 WebUI", "callback_data": "sys:show:webui"}]
+# WebUI 与渠道开关在「重试设置 / 返回主菜单」之前并排一行入口。
+WEBUI_BUTTON_ROW = [
+    {"text": "🖥 WebUI", "callback_data": "sys:show:webui"},
+    {"text": "🔌 渠道开关", "callback_data": "sys:show:channel_switches"},
+]
 
 
 def test_exact_search_route_methods_paths_and_retired_ag_absence():
@@ -67,7 +70,7 @@ def test_exact_search_route_methods_paths_and_retired_ag_absence():
     assert len({path for _, path in SEARCH_OPERATIONS.values()}) == 9
     assert len({path for _, path in RETIRED_AG_OPERATIONS.values()}) == 3
     manifest = (FIXTURES / "production-operation-ids.txt").read_text().splitlines()
-    assert len(manifest) == len(set(manifest)) == 300
+    assert len(manifest) == len(set(manifest)) == 302
     assert set(manifest) == set(actual)
 
 

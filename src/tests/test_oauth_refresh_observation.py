@@ -69,6 +69,8 @@ def install_refresh(monkeypatch, provider, fn):
 
 @pytest.mark.parametrize('provider', ['claude', 'openai', 'xai', 'cursor', 'antigravity', 'workbuddy'])
 def test_six_forced_old_401s_share_one_rotation_and_late_old_401_reuses(monkeypatch, provider):
+    from src.oauth import antigravity as ag_provider
+    monkeypatch.setattr(ag_provider, "is_oauth_enabled", lambda cfg=None: True)
     key = add(provider)
     seen = om.refresh_observation(om.get_account(key))
     gate = threading.Barrier(6)

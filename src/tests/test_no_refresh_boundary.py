@@ -19,6 +19,12 @@ from src.tests.test_workbuddy_lifecycle import account, context
 from src.tests.test_reaudit2_management_parity import _patch_successful_lifespan
 
 
+@pytest.fixture(autouse=True)
+def _enable_ag_oauth_for_no_refresh_tests(monkeypatch):
+    from src.oauth import antigravity as ag_provider
+    monkeypatch.setattr(ag_provider, "is_oauth_enabled", lambda cfg=None: True)
+
+
 @pytest.mark.parametrize("provider", ["claude", "openai", "xai", "cursor", "antigravity", "workbuddy"])
 @pytest.mark.parametrize("expiry", ["", "2000-01-01T00:00:00Z"])
 async def test_all_six_providers_keep_existing_tokens_even_when_expired_or_unknown(clean_accounts, monkeypatch, provider, expiry):

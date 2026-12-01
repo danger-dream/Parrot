@@ -187,7 +187,13 @@ def test_system_manifest_ids_case_ids_and_family_coverage_are_bidirectional():
     assert None not in observed_states
     assert observed_callbacks == CALLBACK_FAMILIES | UNAVAILABLE_ENTRY_CALLBACKS
     assert observed_states == STATE_FAMILIES
-    assert routed_callbacks | intentionally_unrouted_callbacks == CALLBACK_FAMILIES
+    post_baseline_routed_callbacks = {
+        "sys:show:channel_switches",
+        "sys:chsw:ag_confirm",
+        "sys:chsw:ag_enable",
+        "sys:chsw:ag_disable",
+    }
+    assert (routed_callbacks - post_baseline_routed_callbacks) | intentionally_unrouted_callbacks == CALLBACK_FAMILIES
     assert routed_states | intentionally_unrouted_states | {"sys_net_dns_confirm", "sys_net_socks5_confirm"} == STATE_FAMILIES
 
 

@@ -17,6 +17,8 @@ def isolated_catalog(monkeypatch):
     before = copy.deepcopy(config.get())
     monkeypatch.setattr(config, "_reload_callbacks", [])
     monkeypatch.setattr(oauth_manager, "mock_mode_enabled", lambda: False)
+    from src.oauth import antigravity as ag_provider
+    monkeypatch.setattr(ag_provider, "is_oauth_enabled", lambda cfg=None: True)
 
     async def token(_key):
         return "fake-token"

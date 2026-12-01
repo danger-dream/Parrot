@@ -19,6 +19,13 @@ from src.tests.test_workbuddy_lifecycle import context
 from src.tests.test_zhipu_provider import credential
 from src.oauth.workbuddy.auth import normalize_credential
 
+
+@pytest.fixture(autouse=True)
+def _enable_ag_oauth_for_relogin_tests(monkeypatch):
+    from src.oauth import antigravity as ag_provider
+    monkeypatch.setattr(ag_provider, "is_oauth_enabled", lambda cfg=None: True)
+    monkeypatch.setattr(menu, "_antigravity_oauth_channel_enabled", lambda: True)
+
 PROVIDERS = ['claude', 'openai', 'xai', 'cursor', 'antigravity', 'workbuddy', 'zhipu']
 GENERIC = PROVIDERS[:5]
 

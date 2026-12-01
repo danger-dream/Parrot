@@ -122,6 +122,9 @@ class FakeEnv:
         mp.setattr(ui, "api", self.capture.api)
         mp.setattr(config, "get", lambda: self.cfg)
         mp.setattr(config, "update", self.config_update)
+        from src.oauth import antigravity as ag_provider
+        mp.setattr(ag_provider, "is_oauth_enabled", lambda cfg=None: True)
+        mp.setattr(om, "_antigravity_oauth_channel_enabled", lambda: True)
         mp.setattr(state_db, "quota_load", lambda key: deepcopy(self.quota.get(key)))
         mp.setattr(state_db, "quota_save", self.quota_save)
         mp.setattr(state_db, "quota_delete", lambda key: self.quota.pop(key, None))

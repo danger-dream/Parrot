@@ -17,6 +17,7 @@ from ..schemas.system import (
     AffinitySettingsData, AffinitySettingsPatch,
     ApiKeyConcurrencySettingsData, ApiKeyConcurrencySettingsPatch,
     CchSettingsData, CchSettingsPatch,
+    ChannelSwitchSettingsData, ChannelSwitchSettingsPatch,
     ConcurrencySettingsData, ConcurrencySettingsPatch,
     ErrorCooldownSettingsData, ErrorCooldownSettingsPatch,
     NotificationSettingsData, NotificationSettingsPatch,
@@ -74,6 +75,7 @@ _QUOTA = {"enabled": False, "intervalSeconds": 60, "thresholdPercent": 95, "revi
 _NOTIFICATIONS = {"enabled": True, "events": {"channelPermanent": True, "channelRecovered": True, "quotaDisabled": True, "quotaResumed": True, "quotaCooldown": True, "oauthRefreshed": True, "oauthRefreshFailed": True, "noChannels": True, "openaiStoreSaveFailed": True, "statusAlert": True, "appUpdate": True, "networkMonitor": True}, "revision": "rev_example"}
 _WS = {"responsesUpstreamWsForOAuth": False, "revision": "rev_example"}
 _WEB_UI = {"enabled": False, "revision": "rev_example"}
+_CHANNEL_SWITCHES = {"antigravityOAuthEnabled": False, "revision": "rev_example"}
 
 
 @router.get("/settings/retry", operation_id="getRetrySettings", dependencies=[Depends(reject_unknown_query())], tags=["management-system"], response_model=DataEnvelope[RetrySettingsData], responses=_responses(_RETRY))
@@ -195,3 +197,13 @@ def get_web_ui_settings(request: Request, context: ReadContext, controls: Contro
 @router.patch("/settings/web-ui", operation_id="updateWebUiSettings", dependencies=[Depends(reject_unknown_query())], tags=["management-system"], response_model=DataEnvelope[WebUiSettingsData], responses=_responses(_WEB_UI))
 def update_web_ui_settings(body: WebUiSettingsPatch, request: Request, context: WriteContext, controls: Controls, if_match: IfMatch = None):
     return DataEnvelope(data=_data(WebUiSettingsData, controls.settings.update_web_ui(context, body.model_dump(exclude_unset=True), expected_revision=if_match)), meta=response_meta(request))
+
+
+@router.get("/settings/channel-switches", operation_id="getChannelSwitchSettings", dependencies=[Depends(reject_unknown_query())], tags=["management-system"], response_model=DataEnvelope[ChannelSwitchSettingsData], responses=_responses(_CHANNEL_SWITCHES))
+def get_channel_switch_settings(request: Request, context: ReadContext, controls: Controls):
+    return DataEnvelope(data=_data(ChannelSwitchSettingsData, controls.settings.get(context, "channel-switches")), meta=response_meta(request))
+
+
+@router.patch("/settings/channel-switches", operation_id="updateChannelSwitchSettings", dependencies=[Depends(reject_unknown_query())], tags=["management-system"], response_model=DataEnvelope[ChannelSwitchSettingsData], responses=_responses(_CHANNEL_SWITCHES))
+def update_channel_switch_settings(body: ChannelSwitchSettingsPatch, request: Request, context: WriteContext, controls: Controls, if_match: IfMatch = None):
+    return DataEnvelope(data=_data(ChannelSwitchSettingsData, controls.settings.update_channel_switches(context, body.model_dump(exclude_unset=True), expected_revision=if_match)), meta=response_meta(request))

@@ -61,7 +61,7 @@ def _setup(m):
         c.setdefault("oauth", {})["mockMode"] = True
         c["oauthAccounts"] = []
         c["channels"] = []
-        c["antigravityOAuth"] = dict(m["config"].DEFAULT_CONFIG.get("antigravityOAuth") or {})
+        c["antigravityOAuth"] = {**(m["config"].DEFAULT_CONFIG.get("antigravityOAuth") or {}), "enabled": True}
 
     m["config"].update(_reset)
 
@@ -320,11 +320,13 @@ def test_responses_to_gemini_multiturn_and_tools(m):
     })
     assert gemini["systemInstruction"]["parts"][0]["text"] == "be brief"
     roles = [c["role"] for c in gemini["contents"]]
-    assert roles == ["user", "model", "model", "user", "user"]
-    assert gemini["contents"][2]["parts"][0]["functionCall"]["name"] == "lookup"
-    assert gemini["contents"][2]["parts"][0]["functionCall"]["id"] == "call_1"
-    assert gemini["contents"][3]["parts"][0]["functionResponse"]["name"] == "lookup"
-    assert gemini["contents"][3]["parts"][0]["functionResponse"]["id"] == "call_1"
+    assert roles == ["user", "model", "model", "user"]
+    assert gemini["contents"][1]["parts"][0]["text"] == "hello"
+    assert gemini["contents"][1]["parts"][1]["functionCall"]["name"] == "lookup"
+    assert gemini["contents"][1]["parts"][1]["functionCall"]["id"] == "call_1"
+    assert gemini["contents"][2]["parts"][0]["functionResponse"]["name"] == "lookup"
+    assert gemini["contents"][2]["parts"][0]["functionResponse"]["id"] == "call_1"
+    assert gemini["contents"][2]["parts"][0]["functionResponse"]["response"] == {"output": '{"ok":true}'}
     assert gemini["tools"][0]["functionDeclarations"][0]["name"] == "lookup"
     assert gemini["generationConfig"]["temperature"] == 0.2
     assert gemini["generationConfig"]["maxOutputTokens"] == 128
@@ -346,7 +348,7 @@ def test_envelope_and_claude_tool_mode(m, safety_key):
     assert env["userAgent"] == "antigravity"
     assert env["requestType"] == "agent"
     assert env["requestId"].startswith("agent-")
-    assert env["request"]["sessionId"].startswith("-")
+    assert -(1 << 63) <= int(env["request"]["sessionId"]) < (1 << 63)
     assert env["request"]["contents"] == contents
     assert env["request"]["generationConfig"] == {"temperature": 0.2}
     assert not ({"safetySettings", "safety_settings"} & env["request"].keys())
@@ -362,7 +364,7 @@ def test_envelope_and_claude_tool_mode(m, safety_key):
         project_id="proj-x",
     )
     assert not ({"safetySettings", "safety_settings"} & claude["request"].keys())
-    assert claude["request"]["toolConfig"]["functionCallingConfig"]["mode"] == "VALIDATED"
+    assert "toolConfig" not in claude["request"]
 
     gpt_oss = codec.wrap_cloud_code(gemini, model="gpt-oss-120b-medium", project_id="proj-x")
     assert "safetySettings" not in gpt_oss["request"]
@@ -1081,9 +1083,9 @@ def test_anthropic_thinking_history_replays_as_thought(m):
 
     gemini = m["codec"].responses_to_gemini({**mapped, "model": "claude-sonnet-4-6"})
     thought_part = gemini["contents"][1]["parts"][0]
-    assert thought_part["thought"] is True
-    assert thought_part["thoughtSignature"] == "sig-history-1234567890"
-    assert thought_part["text"] == "plan"
+    answer_part = gemini["contents"][1]["parts"][1]
+    assert thought_part == {"text": "plan", "thought": True}
+    assert answer_part == {"text": "ok", "thoughtSignature": "sig-history-1234567890"}
 
 
 def test_input_file_becomes_inline_data(m):

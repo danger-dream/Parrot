@@ -136,7 +136,8 @@ async def test_channel_labels_preserve_prompts_and_client_data(m, monkeypatch, i
     assert a["model_enum"] == ENUM and a["cascade_id"] == b["cascade_id"]
     assert a["request_id"].endswith("-0") and b["request_id"].endswith("-1")
     assert wires[0]["request"]["sessionId"] == wires[1]["request"]["sessionId"]
-    assert wires[0]["request"]["sessionId"].startswith("-")
+    assert wires[0]["request"]["sessionId"] == m["codec"].format_session_id(a["cascade_id"])
+    assert -(1 << 63) <= int(wires[0]["request"]["sessionId"]) < (1 << 63)
     assert wires[0]["request"]["systemInstruction"]["parts"][0]["text"] == SHORT_IDENTITY + "\n\nYou are a custom client"
     assert wires[0]["request"]["contents"][0]["parts"][0]["text"] == "original text"
     assert "_parrot_antigravity_context" not in requests[0].body.decode()

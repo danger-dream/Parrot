@@ -20,6 +20,12 @@ from src.providers import antigravity_codec, remote_image
 PROVIDERS = ["claude", "openai", "xai", "antigravity", "cursor"]
 
 
+@pytest.fixture(autouse=True)
+def _enable_ag_oauth_for_provider_audit(monkeypatch):
+    from src.oauth import antigravity as ag_provider
+    monkeypatch.setattr(ag_provider, "is_oauth_enabled", lambda cfg=None: True)
+
+
 @pytest.fixture
 def private(monkeypatch):
     before = copy.deepcopy(config.get())

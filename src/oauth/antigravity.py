@@ -104,6 +104,29 @@ def _ag_cfg() -> dict[str, Any]:
         return {}
 
 
+ANTIGRAVITY_DISABLED_MESSAGE = (
+    "Antigravity OAuth 渠道开关已关闭，请先在「系统设置 → 渠道开关」中开启"
+)
+
+
+class AntigravityOAuthDisabledError(RuntimeError):
+    """Raised when an Antigravity OAuth request is attempted while the channel switch is off."""
+
+
+def is_oauth_enabled(cfg: dict[str, Any] | None = None) -> bool:
+    """Return True only when the global Antigravity OAuth channel switch is explicitly enabled."""
+    if cfg is None:
+        section = _ag_cfg()
+    else:
+        section = cfg.get("antigravityOAuth") if isinstance(cfg, dict) else None
+    return isinstance(section, dict) and section.get("enabled") is True
+
+
+def require_oauth_enabled(cfg: dict[str, Any] | None = None) -> None:
+    if not is_oauth_enabled(cfg):
+        raise AntigravityOAuthDisabledError(ANTIGRAVITY_DISABLED_MESSAGE)
+
+
 def resolve_tls_fingerprint(section: Any) -> tuple[bool, str]:
     """Resolve effective (enabled, profile) from an ``antigravityOAuth`` section.
 
@@ -126,6 +149,7 @@ def resolve_tls_fingerprint(section: Any) -> tuple[bool, str]:
 
 
 def request_sync(method: str, url: str, *, single_attempt: bool = False, **kwargs):
+    require_oauth_enabled()
     from .. import oauth_manager
     account_key = str(kwargs.get("proxy_channel") or "").removeprefix("oauth:")
     base, _, rpc = url.rpartition(f"/{API_VERSION}:")
@@ -170,6 +194,7 @@ def request_sync(method: str, url: str, *, single_attempt: bool = False, **kwarg
         return response
 
     def validate():
+        require_oauth_enabled()
         oauth_manager.validate_antigravity_automatic_request(account_key)
         oauth_manager.validate_antigravity_business_refresh(account_key)
 
@@ -339,6 +364,9 @@ def _source_generation_metadata(source: dict) -> dict:
     enum = ag_catalog.model_enum(source.get("modelEnum"))
     if enum:
         result["modelEnum"] = enum
+    provider_enum = ag_catalog.model_provider(source.get("modelProvider"))
+    if provider_enum:
+        result["modelProvider"] = provider_enum
     level = ag_catalog.thinking_level(source.get("thinkingLevel"))
     if level is not None:
         result["thinkingLevel"] = level
@@ -1160,12 +1188,33 @@ class QuotaSummaryGroups(list[dict[str, Any]]):
         self.summary = summary
 
 
+def active_quota_buckets(group: dict) -> list[dict[str, Any]]:
+    """Filter out server-disabled buckets and 5h buckets superseded by an exhausted weekly bucket."""
+    raw_buckets = [b for b in (group.get("buckets") or []) if isinstance(b, dict)]
+    weekly_exhausted = any(
+        b.get("window") == "weekly"
+        and b.get("disabled") is not True
+        and isinstance(b.get("remaining_fraction"), (int, float))
+        and not isinstance(b.get("remaining_fraction"), bool)
+        and b["remaining_fraction"] <= 0
+        for b in raw_buckets
+    )
+    out: list[dict[str, Any]] = []
+    for bucket in raw_buckets:
+        if bucket.get("disabled") is True:
+            continue
+        if weekly_exhausted and bucket.get("window") == "5h":
+            continue
+        out.append(bucket)
+    return out
+
+
 def _worst_window(groups: list[dict], window: str) -> tuple[float | None, str | None]:
     """Return (min remaining fraction, its reset time) across groups for a window."""
     worst: float | None = None
     worst_reset: str | None = None
     for group in groups:
-        for bucket in group.get("buckets") or []:
+        for bucket in active_quota_buckets(group):
             if bucket.get("window") != window:
                 continue
             frac = bucket.get("remaining_fraction")

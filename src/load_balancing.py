@@ -316,13 +316,56 @@ def set_mode(mode: str) -> None:
     config.update(lambda current: current.__setitem__("channelSelection", mode))
 
 
+def _hidden_disabled_channel_keys(cfg: dict) -> set[str]:
+    """Return existing OAuth channel keys temporarily hidden by global channel switches."""
+    from .oauth import antigravity as ag_provider
+    from .oauth_ids import account_key
+
+    if ag_provider.is_oauth_enabled(cfg):
+        return set()
+    hidden: set[str] = set()
+    for acc in cfg.get("oauthAccounts") or ():
+        if not isinstance(acc, dict):
+            continue
+        if str(acc.get("provider") or "").strip().lower() != "antigravity":
+            continue
+        try:
+            hidden.add(f"oauth:{account_key(acc)}")
+        except (KeyError, ValueError, TypeError):
+            continue
+    return hidden
+
+
+def _merge_preserving_hidden(existing: Any, visible_new: list[str], hidden_keys: set[str]) -> list[str]:
+    """Apply a reordered visible list while keeping temporarily hidden keys at their original slots."""
+    clean_new = _dedupe(visible_new)
+    if not hidden_keys or not isinstance(existing, list) or not existing:
+        return clean_new
+    new_set = set(clean_new)
+    existing_clean = _dedupe(existing)
+    kept_hidden = [
+        (idx, key) for idx, key in enumerate(existing_clean)
+        if key in hidden_keys and key not in new_set
+    ]
+    if not kept_hidden:
+        return clean_new
+    merged = list(clean_new)
+    for idx, key in kept_hidden:
+        pos = min(idx, len(merged))
+        merged.insert(pos, key)
+    return _dedupe(merged)
+
+
 def save_channel_order(order: list[str]) -> None:
     clean = _dedupe(order)
 
     def mutate(cfg: dict) -> None:
         lb = cfg.setdefault("loadBalancing", {})
+        hidden = _hidden_disabled_channel_keys(cfg)
         lb["initialized"] = True
-        lb["channelPriorityOrder"] = clean
+        lb["channelPriorityOrder"] = _merge_preserving_hidden(
+            lb.get("channelPriorityOrder"), clean, hidden,
+        )
         lb.setdefault("modelPriorityOrders", {})
 
     config.update(mutate)
@@ -346,12 +389,18 @@ def save_model_orders(orders: Mapping[str, list[str]]) -> None:
 
     def mutate(cfg: dict) -> None:
         lb = cfg.setdefault("loadBalancing", {})
+        hidden = _hidden_disabled_channel_keys(cfg)
         lb["initialized"] = True
         target = lb.setdefault("modelPriorityOrders", {})
         for model, order in clean.items():
+            existing_order: list[str] = []
+            if isinstance(target.get(model), list):
+                existing_order = list(target[model])
             for key in _same_model_keys(model, target):
+                if not existing_order and isinstance(target.get(key), list):
+                    existing_order = list(target[key])
                 target.pop(key, None)
-            target[model] = order
+            target[model] = _merge_preserving_hidden(existing_order, order, hidden)
 
     config.update(mutate)
 

@@ -33,6 +33,12 @@ class FailoverChannel:
         self.upstream_stream_only = False
 
 
+@pytest.fixture(autouse=True)
+def _enable_ag_oauth_for_package_a(monkeypatch):
+    from src.oauth import antigravity as ag_provider
+    monkeypatch.setattr(ag_provider, "is_oauth_enabled", lambda cfg=None: True)
+
+
 class Parsed(SimpleNamespace):
     def __init__(self, **kw):
         defaults = dict(prompt="draw a blue square", model="gemini-3.1-flash-image",
@@ -333,7 +339,9 @@ def test_ag_image_capability_is_separate_from_chat(monkeypatch):
         "project_id": "p", "models": ["gemini-chat", model],
         "access_token": "token",
     }
-    cfg = dict(config.DEFAULT_CONFIG)
+    import copy
+    cfg = copy.deepcopy(config.DEFAULT_CONFIG)
+    cfg["antigravityOAuth"]["enabled"] = True
     cfg["oauthAccounts"] = [account]
     cfg["image_models"] = {"antigravity": [model]}
     cfg["images"] = {**cfg.get("images", {}), "disabledSources": []}

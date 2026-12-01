@@ -753,9 +753,12 @@ def test_owned_telegram_menus_have_no_direct_oauth_business_reads_or_writes():
 
 
 @pytest.mark.parametrize("provider", list(OAuthProvider))
-def test_control_login_flows_cover_every_supported_provider(provider):
+def test_control_login_flows_cover_every_supported_provider(provider, monkeypatch):
     from src.management_control.oauth.menu_bridge import telegram_context
+    from src.oauth import antigravity as ag_provider
 
+    if provider is OAuthProvider.ANTIGRAVITY:
+        monkeypatch.setattr(ag_provider, "is_oauth_enabled", lambda cfg=None: True)
     control, backend = build_control()
     context = telegram_context(42)
     flow = control.start_login_flow(context, provider, **({"site": "bigmodel"} if provider is OAuthProvider.ZHIPU else {}))

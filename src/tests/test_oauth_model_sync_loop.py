@@ -18,6 +18,12 @@ def _iso(delta_seconds: int = 0) -> str:
     return (datetime.now(timezone.utc) + timedelta(seconds=delta_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+@pytest.fixture(autouse=True)
+def _enable_ag_oauth_for_sync_loop_tests(monkeypatch):
+    from src.oauth import antigravity as ag_provider
+    monkeypatch.setattr(ag_provider, "is_oauth_enabled", lambda cfg=None: True)
+
+
 def _account(provider: str, index: int, **extra) -> dict:
     item = {
         "provider": provider, "type": provider, "email": f"{provider}{index}@x",

@@ -47,12 +47,13 @@ def _identifier(value: Any, *, domain: bool = False) -> str:
     return value if isinstance(value, str) and re.fullmatch(pattern, value) else ""
 
 
-def parse_antigravity_error(raw: Any, *, http_status: int | None = None) -> dict[str, Any]:
+def parse_antigravity_error(raw: Any, *, http_status: int | None = None, retry_after: Any = None) -> dict[str, Any]:
     """Classify only structured evidence; permission denial alone has no pool scope.
 
     VALIDATION_REQUIRED is an account challenge, not a request-wide policy ban.
-    INVALID_ARGUMENT/OUT_OF_RANGE are protocol request errors. No policy-ban
-    reason is inferred from prose, model names, identity text or RetryInfo.
+    INVALID_ARGUMENT/OUT_OF_RANGE are protocol request errors. A structured
+    429 RESOURCE_EXHAUSTED with neither ErrorInfo nor any retry delay indicates
+    upstream content rejection rather than account quota exhaustion.
     """
     payload = _as_object(raw)
     nested = payload.get("response")
@@ -75,6 +76,7 @@ def parse_antigravity_error(raw: Any, *, http_status: int | None = None) -> dict
             meta = item.get("metadata")
             if quota_delay is None and isinstance(meta, dict):
                 quota_delay = parse_google_duration(meta.get("quotaResetDelay") or meta.get("quota_reset_delay"))
+    header_delay = parse_google_duration(retry_after)
     reasons = {reason for reason, _ in infos}
     if status == "VALIDATION_REQUIRED" or "VALIDATION_REQUIRED" in reasons:
         kind = "validation_required"
@@ -90,6 +92,15 @@ def parse_antigravity_error(raw: Any, *, http_status: int | None = None) -> dict
         kind, selected = "quota_exhausted", "QUOTA_EXHAUSTED"
     elif "RATE_LIMIT_EXCEEDED" in reasons:
         kind, selected = "rate_limit", "RATE_LIMIT_EXCEEDED"
+    elif (
+        status == "RESOURCE_EXHAUSTED"
+        and (http_status == 429 or code == 429)
+        and not infos
+        and retry_info is None
+        and quota_delay is None
+        and header_delay is None
+    ):
+        kind, selected = "content_rejected", "CONTENT_REJECTED"
     else:
         kind, selected = "unknown", next((r for r, _ in infos if r), "")
     reason, domain = next(((r, d) for r, d in infos if r == selected), (selected, ""))
@@ -106,7 +117,7 @@ def parse_antigravity_error(raw: Any, *, http_status: int | None = None) -> dict
         "retry_after": retry_info if retry_info is not None else quota_delay,
         "quota_exhausted": kind in {"quota_exhausted", "account_quota_exhausted"},
         "account_quota_exhausted": kind == "account_quota_exhausted",
-        "stop_failover": kind == "request_rejected",
+        "stop_failover": kind in {"request_rejected", "content_rejected"},
     }
 
 
@@ -146,6 +157,10 @@ LOCAL_ERROR_MESSAGES = {
     "antigravity_remote_image_failed": "Parrot could not download the remote input image for Antigravity",
     "antigravity_invalid_image": "Antigravity rejected the input image URL or format",
     "request_invalid": "Parrot could not process this Antigravity request",
+    "antigravity_content_rejected": "Antigravity rejected the request content without quota or rate-limit details",
+    "antigravity_account_restricted": "Antigravity account is restricted by upstream policy",
+    "antigravity_model_retired": "Antigravity model is no longer available",
+    "antigravity_client_unsupported": "Antigravity client version is no longer supported by upstream",
     "no_images": "Antigravity returned no images; generation was not repeated",
     "image_result_error": "Antigravity image result could not be processed; generation was not repeated",
 }
@@ -178,6 +193,8 @@ def safe_error_message(signal: dict[str, Any]) -> str:
     code = signal['public_code']
     messages = {
         'request_rejected': 'Antigravity rejected the request parameters',
+        'content_rejected': 'Antigravity rejected the request content without quota or rate-limit details',
+        'account_restricted': 'Antigravity account is restricted by upstream policy',
         'validation_required': 'Antigravity account requires verification',
         'account_rejected': 'Antigravity account authentication or permission failed',
         'quota_exhausted': 'Antigravity model quota is exhausted',

@@ -14,6 +14,7 @@ import Select from '@/components/ui/Select.vue'
 import TextArea from '@/components/ui/TextArea.vue'
 import TextInput from '@/components/ui/TextInput.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
+import { goPage } from '@/links'
 import { IdentityConflict, errorLine, errorToast, notifyChanged, postKeepingConflict } from './oauthApi'
 import { pick, PROVIDER_ORDER, providerMeta, type LoginFlow, type LoginPoll, type Provider } from './meta'
 
@@ -40,6 +41,7 @@ const proxyTarget = ref<string>('')
 const proxies = ref<string[]>([])
 const proxyGroups = ref<{ name: string; members: string[] }[]>([])
 const proxiesLoaded = ref(false)
+const antigravityOAuthEnabled = ref<boolean | null>(null)
 
 const flow = ref<LoginFlow | null>(null)
 const poll = ref<LoginPoll | null>(null)
@@ -101,11 +103,29 @@ watch(
     }
     reset()
     tick = window.setInterval(() => (now.value = Date.now()), 1000)
+    const switchReq = api
+      .get<Schemas['ChannelSwitchSettingsData']>('/settings/channel-switches')
+      .then((r) => (antigravityOAuthEnabled.value = Boolean(r.data.antigravityOAuthEnabled)))
+      .catch(() => (antigravityOAuthEnabled.value = null))
     if (props.relogin) {
-      provider.value = props.relogin.provider
-      realm.value = props.relogin.realm === 'cn' ? 'cn' : props.relogin.realm === 'global' ? 'global' : props.relogin.provider === 'qoder' ? 'global' : 'cn'
-      site.value = props.relogin.site === 'zai' ? 'zai' : 'bigmodel'
-      startFlow()
+      const reloginTarget = props.relogin
+      provider.value = reloginTarget.provider
+      realm.value = reloginTarget.realm === 'cn' ? 'cn' : reloginTarget.realm === 'global' ? 'global' : reloginTarget.provider === 'qoder' ? 'global' : 'cn'
+      site.value = reloginTarget.site === 'zai' ? 'zai' : 'bigmodel'
+      if (reloginTarget.provider === 'antigravity') {
+        void switchReq.then((enabled) => {
+          if (!props.open) return
+          if (enabled === false) {
+            toast('Antigravity OAuth 渠道开关已关闭，请先在「系统设置 → 渠道开关」中开启', 'error')
+            close()
+            goPage('/settings?section=channel-switches')
+            return
+          }
+          startFlow()
+        })
+      } else {
+        startFlow()
+      }
     }
   },
   { immediate: true },
@@ -116,6 +136,12 @@ onBeforeUnmount(() => {
 })
 
 function choose(p: Provider): void {
+  if (p === 'antigravity' && antigravityOAuthEnabled.value === false) {
+    toast('Antigravity OAuth 渠道开关已关闭，请先在「系统设置 → 渠道开关」中开启', 'error')
+    close()
+    goPage('/settings?section=channel-switches')
+    return
+  }
   provider.value = p
   method.value = 'login'
   realm.value = p === 'qoder' ? 'global' : 'cn'
@@ -510,10 +536,23 @@ const JSON_HINT: Record<string, string> = {
   <Modal :open="open" :title="title" :subtitle="relogin ? '用原账号重新授权：凭据更新后，统计、调度顺序、代理和设置都保留' : step === 'pick' ? '选择要登录的平台' : providerMeta(provider).hint" width="md" :dismissible="!busy" @close="close">
     <!-- 1. platform -->
     <div v-if="step === 'pick'" class="providers">
-      <button v-for="p in PROVIDER_ORDER" :key="p" type="button" class="prov" @click="choose(p)">
+      <button
+        v-for="p in PROVIDER_ORDER"
+        :key="p"
+        type="button"
+        class="prov"
+        :class="{ 'prov-disabled': p === 'antigravity' && antigravityOAuthEnabled === false }"
+        @click="choose(p)"
+      >
         <ProviderIcon :provider="p" :size="32" />
         <span class="pl">{{ providerMeta(p).label }}</span>
-        <span class="ph">{{ providerMeta(p).hint }}</span>
+        <span class="ph">
+          {{
+            p === 'antigravity' && antigravityOAuthEnabled === false
+              ? '已关闭 · 前往系统设置开启'
+              : providerMeta(p).hint
+          }}
+        </span>
       </button>
     </div>
 
@@ -734,6 +773,12 @@ const JSON_HINT: Record<string, string> = {
 }
 .prov:hover {
   background: var(--fill-2);
+}
+.prov-disabled {
+  opacity: 0.62;
+}
+.prov-disabled .ph {
+  color: var(--red);
 }
 .prov > :first-child {
   grid-row: 1 / 3;

@@ -657,6 +657,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Antigravity / Google Code Assist OAuth。
     # 出图模型配置与账户普通对话目录独立。
     "antigravityOAuth": {
+        "enabled": False,
         "clientId": "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
         "clientSecret": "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",
         "redirectUri": "http://localhost:51121/oauth-callback",
@@ -839,6 +840,9 @@ def _migrate_antigravity_client_defaults(cfg: dict, raw: dict | None = None) -> 
     if not isinstance(section, dict):
         cfg["antigravityOAuth"] = copy.deepcopy(defaults)
         return True
+    if not isinstance(section.get("enabled"), bool):
+        section["enabled"] = False
+        changed = True
     raw_fp = section.get("tlsFingerprint")
     if not isinstance(raw_fp, dict):
         section["tlsFingerprint"] = {

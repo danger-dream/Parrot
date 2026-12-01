@@ -116,7 +116,7 @@ def scene(tmp_path, monkeypatch):
         state.key = f"antigravity:{state.email}:{PROJECT}"
         state.path = f"{PREFIX}/oauth/accounts/{state.key}/antigravity"
         config.update(lambda c: c.update(oauthAccounts=[], channels=[], oauth={"mockMode": False},
-            antigravityOAuth={"apiBaseUrl": state.origin + "/prod", "dailyApiBaseUrl": state.origin + "/daily",
+            antigravityOAuth={"enabled": True, "apiBaseUrl": state.origin + "/prod", "dailyApiBaseUrl": state.origin + "/daily",
                               "tlsFingerprint": {"enabled": False, "profile": "chrome131"}}))
         account = {"provider": "antigravity", "email": state.email, "project_id": PROJECT,
                    "access_token": "synth-access", "refresh_token": "synth-refresh", "expired": _utc(),

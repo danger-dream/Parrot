@@ -140,6 +140,12 @@ class OAuthFlowService:
                 challenge, state, authorization_endpoint=authorization_endpoint,
             )
         elif provider is OAuthProvider.ANTIGRAVITY:
+            from src.oauth import antigravity as ag_provider
+            if not ag_provider.is_oauth_enabled():
+                raise ManagementError(
+                    ManagementErrorCode.INVALID_OPERATION_STATE,
+                    ag_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+                )
             verifier, challenge = self.backend.antigravity_pkce_generate()
             state = secrets.token_urlsafe(32)
             redirect_uri = self.backend.antigravity_redirect_uri()
@@ -368,6 +374,12 @@ class OAuthFlowService:
                 token_endpoint=payload.get("token_endpoint") or self.backend.xai_token_url(),
             )
             return self.xai_entry(token, now=now)
+        from src.oauth import antigravity as ag_provider
+        if not ag_provider.is_oauth_enabled():
+            raise ManagementError(
+                ManagementErrorCode.INVALID_OPERATION_STATE,
+                ag_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+            )
         token = self.backend.antigravity_complete_login(
             code,
             code_verifier=payload.get("verifier") or None,
@@ -378,6 +390,13 @@ class OAuthFlowService:
 
     @diagnose('', 'import', 'import_validate')
     def credential_entry(self, credential: OAuthCredential) -> dict:
+        if credential.provider is OAuthProvider.ANTIGRAVITY:
+            from src.oauth import antigravity as ag_provider
+            if not ag_provider.is_oauth_enabled():
+                raise ManagementError(
+                    ManagementErrorCode.INVALID_OPERATION_STATE,
+                    ag_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+                )
         if credential.provider is OAuthProvider.ZHIPU:
             if not isinstance(credential, JsonCredential):
                 raise ManagementError(ManagementErrorCode.UNSUPPORTED_VALUE)

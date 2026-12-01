@@ -126,6 +126,12 @@ class WebUiSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class ChannelSwitchSettings:
+    antigravityOAuthEnabled: bool
+    revision: str
+
+
+@dataclass(frozen=True, slots=True)
 class ChannelBlacklist:
     channelId: str
     terms: tuple[str, ...]

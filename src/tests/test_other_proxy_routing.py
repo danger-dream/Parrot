@@ -267,6 +267,7 @@ def test_saved_oauth_refresh_adapters_forward_account_route(monkeypatch):
     monkeypatch.setattr(openai, "_mock_mode_enabled", lambda: False)
     from src.transports import go_tls
 
+    monkeypatch.setattr(antigravity, "is_oauth_enabled", lambda cfg=None: True)
     monkeypatch.setattr(xai.network, "post_sync", post)
     xai.refresh_sync("refresh", account_key="xai:user@example.com")
     monkeypatch.setattr(antigravity.network, "post_sync", post)

@@ -229,6 +229,10 @@ def test_release_routes_aliases_and_retirements_are_explicit(upgraded, released_
     register_factories()
     registry.rebuild_from_config()
     expected_available = (set(released_config['available']) - {'custom-claude-fallback', 'composer-2.5'}) | {'cursor-composer-2.5'}
+    # Upgraded configs default antigravityOAuth.enabled=False so AG models stay hidden until enabled.
+    assert set(registry.available_models()) == expected_available - {'gemini-3-flash'}
+    config.update(lambda cfg: cfg.setdefault('antigravityOAuth', {}).update({'enabled': True}))
+    registry.rebuild_from_config()
     assert set(registry.available_models()) == expected_available
     channel = registry.get_channel('api:release-api')
     assert channel.supports_model('client-alias') == 'claude-sonnet-4-5'

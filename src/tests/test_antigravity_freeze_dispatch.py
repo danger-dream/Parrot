@@ -149,9 +149,10 @@ async def test_control_plane_checks_freeze_at_handoff_but_keeps_manual_reads(m, 
     from src.transports import go_tls
     ch = await channel(m, monkeypatch)
     om = m["oauth_manager"]
-    monkeypatch.setattr(provider, "_ag_cfg", lambda: {"tlsFingerprint": {
-        "enabled": native, "profile": provider.DEFAULT_TLS_PROFILE,
-    }})
+    monkeypatch.setattr(provider, "_ag_cfg", lambda: {
+        "enabled": True,
+        "tlsFingerprint": {"enabled": native, "profile": provider.DEFAULT_TLS_PROFILE},
+    })
     sent = []
     def physical(*args, **kwargs):
         freeze(ch)

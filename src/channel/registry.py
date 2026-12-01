@@ -36,6 +36,7 @@ from .url_utils import (
 
 _lock = channel_state.mutation_lock
 _channels: dict[str, Channel] = {}
+_preserved_disabled_keys: set[str] = set()
 
 # 按 protocol 名分派到 Channel 子类的 factory。未注册的 protocol 回落到 ApiChannel
 # （保持 anthropic 现状 —— 老配置 / 未设 protocol 的 entry 继续走 ApiChannel）。
@@ -61,7 +62,10 @@ def rebuild_from_config() -> None:
 def _rebuild_from_config_locked() -> None:
     """根据当前 config 重建所有渠道实例。"""
     cfg = config.get()
+    from ..oauth import antigravity as ag_provider
+    ag_oauth_enabled = ag_provider.is_oauth_enabled(cfg)
     new: dict[str, Channel] = {}
+    preserved_disabled_keys: set[str] = set()
 
     for acc in cfg.get("oauthAccounts", []):
         provider = _normalize_provider(acc.get("provider"))
@@ -91,6 +95,13 @@ def _rebuild_from_config_locked() -> None:
             if channel_state.is_deleted(ch.state_key):
                 print(f"[registry] skip retired OAuth account generation: {ch.key}")
                 continue
+            if provider == "antigravity" and not ag_oauth_enabled:
+                # Keep historical cooldown/freeze & perf state while excluding the
+                # channel from live routing and purging active affinities.
+                preserved_disabled_keys.add(ch.key)
+                if ch.state_key:
+                    preserved_disabled_keys.add(ch.state_key)
+                continue
             new[ch.key] = ch
         except Exception as exc:
             print(f"[registry] skip invalid OAuth account (provider={provider}): {exc}")
@@ -114,8 +125,9 @@ def _rebuild_from_config_locked() -> None:
             print(f"[registry] skip invalid API channel (protocol={proto}): {exc}")
 
     with _lock:
-        global _channels
+        global _channels, _preserved_disabled_keys
         _channels = new
+        _preserved_disabled_keys = preserved_disabled_keys
 
     from ..model_registry import runtime as model_registry
     try:
@@ -133,23 +145,25 @@ def _sync_state_db_with_channels() -> None:
     with channel_state.mutation_lock:
         with _lock:
             live_keys = channel_state.include_transitions(set(_channels.keys()))
+            preserved = set(_preserved_disabled_keys)
+        retained_keys = live_keys | channel_state.include_transitions(preserved)
 
         stale_perf = {
             row["channel_key"] for row in state_db.perf_load_all()
-            if row["channel_key"] not in live_keys
+            if row["channel_key"] not in retained_keys
         }
         # 可选 SQLite 写失败时 scorer 会合法地保留 memory-only 评分；
         # stale 集必须同时覆盖 DB 和内存，否则同名渠道重建会继承旧分数。
         stale_perf.update(
             channel_key for channel_key in scorer.channel_keys()
-            if channel_key not in live_keys
+            if channel_key not in retained_keys
         )
         for channel_key in stale_perf:
             scorer.clear_stats(channel_key)
 
         stale_errors = {
             row["channel_key"] for row in state_db.error_load_all()
-            if row["channel_key"] not in live_keys
+            if row["channel_key"] not in retained_keys
         }
         for channel_key in stale_errors:
             # cooldown 的内存态与 StateStore snapshots 必须通过同一个提交点删除。

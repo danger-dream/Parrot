@@ -28,9 +28,9 @@ def test_responses_to_gemini_wraps_json_schema_ref_without_altering_normal_json(
         ],
     })
     env = ac.wrap_cloud_code(gem, model="gemini-4-carbon", project_id="proj-1")
-    user_turns = [c for c in env["request"]["contents"] if c["role"] == "user"]
-    assert user_turns[0]["parts"][0]["functionResponse"]["response"] == {"result": schema_out}
-    assert user_turns[1]["parts"][0]["functionResponse"]["response"] == {"ok": True, "count": 2}
+    fr_parts = [p["functionResponse"] for c in env["request"]["contents"] for p in c["parts"] if "functionResponse" in p]
+    assert fr_parts[0]["response"] == {"output": schema_out}
+    assert fr_parts[1]["response"] == {"output": '{"ok":true,"count":2}'}
 
 
 def test_responses_to_gemini_wraps_top_level_array_ref_without_double_wrapping():
@@ -42,8 +42,8 @@ def test_responses_to_gemini_wraps_top_level_array_ref_without_double_wrapping()
         ],
     })
     env = ac.wrap_cloud_code(gem, model="gemini-4-carbon", project_id="proj-1")
-    user_turns = [c for c in env["request"]["contents"] if c["role"] == "user"]
-    assert user_turns[0]["parts"][0]["functionResponse"]["response"] == {"result": arr_out}
+    fr_parts = [p["functionResponse"] for c in env["request"]["contents"] for p in c["parts"] if "functionResponse" in p]
+    assert fr_parts[0]["response"] == {"output": arr_out}
 
 
 def test_wrap_cloud_code_preserves_valid_part_display_name_ref_and_does_not_mutate_caller():

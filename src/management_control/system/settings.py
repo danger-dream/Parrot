@@ -17,6 +17,7 @@ from .models import (
     AffinitySettings,
     ApiKeyConcurrencySettings,
     CchSettings,
+    ChannelSwitchSettings,
     ConcurrencySettings,
     ErrorCooldownSettings,
     NotificationEvents,
@@ -251,6 +252,14 @@ class SettingsControl(DomainControl):
         return _with_revision(WebUiSettings, enabled=config_module.web_ui_enabled(dict(cfg)),
                               publicUrl=config_module.web_ui_public_url(dict(cfg)))
 
+    def _channel_switches(self, cfg: Mapping[str, Any]) -> ChannelSwitchSettings:
+        from src.oauth import antigravity as ag_provider
+
+        return _with_revision(
+            ChannelSwitchSettings,
+            antigravityOAuthEnabled=ag_provider.is_oauth_enabled(dict(cfg)),
+        )
+
     def web_ui_enabled(self) -> bool:
         """Public, non-secret flag used by the unauthenticated login options."""
         try:
@@ -292,6 +301,7 @@ class SettingsControl(DomainControl):
         "quota-monitor": "_quota_monitor", "notifications": "_notifications",
         "openai-websocket": "_websocket",
         "web-ui": "_web_ui",
+        "channel-switches": "_channel_switches",
     }
 
     def get(self, context: ManagementContext | None, resource: str):
@@ -339,6 +349,9 @@ class SettingsControl(DomainControl):
                     result = self._dependency(
                         lambda: getattr(self, self._READERS[resource])(self.config.get()),
                     )
+        except ManagementError:
+            self._audit(actual, action, resource, "failed")
+            raise
         except Exception:
             dependency_failed = True
         if dependency_failed:
@@ -530,6 +543,38 @@ class SettingsControl(DomainControl):
             if "enabled" in patch: target["enabled"] = patch["enabled"]
             if "publicUrl" in patch: target["publicUrl"] = patch["publicUrl"].strip()
         return self._update(context, "web-ui", patch, expected_revision, mutate)
+
+    def update_channel_switches(self, context, patch, *, expected_revision=None) -> ChannelSwitchSettings:
+        """Toggle high-risk OAuth channel switches (API channels are never affected)."""
+        import copy
+        from src.oauth import antigravity as ag_provider
+
+        self._write(context, Capability.WRITE)
+        self._keys(patch, {"antigravityOAuthEnabled", "confirmAntigravityRisk"})
+        if "antigravityOAuthEnabled" in patch:
+            self._bool(patch["antigravityOAuthEnabled"], "antigravityOAuthEnabled")
+        if "confirmAntigravityRisk" in patch:
+            self._bool(patch["confirmAntigravityRisk"], "confirmAntigravityRisk")
+        confirmed = patch.get("confirmAntigravityRisk") is True
+
+        def mutate(cfg):
+            if "antigravityOAuthEnabled" not in patch:
+                return
+            target_enabled = bool(patch["antigravityOAuthEnabled"])
+            was_enabled = ag_provider.is_oauth_enabled(cfg)
+            if target_enabled and not was_enabled and not confirmed:
+                raise self._validation(
+                    "confirmAntigravityRisk",
+                    "confirmation_required",
+                    "开启 Antigravity OAuth 前必须确认风险提示（该功能疑似会被检测到）",
+                )
+            section = cfg.get("antigravityOAuth")
+            if not isinstance(section, dict):
+                section = copy.deepcopy(config_module.DEFAULT_CONFIG["antigravityOAuth"])
+                cfg["antigravityOAuth"] = section
+            section["enabled"] = target_enabled
+
+        return self._update(context, "channel-switches", patch, expected_revision, mutate)
 
 
 DEFAULT_SETTINGS_CONTROL = SettingsControl()

@@ -214,6 +214,16 @@ class WebUiSettingsPatch(StrictRequestSchema):
     publicUrl: str | None = Field(default=None, max_length=300)
 
 
+class ChannelSwitchSettingsData(StrictSchema):
+    antigravityOAuthEnabled: bool
+    revision: str
+
+
+class ChannelSwitchSettingsPatch(StrictRequestSchema):
+    antigravityOAuthEnabled: bool | None = None
+    confirmAntigravityRisk: bool | None = None
+
+
 class BlacklistTermRequest(StrictRequestSchema):
     term: str = Field(min_length=1, max_length=200)
 

@@ -22,8 +22,18 @@ class AntigravityControlMixin:
         self._require(context, Capability.READ)
         return self.backend.antigravity_reset_view(self._antigravity_account(account_id))
 
+    @staticmethod
+    def _require_antigravity_enabled() -> None:
+        from src.oauth import antigravity as ag_provider
+        if not ag_provider.is_oauth_enabled():
+            raise ManagementError(
+                Code.INVALID_OPERATION_STATE,
+                ag_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+            )
+
     def refresh_antigravity_status(self, context, account_id: str) -> dict:
         self._require(context, Capability.WRITE)
+        self._require_antigravity_enabled()
         value = self.backend.antigravity_reset_refresh(self._antigravity_account(account_id))
         self._audit(context, "oauth.antigravity.refresh-status", account_id,
                     "failed" if value["queryStatus"] == "failed" else "succeeded")
@@ -31,6 +41,7 @@ class AntigravityControlMixin:
 
     def plan_antigravity_reset(self, context, account_id: str, reset_id: str) -> dict:
         self._require(context, Capability.DESTRUCTIVE)
+        self._require_antigravity_enabled()
         result, payload = self.backend.antigravity_reset_prepare(self._antigravity_account(account_id), reset_id, clock=self._clock)
         if payload is not None:
             token, plan = self._antigravity_reset_plans.create(actor_subject_id=context.actor.subject_id,
@@ -44,6 +55,7 @@ class AntigravityControlMixin:
 
     def execute_antigravity_reset(self, context, account_id: str, token: str) -> dict:
         self._require(context, Capability.DESTRUCTIVE)
+        self._require_antigravity_enabled()
         owner = {"actor_subject_id": context.actor.subject_id, "kind": _KIND}
         plan = self._antigravity_reset_plans.inspect(token, **owner)
         if plan.payload["target"].account_id != account_id:

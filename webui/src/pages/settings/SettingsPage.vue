@@ -8,6 +8,7 @@ import FieldsSection from './FieldsSection.vue'
 import RetrySection from './RetrySection.vue'
 import CooldownSection from './CooldownSection.vue'
 import NotificationSection from './NotificationSection.vue'
+import ChannelSwitchesSection from './ChannelSwitchesSection.vue'
 import WebUiSection from './WebUiSection.vue'
 import RuntimeCard from './RuntimeCard.vue'
 import {
@@ -36,6 +37,7 @@ const NAV: { group: string; items: { id: string; label: string }[] }[] = [
       { id: 'scoring', label: '渠道评分' },
       { id: 'affinity', label: '会话亲和' },
       { id: 'cch', label: 'CCH 伪装' },
+      { id: 'channel-switches', label: '渠道开关' },
     ],
   },
   {
@@ -122,6 +124,7 @@ onBeforeUnmount(() => io?.disconnect())
         <div id="set-cch" data-sec="cch" class="anchor">
           <FieldsSection path="/settings/cch" title="CCH 伪装" description="向 Claude 上游发送 Claude Code 风格的校验头。只在上游要求时开启。" :fields="CCH_FIELDS" />
         </div>
+        <div id="set-channel-switches" data-sec="channel-switches" class="anchor"><ChannelSwitchesSection /></div>
         <div id="set-concurrency" data-sec="concurrency" class="anchor">
           <FieldsSection path="/settings/concurrency" title="渠道并发" description="限制每个上游渠道同时处理的请求数，避免把单个账号或渠道打满。" :fields="CONCURRENCY_FIELDS">
             <template #actions>

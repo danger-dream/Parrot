@@ -148,11 +148,11 @@ function tone(left: number | null): string {
     </div>
 
     <div class="c-act" @click.stop @pointerdown.stop>
-      <div class="sw" :title="account.enabled ? '停用后不再调度到这个账号' : '启用后重新参与调度'">
+      <div class="sw" :title="account.provider === 'antigravity' && account.disabledReason === '渠道开关已关闭' ? 'Antigravity OAuth 渠道开关已关闭' : account.enabled ? '停用后不再调度到这个账号' : '启用后重新参与调度'">
         <span>{{ account.enabled ? '启用' : '停用' }}</span>
-        <Switch :model-value="account.enabled" :loading="busy === 'toggle'" label="启用账号" @update:model-value="emit('toggle', $event)" />
+        <Switch :model-value="account.enabled" :disabled="account.provider === 'antigravity' && account.disabledReason === '渠道开关已关闭' && !account.enabled" :loading="busy === 'toggle'" label="启用账号" @update:model-value="emit('toggle', $event)" />
       </div>
-      <button class="act" title="从官方拉取最新额度" :disabled="busy === 'refresh'" @click="emit('refresh')"><RefreshCw :class="{ spin: busy === 'refresh' }" />刷新额度</button>
+      <button class="act" :title="account.provider === 'antigravity' && account.disabledReason === '渠道开关已关闭' ? 'Antigravity OAuth 渠道开关已关闭' : '从官方拉取最新额度'" :disabled="busy === 'refresh' || (account.provider === 'antigravity' && account.disabledReason === '渠道开关已关闭')" @click="emit('refresh')"><RefreshCw :class="{ spin: busy === 'refresh' }" />刷新额度</button>
       <button class="act primary" @click="emit('open')">详情<ChevronRight /></button>
     </div>
   </div>

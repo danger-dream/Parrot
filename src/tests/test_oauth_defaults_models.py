@@ -49,6 +49,7 @@ def domain(monkeypatch):
     channels_before = registry._channels.copy()
     states.clear_all()
     monkeypatch.setattr(registry, "_sync_state_db_with_channels", lambda: None)
+    config.update(lambda cfg: cfg.setdefault("antigravityOAuth", {}).update({"enabled": True}))
     yield
     config.update(lambda cfg: (cfg.clear(), cfg.update(before)))
     registry._channels = channels_before

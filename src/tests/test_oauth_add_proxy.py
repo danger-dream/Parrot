@@ -18,6 +18,13 @@ from src.oauth.workbuddy import auth as wb_auth
 from src.oauth.zhipu import auth as zh_auth, runtime as zh_runtime
 from src.management_control.oauth import OAuthControl, OAuthProvider, CompleteOAuthLoginCommand
 from src.management_control.oauth.account_mutations import OAuthReplaceRequired
+
+
+@pytest.fixture(autouse=True)
+def _enable_ag_oauth_for_add_proxy_tests(monkeypatch):
+    from src.telegram.menus import oauth_menu as tg_oauth_menu
+    monkeypatch.setattr(antigravity, "is_oauth_enabled", lambda cfg=None: True)
+    monkeypatch.setattr(tg_oauth_menu, "_antigravity_oauth_channel_enabled", lambda: True)
 from src.proxy import manager as pm
 from src.proxy.connector import ProxyConnectError
 from src.telegram import states, ui

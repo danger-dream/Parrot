@@ -29,6 +29,7 @@ def configure():
     def mutate(cfg):
         cfg["channels"] = []
         cfg["channelSelection"] = "order"
+        cfg["antigravityOAuth"]["enabled"] = True
         cfg["antigravityOAuth"]["tlsFingerprint"]["enabled"] = False
         cfg["retry"]["transient"]["enabled"] = False
         cfg["oauthAccounts"] = [{

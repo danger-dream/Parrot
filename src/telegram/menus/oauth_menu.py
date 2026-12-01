@@ -360,26 +360,35 @@ def on_oauth_overwrite_cancel(chat_id: int, message_id: int, cb_id: str, nonce: 
 
 @add_session.resume
 def on_oauth_overwrite_confirm(chat_id: int, message_id: int, cb_id: str, nonce: str) -> None:
-    # Consume before touching config so double-click can never repeat a replace.
-    data = _overwrite_state(chat_id, nonce, consume=True)
+    from ...management_control.errors import ManagementError
+
+    data = _overwrite_state(chat_id, nonce, consume=False)
     if data is None:
         ui.answer_cb(cb_id, "确认会话已失效，请重新登录", show_alert=True)
         return
     entry = data.get("entry") or {}
+    provider = str(data.get("provider") or oauth_control.provider_of_snapshot(entry))
+    if provider == "antigravity" and not _antigravity_oauth_channel_enabled():
+        ui.answer_cb(cb_id, _ANTIGRAVITY_DISABLED_ALERT, show_alert=True)
+        return
+    # Consume before touching config so double-click can never repeat a replace.
+    states.pop_state(chat_id)
     target_key = str(data.get("target_key") or "")
     usage = data.get("usage")
-    result = oauth_control.replace_account_entry(
-        _management_context(chat_id), target_key, entry, usage=usage,
-        defer_post_save=True,
-        **({"expected_account": data["relogin"]["account"]} if data.get("relogin") else {}),
-    )
+    try:
+        result = oauth_control.replace_account_entry(
+            _management_context(chat_id), target_key, entry, usage=usage,
+            defer_post_save=True,
+            **({"expected_account": data["relogin"]["account"]} if data.get("relogin") else {}),
+        )
+    except ManagementError as exc:
+        ui.answer_cb(cb_id, str(exc), show_alert=True)
+        return
     if result.get("status") != "replaced":
         ui.answer_cb(cb_id, "账户已变化，请重新登录", show_alert=True)
         ui.edit(chat_id, message_id, "❌ 目标账户已消失或身份发生变化；未写入本次登录结果。",
                 reply_markup=ui.inline_kb([[ui.btn("◀ 返回账户", _login_cancel(data["relogin"])) if data.get("relogin") else ui.btn("◀ 重新登录", "oa:add")]]))
         return
-
-    provider = str(data.get("provider") or oauth_control.provider_of_snapshot(entry))
     sync_result = _foreground_account_model_sync(
         chat_id, target_key, provider=provider,
         label=str(entry.get("label") or entry.get("email") or target_key),
@@ -2597,6 +2606,8 @@ def _normalize_filter(value: str | None) -> str:
 def _filter_account(acc: dict, filter_key: str) -> bool:
     filter_key = _normalize_filter(filter_key)
     if filter_key == _FILTER_AVAILABLE:
+        if acc.get("provider") == "antigravity" and not _antigravity_oauth_channel_enabled():
+            return False
         if acc.get("provider") == "zhipu" and not zhipu_menu.model_route_available(acc):
             return False
         return (bool(acc.get("enabled", True)) and not acc.get("disabled_reason")
@@ -3618,6 +3629,7 @@ def _detail_text_and_kb(account_key: str, page: int = 1, filter_key: str = _FILT
     restriction = _account_restriction(acc)
     acct_pause = None if restriction else _account_pause(acc)
     status_label = (reason if acc.get("disabled_reason") or not acc.get("enabled", True)
+                    else "渠道开关已关闭" if prov == "antigravity" and not _antigravity_oauth_channel_enabled()
                     else "供应商限制" if restriction else "暂停中" if acct_pause else "enabled")
     text = (
         f"{icon} <b>{ui.escape_html(email)}</b> {prov_icon}\n\n"
@@ -4962,7 +4974,13 @@ def on_reset_quota(chat_id: int, message_id: int, cb_id: str, short: str, page: 
         )
         return
 
-    result = oauth_control.reset_quota_now(_management_context(chat_id), ak)
+    from ...management_control.errors import ManagementError
+
+    try:
+        result = oauth_control.reset_quota_now(_management_context(chat_id), ak)
+    except ManagementError as exc:
+        ui.answer_cb(cb_id, str(exc), show_alert=True)
+        return
     action = result.get("action")
     if action == "reset":
         ui.answer_cb(cb_id, "已清本地配额禁用")
@@ -5031,7 +5049,13 @@ def on_toggle(chat_id: int, message_id: int, cb_id: str, short: str, page: int =
         )
         ui.answer_cb(cb_id, "已禁用")
     else:
-        oauth_control.set_account_enabled(_management_context(chat_id), ak, True)
+        from ...management_control.errors import ManagementError
+
+        try:
+            oauth_control.set_account_enabled(_management_context(chat_id), ak, True)
+        except ManagementError as exc:
+            ui.answer_cb(cb_id, str(exc), show_alert=True)
+            return
         ui.answer_cb(cb_id, "已启用")
 
     _edit_cached_detail(chat_id, message_id, ak, page, filter_key)
@@ -6748,8 +6772,19 @@ def _build_antigravity_login_text_and_kb(url: str, *, relogin=None) -> tuple[str
     return text + _login_hint(relogin), kb
 
 
+_ANTIGRAVITY_DISABLED_ALERT = "Antigravity OAuth 渠道开关已关闭，请先在「系统设置 → 渠道开关」中开启"
+
+
+def _antigravity_oauth_channel_enabled() -> bool:
+    section = oauth_control.config_snapshot().get("antigravityOAuth")
+    return isinstance(section, dict) and section.get("enabled") is True
+
+
 @add_session.start("antigravity")
 def on_login_antigravity_start(chat_id: int, message_id: int, cb_id: str, *, relogin=None) -> None:
+    if not _antigravity_oauth_channel_enabled():
+        ui.answer_cb(cb_id, _ANTIGRAVITY_DISABLED_ALERT, show_alert=True)
+        return
     ui.answer_cb(cb_id)
     verifier, challenge = oauth_control.antigravity_pkce_generate()
     state = secrets.token_urlsafe(32)
@@ -6781,6 +6816,9 @@ def on_login_antigravity_regen(chat_id: int, message_id: int, cb_id: str) -> Non
 def on_login_antigravity_code_input(chat_id: int, text: str) -> None:
     state = states.pop_state(chat_id)
     relogin = ((state or {}).get("data") or {}).get("relogin")
+    if not _antigravity_oauth_channel_enabled():
+        ui.send_result(chat_id, f"🚫 {_ANTIGRAVITY_DISABLED_ALERT}", **_login_nav(relogin))
+        return
     if not state or state.get("action") != "oa_antigravity_code":
         ui.send_result(chat_id, "❌ 登录会话已失效，请重新发起登录流程。", **_login_nav(relogin))
         return

@@ -540,6 +540,9 @@ def discover_antigravity(account: dict, *, timeout: float = _TIMEOUT, proxy_chan
                 enum = ag_catalog.model_enum(item.get("model"))
                 if enum:
                     source["modelEnum"] = enum
+                provider_enum = ag_catalog.model_provider(item.get("modelProvider"))
+                if provider_enum:
+                    source["modelProvider"] = provider_enum
                 level = ag_catalog.thinking_level(item.get("thinkingLevel"))
                 if level is not None:
                     source["thinkingLevel"] = level

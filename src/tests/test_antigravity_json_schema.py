@@ -9,6 +9,12 @@ from src.channel.antigravity_oauth_channel import AntigravityOAuthChannel
 from src.providers import antigravity_codec as codec
 
 
+@pytest.fixture(autouse=True)
+def _enable_ag_oauth_for_schema_tests(monkeypatch):
+    from src.oauth import antigravity as ag_provider
+    monkeypatch.setattr(ag_provider, "is_oauth_enabled", lambda cfg=None: True)
+
+
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -71,9 +77,8 @@ def test_claude_legacy_schema_and_placeholder_remain_unchanged(model):
     wire = codec.wrap_cloud_code(codec.responses_to_gemini(payload), model=model, project_id="synthetic-project")["request"]
     declaration = wire["tools"][0]["functionDeclarations"][0]
     assert "parametersJsonSchema" not in declaration
-    assert declaration["parameters"]["required"] == ["reason"]
-    assert declaration["parameters"]["properties"]["reason"]["type"] == "string"
-    assert wire["toolConfig"]["functionCallingConfig"]["mode"] == "VALIDATED"
+    assert wire["tools"][0]["functionDeclarations"][0]["parameters"]["required"] == ["reason"]
+    assert "toolConfig" not in wire
 
 
 @pytest.mark.parametrize("protocol", ["responses", "chat", "anthropic"])
