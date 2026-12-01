@@ -48,6 +48,7 @@ from .openai import compaction_owner, deepseek_reasoning, reasoning_replay
 from .openai.recovery import capture_error_advice, remaining_retry_delay, rebuild_full_request, WS_RESET_CODES
 from .openai.transform.guard import GuardError
 from .openai.codex_identity import (
+    TURN_LEASES_KEY,
     capture_turn_state_event,
     release_request_turn_serialization,
 )
@@ -2892,6 +2893,9 @@ async def run_failover(
             if ch.key in gemini_auth_override:
                 attempt_body = {**attempt_body, "_parrot_gemini_auth_mode": gemini_auth_override[ch.key]}
             attempt_body["_codex_turn_serialization_required"] = True
+            if isinstance(ch, OpenAIOAuthChannel):
+                # Share leases with the shallow copies made by prompt rules and budget clamping.
+                attempt_body[TURN_LEASES_KEY] = {}
             attempt_handed_off = True
             with quota_recovery.bound(trial):
                 if paused_result is not None:
