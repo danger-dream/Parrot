@@ -279,25 +279,23 @@ def test_antigravity_merges_prod_and_daily_with_daily_metadata_precedence(monkey
         prod_url: {"models": {
             "shared": {"displayName": "Prod Shared", "maxTokens": 100000},
             "prod-only": {"displayName": "Prod Only"},
-            "gemini-image": {},
-            "explicit-image": {"capabilities": ["image"]},
         }},
         daily_url: {"models": {
             "shared": {"displayName": "Daily Shared", "maxTokens": 200000, "supportsThinking": True},
             "gemini-3.8-flash-low": {"displayName": "Gemini 3.8 Flash Low"},
             "gemini-3.8-flash-medium": {"displayName": "Gemini 3.8 Flash Medium"},
             "gemini-3.8-flash-high": {"displayName": "Gemini 3.8 Flash High"},
+            "gemini-image": {},
+            "explicit-image": {"capabilities": ["image"]},
             "chat_20706": {},
         }},
     }
 
     def post(url, **kwargs):
         calls.append((url, kwargs))
-        if url == prod_url:
-            time.sleep(0.01)
         return Response(payloads[url])
 
-    monkeypatch.setattr(oauth_model_discovery.network, "post_sync", post)
+    monkeypatch.setattr(oauth_model_discovery.antigravity_provider, "request_sync", lambda method, url, **kw: post(url, **kw))
     monkeypatch.setattr(oauth_model_discovery.antigravity_provider, "api_base_url", lambda: "https://prod.example/base/")
     monkeypatch.setattr(oauth_model_discovery.antigravity_provider, "daily_api_base_url", lambda: "https://daily.example/base")
     monkeypatch.setattr(oauth_model_discovery.antigravity_provider, "image_models", lambda: ["gemini-image"])
@@ -312,24 +310,24 @@ def test_antigravity_merges_prod_and_daily_with_daily_metadata_precedence(monkey
         "gemini-3.8-flash-medium", "gemini-3.8-flash-high",
     ]
     assert "gemini-3.8-flash" not in result.models
-    assert result.catalog["models"][1]["id"] == "prod-only"
-    assert result.catalog["models"][1]["antigravityAvailability"] == "discovery_only"
+    assert all(m["id"] != "prod-only" for m in result.catalog["models"])
     shared = dict(result.catalog["models"][0])
     assert shared.pop("antigravityAvailability") == "generation"
     sources = shared.pop("antigravitySources")
-    assert [s["endpoint"] for s in sources] == ["prod", "daily"]
-    assert [s["baseUrl"] for s in sources] == ["https://prod.example/base", "https://daily.example/base"]
+    assert [s["endpoint"] for s in sources] == ["daily"]
+    assert [s["baseUrl"] for s in sources] == ["https://daily.example/base"]
     assert all(type(s["observedAt"]) is int for s in sources)
     assert shared == {
         "id": "shared", "name": "Daily Shared", "contextWindow": 200000,
         "reasoning": True, "supportsThinking": True,
     }
-    assert [url for url, _kwargs in calls] == [prod_url, daily_url]
-    assert 0 < calls[1][1]["timeout"] < calls[0][1]["timeout"] <= 0.2
+    assert [url for url, _kwargs in calls] == [daily_url]
+    assert 0 < calls[0][1]["timeout"] <= 0.2
     for _url, kwargs in calls:
         assert kwargs["json"] == {"project": "p"}
         assert kwargs["headers"]["authorization"] == "Bearer tok"
-        assert kwargs["headers"]["accept"] == "application/json"
+        assert "accept" not in {k.lower() for k in kwargs["headers"]}
+        assert kwargs["headers"]["accept-encoding"] == "gzip"
         assert kwargs["headers"]["content-type"] == "application/json"
         assert kwargs["headers"]["user-agent"]
         assert "x-goog-api-client" not in kwargs["headers"]
@@ -337,19 +335,18 @@ def test_antigravity_merges_prod_and_daily_with_daily_metadata_precedence(monkey
         assert kwargs["proxy_channel"] == "oauth:test"
 
 
-@pytest.mark.parametrize("failed_index", [0, 1])
-@pytest.mark.parametrize("failure_kind", ["http_error", "no_text_models"])
+@pytest.mark.parametrize("active", ["daily", "prod"])
+@pytest.mark.parametrize("failure_kind", ["ok", "http_error", "no_text_models"])
 def test_antigravity_only_active_endpoint_success_can_update_models(
-    monkeypatch, failed_index, failure_kind,
+    monkeypatch, active, failure_kind,
 ):
     calls = []
 
-    def post(url, **kwargs):
-        call_index = len(calls)
+    def post(method, url, **kwargs):
         calls.append((url, kwargs))
-        if call_index == failed_index:
-            if failure_kind == "http_error":
-                return Response({}, 503)
+        if failure_kind == "http_error":
+            return Response({}, 503)
+        if failure_kind == "no_text_models":
             return Response({"models": {
                 "gemini-image": {},
                 "explicit-image": {"type": "image"},
@@ -360,22 +357,23 @@ def test_antigravity_only_active_endpoint_success_can_update_models(
             "new-upstream-text": {"displayName": "New Upstream Text", "maxTokens": 1000000, "maxOutputTokens": 64000, "supportsThinking": True, "supportsImages": True, "tag": "preview"},
         }})
 
-    monkeypatch.setattr(oauth_model_discovery.network, "post_sync", post)
+    monkeypatch.setattr(oauth_model_discovery.antigravity_provider, "request_sync", post)
     monkeypatch.setattr(oauth_model_discovery.antigravity_provider, "api_base_url", lambda: "https://prod.example")
     monkeypatch.setattr(oauth_model_discovery.antigravity_provider, "daily_api_base_url", lambda: "https://daily.example")
     monkeypatch.setattr(oauth_model_discovery.antigravity_provider, "image_models", lambda: ["gemini-image"])
 
-    account = {"access_token": "tok", "project_id": "p", "request_base_url": "https://daily.example"}
-    if failed_index == 1:
-        if failure_kind == "http_error":
-            with pytest.raises((RuntimeError, ValueError)):
-                oauth_model_discovery.discover_antigravity(account)
-        else:
-            result = oauth_model_discovery.discover_antigravity(account)
-            assert result.models == []
-            assert result.catalog["antigravityCatalogComplete"] is True
-            assert all(record["antigravityAvailability"] == "discovery_only" for record in result.catalog["models"])
-        assert len(calls) == 2
+    base = "https://daily.example" if active == "daily" else "https://prod.example"
+    account = {"access_token": "tok", "project_id": "p", "request_base_url": base}
+    if failure_kind == "http_error":
+        with pytest.raises((RuntimeError, ValueError)):
+            oauth_model_discovery.discover_antigravity(account)
+        assert [url for url, _ in calls] == [f"{base}/v1internal:fetchAvailableModels"]
+        return
+    if failure_kind == "no_text_models":
+        result = oauth_model_discovery.discover_antigravity(account)
+        assert result.models == []
+        assert result.catalog["antigravityCatalogComplete"] is True
+        assert [url for url, _ in calls] == [f"{base}/v1internal:fetchAvailableModels"]
         return
     result = oauth_model_discovery.discover_antigravity(account)
 
@@ -384,19 +382,16 @@ def test_antigravity_only_active_endpoint_success_can_update_models(
     assert record.pop("antigravityAvailability") == "generation"
     sources = record.pop("antigravitySources")
     assert len(sources) == 1
-    assert sources[0]["endpoint"] == ("daily" if failed_index == 0 else "prod")
+    assert sources[0]["endpoint"] == active
     assert record == {"id": "new-upstream-text", "name": "New Upstream Text", "tagline": "preview", "contextWindow": 1000000, "maxOutputTokens": 64000, "reasoning": True, "supportsThinking": True, "supportsImages": True}
-    assert [url for url, _kwargs in calls] == [
-        "https://prod.example/v1internal:fetchAvailableModels",
-        "https://daily.example/v1internal:fetchAvailableModels",
-    ]
+    assert [url for url, _kwargs in calls] == [f"{base}/v1internal:fetchAvailableModels"]
 
 
 @pytest.mark.parametrize("failure_kind", ["http_error", "no_text_models"])
 def test_antigravity_distinguishes_empty_success_from_endpoint_failure(monkeypatch, failure_kind):
     calls = []
 
-    def post(url, **kwargs):
+    def post(method, url, **kwargs):
         calls.append((url, kwargs))
         if failure_kind == "http_error":
             return Response({}, 503)
@@ -406,7 +401,7 @@ def test_antigravity_distinguishes_empty_success_from_endpoint_failure(monkeypat
             "chat_20706": {},
         }})
 
-    monkeypatch.setattr(oauth_model_discovery.network, "post_sync", post)
+    monkeypatch.setattr(oauth_model_discovery.antigravity_provider, "request_sync", post)
     monkeypatch.setattr(oauth_model_discovery.antigravity_provider, "api_base_url", lambda: "https://prod.example")
     monkeypatch.setattr(oauth_model_discovery.antigravity_provider, "daily_api_base_url", lambda: "https://daily.example")
     monkeypatch.setattr(oauth_model_discovery.antigravity_provider, "image_models", lambda: ["gemini-image"])
@@ -419,7 +414,7 @@ def test_antigravity_distinguishes_empty_success_from_endpoint_failure(monkeypat
         result = oauth_model_discovery.discover_antigravity(account)
         assert result.models == []
         assert result.catalog["antigravityCatalogComplete"] is True
-    assert len(calls) == 2
+    assert [url for url, _ in calls] == ["https://daily.example/v1internal:fetchAvailableModels"]
 
 
 def test_cursor_adapter_delegates_existing_catalog(monkeypatch):
@@ -446,6 +441,9 @@ def test_discovery_adapters_empty_error_and_timeout_policy(monkeypatch, provider
         def response(*args, **kwargs): return Response(payload)
     monkeypatch.setattr(oauth_model_discovery.network, "get_sync", response)
     monkeypatch.setattr(oauth_model_discovery.network, "post_sync", response)
+    if provider == "antigravity":
+        from src.transports import go_tls
+        monkeypatch.setattr(go_tls, "request_sync", lambda method, url, **kwargs: response(url, **kwargs))
     if provider == "cursor":
         if failure == "timeout":
             monkeypatch.setattr(oauth_model_discovery.cursor_provider, "fetch_model_catalog_sync", lambda token: (_ for _ in ()).throw(TimeoutError("mock timeout")))

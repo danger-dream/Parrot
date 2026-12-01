@@ -201,7 +201,7 @@ def translate_request_from_input_items(
 # ─── 辅助 ────────────────────────────────────────────────────────
 
 
-def _resolve_input(body: dict, *, api_key_name: str = "") -> list:
+def _resolve_input(body: dict, *, api_key_name: str = "", visit_stored_output=None) -> list:
     """把 body.input 统一为 list[item]；若带 previous_response_id 则先展开历史。
 
     Store 查询异常映射为 GuardError，由调用方转成 4xx 短路。
@@ -218,7 +218,10 @@ def _resolve_input(body: dict, *, api_key_name: str = "") -> list:
                 param="previous_response_id",
             )
         try:
-            history = _store.expand_history(str(prev_id), api_key_name=api_key_name)
+            history = _store.expand_history(
+                str(prev_id), api_key_name=api_key_name,
+                **({"visit_output": visit_stored_output} if visit_stored_output is not None else {}),
+            )
         except _store.ResponseNotFound:
             raise _guard.GuardError(
                 404, "not_found_error",
@@ -276,9 +279,9 @@ def bridge_history_items(items: list) -> list:
     return out
 
 
-def resolve_input_items(body: dict, *, api_key_name: str = "") -> list:
+def resolve_input_items(body: dict, *, api_key_name: str = "", visit_stored_output=None) -> list:
     """返回完整 input items，包含 previous_response_id 展开的历史。"""
-    return _resolve_input(body, api_key_name=api_key_name)
+    return _resolve_input(body, api_key_name=api_key_name, visit_stored_output=visit_stored_output)
 
 
 def resolve_item_references(items: list) -> list:

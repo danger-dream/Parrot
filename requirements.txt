@@ -36,13 +36,10 @@ socksio>=1.0,<2
 starlette>=0.46,<2
 # Directly used to shield terminal/cleanup owners from ASGI level cancellation.
 anyio>=3.6.2,<5
-# Optional-at-runtime, user-enabled Antigravity TLS/H2 impersonation backend.
-# 0.16.3 is the verified API/profile floor (AsyncSession streaming + chrome131);
-# keep the minor line bounded because this compiled transport is contract-sensitive.
-curl_cffi>=0.16.3,<0.17
 # Native Go LS backend returns raw encoded bytes; HTTPX alone decodes gzip/deflate/br.
 brotli>=1.1,<2
-# Maintainer-built, hash-verified native libraries; pip never runs Go or a C compiler.
+# parrot-go-tls-client 0.3.2: prebuilt, hash-verified; pip never runs Go or a C compiler.
+# Keep this version in sync so older source updaters also reinstall a changed native package.
 ./vendor/parrot-go-tls-client ; sys_platform == "linux" and (platform_machine == "x86_64" or platform_machine == "aarch64")
 # python-socks: hidden runtime dependency. websockets dynamically imports python_socks when
 # connecting through a SOCKS5 proxy (src/failover.py + src/openai/responses_ws.py).

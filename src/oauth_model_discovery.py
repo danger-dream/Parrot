@@ -487,14 +487,13 @@ def discover_antigravity(account: dict, *, timeout: float = _TIMEOUT, proxy_chan
     merged: dict[str, dict[str, Any]] = {}
     last_error: Exception | None = None
     from .antigravity.quota import normalize_quota_info
-    active_base = exact_base_url or antigravity_provider.effective_request_base_url(account)
-    endpoints = [("prod", antigravity_provider.api_base_url().rstrip("/")),
-                 ("daily", antigravity_provider.daily_api_base_url().rstrip("/"))]
-    if exact_base_url is not None:
-        name = next((name for name, base in endpoints if base == exact_base_url), "custom")
-        endpoints = [(name, exact_base_url)]
-    elif active_base not in {base for _, base in endpoints}:
-        endpoints = [("custom", active_base)]
+    active_base = (exact_base_url or antigravity_provider.effective_request_base_url(account)).rstrip("/")
+    known_endpoints = (
+        ("prod", antigravity_provider.api_base_url().rstrip("/")),
+        ("daily", antigravity_provider.daily_api_base_url().rstrip("/")),
+    )
+    endpoint_name = next((name for name, base in known_endpoints if base == active_base), "custom")
+    endpoints = [(endpoint_name, active_base)]
     active_models: set[str] | None = None
     active_error: Exception | None = None
     for endpoint, base in endpoints:

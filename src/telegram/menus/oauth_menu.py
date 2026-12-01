@@ -2354,9 +2354,12 @@ def _cch_status_label() -> str:
 
 
 def _antigravity_tls_fingerprint_enabled() -> bool:
-    antigravity = oauth_control.config_snapshot().get("antigravityOAuth") or {}
-    fingerprint = antigravity.get("tlsFingerprint") if isinstance(antigravity, dict) else {}
-    return bool(fingerprint.get("enabled", False)) if isinstance(fingerprint, dict) else False
+    from ...oauth import antigravity as ag_provider
+
+    enabled, _ = ag_provider.resolve_tls_fingerprint(
+        oauth_control.config_snapshot().get("antigravityOAuth")
+    )
+    return enabled
 
 
 def _usage_toggle_target_label() -> str:
@@ -2444,11 +2447,21 @@ def on_toggle_cch_mode(chat_id: int, message_id: int, cb_id: str) -> None:
 def on_toggle_antigravity_tls_fingerprint(
     chat_id: int, message_id: int, cb_id: str,
 ) -> None:
+    from ...management_control.errors import ManagementError
+
     new_value = not _antigravity_tls_fingerprint_enabled()
-    oauth_control.update_settings(
-        _management_context(chat_id),
-        antigravity_tls_fingerprint_enabled=new_value,
-    )
+    try:
+        oauth_control.update_settings(
+            _management_context(chat_id),
+            antigravity_tls_fingerprint_enabled=new_value,
+        )
+    except ManagementError as exc:
+        ui.answer_cb(
+            cb_id,
+            f"无法更新 Antigravity 指纹开关：{exc}",
+            show_alert=True,
+        )
+        return
     ui.answer_cb(
         cb_id,
         "Antigravity 指纹伪装已开启" if new_value else "Antigravity 指纹伪装已关闭",

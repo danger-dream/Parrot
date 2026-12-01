@@ -1,8 +1,8 @@
-"""LS 2.22.0 Go transport behind Parrot's existing HTTPX contract.
+"""LS 2.36.0 Go HTTP/1.1 transport behind Parrot's existing HTTPX contract.
 
 Only TLS/HTTP I/O lives here. Routing, SSE parsing, business deadlines and retries
-remain owned by Parrot. No implicit replay: every native request owns one h2
-connection. The LS sample's business-host/dynamic equivalence is unconfirmed.
+remain owned by Parrot. Each in-flight request owns its connection; there is no
+implicit replay. The profile is not a claim of complete wire equivalence.
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from .http import before_native_handoff
 
 PROFILE = "antigravity-ls-2.36.0"
 LEGACY_PROFILES = frozenset({"antigravity-ls-2.22.0"})
+NATIVE_VERSION = "0.3.2"
 
 
 def is_go_ls_profile(profile: str | None) -> bool:
@@ -32,36 +33,25 @@ def is_go_ls_profile(profile: str | None) -> bool:
 
 
 def _configure_ls_httpx_headers(client: httpx.AsyncClient) -> httpx.AsyncClient:
-    # Remove httpx's Python-specific defaults (Accept: */*, Connection: keep-alive,
-    # Accept-Encoding: gzip, deflate, br) so wire headers match official Go LS 2.36.0.
-    client.headers.pop("accept", None)
-    client.headers.pop("connection", None)
+    # This is a newly constructed client with only HTTPX's defaults. Set the
+    # LS defaults here, before HTTPX merges explicit per-request headers.
+    client.headers.clear()
     client.headers["accept-encoding"] = "gzip"
     return client
 
 
-def _normalize_native_headers(raw_headers: list[tuple[bytes, bytes]]) -> list[tuple[bytes, bytes]]:
-    out: list[tuple[bytes, bytes]] = []
-    for key, value in raw_headers:
-        low = key.lower()
-        if low == b"connection":
-            continue
-        if low == b"accept-encoding":
-            val_low = value.lower()
-            if any(tok in val_low for tok in (b"deflate", b"br", b"zstd")):
-                out.append((key, b"gzip"))
-                continue
-        out.append((key, value))
-    return out
-
-
 def _default_native_client_type():
-    from parrot_go_tls_client import Client
+    from parrot_go_tls_client import Client, __version__
+    # An old wrapper + its matching old library can pass their own ABI check
+    # but must not be used for this profile. The current wrapper also validates
+    # the actual loaded library's ABI, version and profile before opening a handle.
+    if __version__ != NATIVE_VERSION:
+        raise ImportError(f"parrot-go-tls-client {NATIVE_VERSION} required, found {__version__}")
     return Client
 
 
 def native_client_type():
-    # Import lazily: disabled/legacy curl deployments retain their old path.
+    # Import lazily: deployments with TLS fingerprinting disabled keep ordinary httpx.
     return _default_native_client_type()
 
 
@@ -137,8 +127,8 @@ async def _resolve_peer(host: str, timeout: float | None) -> list[str]:
 
 
 class _ResponseStream(httpx.AsyncByteStream):
-    def __init__(self, transport, client, native, request, content_length):
-        self.transport, self.client, self.native = transport, client, native
+    def __init__(self, transport, route, client, native, request, content_length):
+        self.transport, self.route, self.client, self.native = transport, route, client, native
         self.request, self.content_length = request, content_length
         self.dispatched = False
         self.clean_eof = False
@@ -218,7 +208,8 @@ class _ResponseStream(httpx.AsyncByteStream):
         finally:
             self.transport._streams.discard(self)
             if not self.clean_eof or self.transport._closed:
-                await self.transport._evict_native_client(self.client)
+                self.transport._forget_native_client(self.route, self.client)
+                await asyncio.to_thread(self.client.close)
                 await self.transport._close_route()
             else:
                 self.transport._last_stream_clean_eof = True
@@ -239,7 +230,9 @@ class GoTLSTransport(httpx.AsyncBaseTransport):
         try:
             self._client_type = native_client_type()
         except (ImportError, OSError) as exc:
-            raise FingerprintBackendUnavailable("parrot-go-tls-client is not installed") from exc
+            raise FingerprintBackendUnavailable(
+                f"{PROFILE} requires parrot-go-tls-client {NATIVE_VERSION}; reinstall Parrot dependencies"
+            ) from exc
         self.proxy, self.proxy_auth, self.trust_env = proxy, proxy_auth, trust_env
         self.byte_counter, self.route_owner = byte_counter, route_owner
         self.resolver = resolver or _resolve_peer
@@ -247,26 +240,33 @@ class GoTLSTransport(httpx.AsyncBaseTransport):
         self._streams: set[_ResponseStream] = set()
         self._starts: set[asyncio.Task] = set()
         self._resolutions: set[asyncio.Task] = set()
-        self._native_client = None
+        self._native_clients: dict[tuple[str, tuple[str, str] | None], Any] = {}
         self._native_client_lock = threading.Lock()
         self._last_stream_clean_eof = False
         self._close_task = None
         self._closed = False
         self._route_lock = asyncio.Lock()
 
-    async def _evict_native_client(self, expected=None):
+    def _forget_native_client(self, route, client):
         with self._native_client_lock:
-            if expected is not None and self._native_client is not expected:
-                client = expected
-            else:
-                client, self._native_client = self._native_client, None
-        if client is not None:
-            await asyncio.to_thread(client.close)
+            if self._native_clients.get(route) is client:
+                del self._native_clients[route]
+
+    async def _close_native_clients(self):
+        with self._native_client_lock:
+            clients = tuple(self._native_clients.values())
+            self._native_clients.clear()
+        # A close failure on one proxy must not leave the other routes open.
+        for result in await asyncio.gather(*(asyncio.to_thread(c.close) for c in clients),
+                                           return_exceptions=True):
+            if isinstance(result, BaseException):
+                raise result
 
     async def _close_route(self):
         async with self._route_lock:
             owner, self.route_owner = self.route_owner, None
-            self.proxy_auth = None
+            if owner is not None or self._closed:
+                self.proxy_auth = None
             if owner is not None:
                 await _owned(owner.aclose())
 
@@ -274,7 +274,7 @@ class GoTLSTransport(httpx.AsyncBaseTransport):
         if self._closed:
             raise httpx.TransportError("Go TLS transport is closed", request=request)
         if request.url.scheme != "https":
-            raise httpx.UnsupportedProtocol("LS transport requires HTTPS/h2", request=request)
+            raise httpx.UnsupportedProtocol("LS transport requires HTTPS", request=request)
         self._last_stream_clean_eof = False
         content = await request.aread()
         values = request.extensions.get("timeout", {})
@@ -284,6 +284,9 @@ class GoTLSTransport(httpx.AsyncBaseTransport):
             if connect <= 0:
                 raise httpx.ConnectTimeout("connect timeout exhausted before send", request=request)
         proxy = self.proxy or (_environment_proxy(request.url) if self.trust_env else "")
+        proxy_auth = tuple(self.proxy_auth) if self.proxy_auth else None
+        # URL-embedded environment credentials are already part of proxy.
+        route = (proxy, proxy_auth)
         host = urlsplit(proxy).hostname if proxy else request.url.host
         started = time.monotonic()
         resolution = asyncio.create_task(self.resolver(str(host or ""), connect))
@@ -314,7 +317,6 @@ class GoTLSTransport(httpx.AsyncBaseTransport):
         # Transport.close also drains these starts before releasing the route.
         holder = []
         abandoned = threading.Event()
-        proxy_auth = self.proxy_auth
 
         def check_start_allowed():
             if abandoned.is_set() or self._closed:
@@ -323,36 +325,40 @@ class GoTLSTransport(httpx.AsyncBaseTransport):
         def start_native():
             check_start_allowed()
             with self._native_client_lock:
-                client = self._native_client
+                client = self._native_clients.get(route)
                 if client is None:
-                    client = self._client_type(
-                        lib_path=self.lib_path, proxy=proxy,
-                        proxy_auth=proxy_auth, insecure=self.insecure, ca_pem=self.ca_pem,
-                    )
-                    self._native_client = client
+                    try:
+                        client = self._client_type(
+                            lib_path=self.lib_path, proxy=proxy,
+                            proxy_auth=proxy_auth, insecure=self.insecure, ca_pem=self.ca_pem,
+                        )
+                    except OSError as exc:
+                        from .fingerprint import FingerprintBackendUnavailable
+                        raise FingerprintBackendUnavailable(
+                            f"failed to load {PROFILE} native library; reinstall Parrot dependencies"
+                        ) from exc
+                    self._native_clients[route] = client
             try:
                 check_start_allowed()
                 # Last synchronous gate after DNS, worker queueing and client
                 # construction. Native poll/close events are retrospective.
                 before_native_handoff(request)
                 native = client.start(
-                    request.method, str(request.url), headers=_normalize_native_headers(request.headers.raw), body=content,
+                    request.method, str(request.url), headers=request.headers.raw, body=content,
                     connect_timeout=None if connect is None else max(1e-9, connect - (time.monotonic() - started)),
                     read_timeout=None if values.get("read") is None else max(1e-9, values["read"]),
                     write_timeout=None if values.get("write") is None else max(1e-9, values["write"]),
                     dial_ips=addresses, require_resolved=True,
                 )
             except BaseException:
-                with self._native_client_lock:
-                    if self._native_client is client:
-                        self._native_client = None
+                self._forget_native_client(route, client)
                 client.close()
                 raise
             return client, native
 
         async def start_stream():
             client, native = await asyncio.to_thread(start_native)
-            stream = _ResponseStream(self, client, native, request, len(content))
+            stream = _ResponseStream(self, route, client, native, request, len(content))
             self._streams.add(stream)
             holder.append(stream)
             return stream
@@ -398,7 +404,7 @@ class GoTLSTransport(httpx.AsyncBaseTransport):
                 await stream.aclose()
         finally:
             try:
-                await self._evict_native_client()
+                await self._close_native_clients()
             finally:
                 await self._close_route()
 
@@ -445,7 +451,7 @@ class _PooledClientEntry:
     def is_healthy(self, now: float) -> bool:
         if now - self.last_used > _POOL_IDLE_TTL_SECONDS:
             return False
-        if self.transport._closed or self.transport._native_client is None:
+        if self.transport._closed or not self.transport._native_clients:
             return False
         if self.transport._streams or self.transport._starts or self.transport._resolutions:
             return False
@@ -572,7 +578,7 @@ def _return_pooled_entry(entry: _PooledClientEntry) -> bool:
         if entry.generation != _POOL_GENERATION or entry.loop.is_closed():
             return False
         t = entry.transport
-        if t._closed or not t._last_stream_clean_eof or t._native_client is None:
+        if t._closed or not t._last_stream_clean_eof or not t._native_clients:
             return False
         if t._streams or t._starts or t._resolutions:
             return False
@@ -622,8 +628,8 @@ async def acquire_pooled_client(
     elif connector is not None and str(route_type) == "socks5":
         route_id = ("socks5", str(getattr(connector, "url", "") or ""))
     elif connector is None:
-        legacy_proxy = str(network.active_socks5_url() or "")
-        route_id = ("legacy", legacy_proxy, bool(not legacy_proxy))
+        legacy_proxy = str(network.active_socks5_url() or "") or _environment_proxy(target_url)
+        route_id = ("legacy", legacy_proxy)
     else:
         route_id = ("direct", "", False)
 
@@ -640,7 +646,6 @@ async def acquire_pooled_client(
     ss_lease = None
     proxy = ""
     auth = None
-    trust_env = False
     if connector is not None and str(route_type) == "socks5":
         proxy = str(getattr(connector, "url", "") or "")
     elif connector is not None and str(route_type) == "ss2022":
@@ -657,8 +662,8 @@ async def acquire_pooled_client(
         proxy = ss_lease.proxy_url
         auth = ss_lease.proxy_auth
     elif connector is None:
-        proxy = str(network.active_socks5_url() or "")
-        trust_env = not proxy
+        # Use exactly the route selected for the pool key, including NO_PROXY.
+        proxy = legacy_proxy
 
     try:
         with _POOL_LOCK:
@@ -666,7 +671,6 @@ async def acquire_pooled_client(
         transport = GoTLSTransport(
             proxy=proxy,
             proxy_auth=auth,
-            trust_env=trust_env,
             byte_counter=byte_counter,
             route_owner=ss_lease,
         )
@@ -702,7 +706,8 @@ def _route_connect_timeout() -> float:
 
 
 async def _routed_request(method, url, *, headers, json, data, timeout,
-                          proxy_purpose, proxy_channel, proxy_model, proxy_provider, single_attempt=False):
+                          proxy_purpose, proxy_channel, proxy_model, proxy_provider,
+                          single_attempt=False, extensions=None):
     chain = network._configured_proxy_chain_or_none(
         proxy_purpose=proxy_purpose, proxy_channel=proxy_channel,
         proxy_model=proxy_model, proxy_provider=proxy_provider,
@@ -745,7 +750,7 @@ async def _routed_request(method, url, *, headers, json, data, timeout,
         try:
             async with create_client(timeout=httpx.Timeout(remaining, connect=connect), proxy=proxy, proxy_auth=auth,
                                      trust_env=connector is None and not proxy, route_owner=owner) as client:
-                return await client.request(method, url, headers=headers, json=json, data=data)
+                return await client.request(method, url, headers=headers, json=json, data=data, extensions=extensions)
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
             if getattr(exc, "parrot_dispatched", False):
                 raise
@@ -762,7 +767,7 @@ async def _routed_request(method, url, *, headers, json, data, timeout,
 def request_sync(method: str, url: str, *, headers=None, json=None, data=None,
                  timeout: float = 30.0, proxy_purpose: str = "", proxy_channel: str = "",
                  proxy_model: str = "", proxy_provider: str = "antigravity",
-                 single_attempt: bool = False) -> httpx.Response:
+                 single_attempt: bool = False, extensions: dict[str, Any] | None = None) -> httpx.Response:
     """Provider-scoped sync helper; caller selects enabled/profile, never global network replacement.
 
     Uses the exact existing network proxy-chain selector (including oauth channel
@@ -780,6 +785,7 @@ def request_sync(method: str, url: str, *, headers=None, json=None, data=None,
             method, url, headers=headers, json=json, data=data, timeout=float(timeout),
             proxy_purpose=proxy_purpose, proxy_channel=proxy_channel,
             proxy_model=proxy_model, proxy_provider=proxy_provider, single_attempt=single_attempt,
+            extensions=extensions,
         ), timeout=float(timeout)))
     except TimeoutError as exc:
         failure = httpx.TimeoutException("LS control-plane request total timeout")

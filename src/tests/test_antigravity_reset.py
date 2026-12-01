@@ -35,7 +35,7 @@ TRAFFIC_ONLY = "Gemini_Traffic_ONLY"
 CLAIM = "/daily/v1internal:claimBankedQuotaReset"
 SUMMARY = "/daily/v1internal:retrieveUserQuotaSummary"
 CATALOG = "/daily/v1internal:fetchAvailableModels"
-LOAD = "/prod/v1internal:loadCodeAssist"
+LOAD = "/daily/v1internal:loadCodeAssist"
 
 
 def _utc(minutes=60):

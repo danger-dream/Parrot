@@ -39,9 +39,15 @@ class NativeTests(unittest.TestCase):
         for client in self.clients:
             client.close()
         self.server.stdin.close()
-        self.server.wait(timeout=5)
-        self.reader.join(2)
-        self.server.stdout.close()
+        try:
+            self.server.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.server.kill()
+            self.server.wait(timeout=2)
+            raise
+        finally:
+            self.reader.join(2)
+            self.server.stdout.close()
         self.assertFalse(self.reader.is_alive())
 
     def client(self, **kwargs):
@@ -155,7 +161,7 @@ class NativeTests(unittest.TestCase):
 
     def test_legacy_c_json_input_and_build_identity(self):
         client = self.client()
-        self.assertEqual(__version__, "0.3.0")
+        self.assertEqual(__version__, "0.3.2")
         self.assertEqual(client.native_info["version"], __version__)
         self.assertEqual(client.native_info["abi"], 3)
         self.assertEqual(client.native_info["profile"], "antigravity-ls-2.36.0")
@@ -173,6 +179,17 @@ class NativeTests(unittest.TestCase):
         finally:
             client._call("ParrotCloseRequest", handle)
         self.saw("/echo")
+
+    def test_wrapper_rejects_wrong_native_profile_before_opening_handle(self):
+        original = Client._call
+
+        def other_profile(client, name, *args):
+            self.assertEqual(name, "ParrotBuildInfo", "must reject before creating a client")
+            return {**original(client, name, *args), "profile": "antigravity-ls-2.22.0"}
+
+        with patch.object(Client, "_call", other_profile):
+            with self.assertRaisesRegex(OSError, "profile mismatch"):
+                self.client()
 
     def test_exception_paths_body_cap_and_repeated_handle_cleanup(self):
         client = self.client()

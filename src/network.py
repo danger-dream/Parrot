@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, urlparse, urlunparse
 
 import httpx
 
-from . import config
+from . import config, tcp_keepalive
 
 try:  # optional until requirements are installed; failures are reported clearly.
     import dns.exception
@@ -1037,7 +1037,12 @@ def async_client(*, timeout: Any = None, limits: httpx.Limits | None = None,
         opts["proxy"] = proxy
         opts["trust_env"] = False
     client = httpx.AsyncClient(**opts)
-    from . import tcp_keepalive
+    tcp_keepalive.install_client(client)
+    return client
+
+
+def _sync_httpx_client(**options) -> httpx.Client:
+    client = httpx.Client(**options)
     tcp_keepalive.install_client(client)
     return client
 
@@ -1074,11 +1079,11 @@ def sync_client(*, timeout: Any = None, limits: httpx.Limits | None = None,
                 if conn.type == "direct":
                     candidate_opts.pop("proxy", None)
                     candidate_opts["trust_env"] = False
-                    client = httpx.Client(**candidate_opts)
+                    client = _sync_httpx_client(**candidate_opts)
                 elif conn.type == "socks5":
                     candidate_opts["proxy"] = conn.url
                     candidate_opts["trust_env"] = False
-                    client = httpx.Client(**candidate_opts)
+                    client = _sync_httpx_client(**candidate_opts)
                 elif conn.type == "ss2022":
                     client = conn.create_sync_httpx_client(**candidate_opts)
                 else:
@@ -1100,7 +1105,7 @@ def sync_client(*, timeout: Any = None, limits: httpx.Limits | None = None,
     if proxy:
         opts["proxy"] = proxy
         opts["trust_env"] = False
-    return httpx.Client(**opts)
+    return _sync_httpx_client(**opts)
 
 
 def get_sync(url: str, **kwargs) -> httpx.Response:
@@ -1217,7 +1222,7 @@ def test_dns_servers(servers: list[str], *, timeout: float | None = None) -> dic
         try:
             # HEAD is not universally allowed; GET with tiny read timeout is safer.
             _DNS_OVERRIDE.servers = list(servers)
-            with httpx.Client(timeout=httpx.Timeout(connect=timeout, read=5.0, write=5.0, pool=timeout), http2=False, follow_redirects=False, trust_env=False) as client:
+            with _sync_httpx_client(timeout=httpx.Timeout(connect=timeout, read=5.0, write=5.0, pool=timeout), http2=False, follow_redirects=False, trust_env=False) as client:
                 resp = client.get(url, headers={"User-Agent": "parrot-network-test/0.1"})
                 item["http"] = resp.status_code < 500 or resp.status_code in (401, 403, 404)
                 if not item["http"]:

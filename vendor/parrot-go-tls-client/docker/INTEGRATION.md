@@ -1,4 +1,4 @@
-# Parrot 集成（0.2.1）
+# Parrot 集成（0.3.2）
 
 唯一运行来源是 Parrot 安装的 `vendor/parrot-go-tls-client` 快照。独立包目录用于开发，
 不出现在生产 sys.path。`SOURCE.json` 记录版本、逐文件 SHA256 和聚合 hash：
@@ -23,10 +23,11 @@ release-prepare 的 amd64/arm64 原生 runner 强制验证安装产物身份、G
 scripts/install_go_tls.sh /path/to/venv/bin/python
 ```
 
-仅启用 `antigravity-ls-2.22.0` 时使用新后端，旧 curl profile 保留。工厂仍是
+启用 `antigravity-ls-2.36.0` 或其旧配置别名 `antigravity-ls-2.22.0` 时使用 Go HTTP/1.1
+后端，要求匹配的 0.3.2 wrapper 和原生库，不静默回退。旧 curl profile 保留。工厂仍是
 `src.transports.fingerprint.create_impersonated_client(...)`。
 同步控制面单独调用 `src.transports.go_tls.request_sync(method, url, *, headers, json, data,
- timeout, proxy_purpose, proxy_channel, proxy_model, proxy_provider)`；由 provider 决定开关，
+ timeout, proxy_purpose, proxy_channel, proxy_model, proxy_provider, extensions)`；由 provider 决定开关，
 不全局替换 network，不在 Go 中放账号／协议逻辑。
 
 新 backend 自己不做 DNS：Python 解析直接 socket 对端，复用 network.resolve_host 的

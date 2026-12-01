@@ -23,7 +23,7 @@ var sourceID = "development"
 
 //export ParrotBuildInfo
 func ParrotBuildInfo() *C.char {
-	return output(map[string]any{"version": "0.3.0", "abi": 3,
+	return output(map[string]any{"version": "0.3.2", "abi": 3,
 		"profile": "antigravity-ls-2.36.0", "go_version": runtime.Version(), "source_id": sourceID})
 }
 

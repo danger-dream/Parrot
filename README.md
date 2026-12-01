@@ -44,7 +44,7 @@ Parrot 的核心价值：**一个进程管住所有 AI 家族的上游复用**�
 
 **运行时保护**
 
-- **四段超时独立**：`connect` / `firstByte` / `idle`（chunk 间）/ `total`（硬上限），任一超时都不会拖死整个请求；上游连接（直连及各类代理）另开 TCP 保活，链路静默丢包时约 30 秒内报错切换，不必等满 `idle`
+- **四段超时独立**：`connect` / `firstByte` / `idle`（chunk 间）/ `total`（硬上限）。已接入的业务 HTTP 客户端及代理传输工厂在支持的平台/后端为出站 TCP 启用保活（空闲约 15 秒开始探测，间隔 5 秒、最多 3 次）；Go 和 Python 套接字在 Linux 上还会尽力设置 `TCP_USER_TIMEOUT`。探测只覆盖实际 TCP 第一跳，经代理时不代表代理到上游的链路存活，也不保证固定时间报错；请求可能已发送时，探测失败不等于可以切换或重放。
 - **首包锁**：发任何字节给下游前是"可切换"区；首字节发出后锁渠道，异常转 SSE error 事件收尾
 - **故障转移**：按智能排序依次试候选，`upstream_stream_only` 渠道（如 OAuth Codex）对非流式下游自动走 SSE 聚合
 - **错误阶梯冷却**：`[1, 3, 5, 10, 15, 0]` 分钟，成功一次清零；OAuth 渠道带宽容次数（`oauthGraceCount: 3`）避免偶发抖动误冷却；并带两层爆发保护（阶梯推进最小间隔 `cooldownLadderMinIntervalSeconds` + 永久冷却最小累计 `cooldownPermanentMinAgeSeconds`），挡住客户端秒级重试把渠道打穿
@@ -485,7 +485,7 @@ API Key 还支持启用/停用与单 Key 请求限流：全局默认在「⚙ �
 ### ⚙ 系统设置
 超时 / 错误阶梯（含阶梯推进最小间隔、永久最小累计两项爆发保护）/ 评分参数 / 亲和参数 / CCH 模式 / 配额监控 / 通知设置 / 首包黑名单 / ⚡ 渠道并发限制。**所有设置均热加载，无需重启。**
 
-#### Antigravity TLS/H2 指纹伪装
+#### Antigravity TLS 指纹伪装
 
 该功能默认开启，已有配置中显式设置的关闭状态会保留；可在「OAuth 账户」→「⚙️ 设置」点击「🛡 AG指纹」热切换。新 Go 档案覆盖 Antigravity 文本、图片及 OAuth/模型发现/配额控制面；其他渠道及关闭时继续使用原有 transport。对应配置为：
 
@@ -493,14 +493,12 @@ API Key 还支持启用/停用与单 Key 请求限流：全局默认在「⚙ �
 "antigravityOAuth": {
   "tlsFingerprint": {
     "enabled": true,
-    "profile": "antigravity-ls-2.22.0"
+    "profile": "antigravity-ls-2.36.0"
   }
 }
 ```
 
-`antigravity-ls-2.22.0` 使用自研 `parrot-go-tls-client` 的 Go TLS/HTTP2 后端，通过 httpx 流式适配层保留请求取消、发送状态和代理边界。Linux amd64/arm64 原生库由维护者预编译并校验，Docker 内置，源码安装随 `requirements.txt` 安装；普通用户无需 Go/C 编译器（原生安装要求 glibc >=2.34）。版本/CL/平台身份固定成套，不能仅凭 JA3 或首帧相同宣称与官方全部行为一致。新登录使用 PKCE；存量账号不强制重登。详细配置、官网授权码入口及证据边界见 [Antigravity 客户端档案](docs/antigravity-client-profile.md)。
-
-已保存的 `chrome131` 等旧 profile 不会被开关覆盖，切换 Go 后端需明确修改 profile。旧 profile 继续使用 `curl_cffi` 模拟所选浏览器；direct 与 SOCKS5 路由由 curl 直接处理；内建 SS2022 路由会为每次 attempt 创建仅绑定 loopback、一次性鉴权且锁定当前目标的 HTTP CONNECT bridge，TLS 仍由 curl 端到端建立，不改变 SS2022 出口。适配层关闭自动重定向、按现有超时传递 connect/read、规范化压缩响应，并将发送后状态不明的超时、取消及 transport 异常视为已 dispatch，避免不安全重放。由于 `curl_cffi` 高层流式 API 不提供 httpcore 的 upload-complete/DNS/TCP/TLS trace，启用时 connection/first-byte 分界及这些低层诊断字段不具备与 httpx 相同的精度。
+`antigravity-ls-2.36.0`（旧配置 `chrome131` / `antigravity-ls-2.22.0` 与缺省值会在加载时自动升级到该档案；显式 `enabled: false` 始终保留）使用 `parrot-go-tls-client` 0.3.2 的 Go TLS/HTTP/1.1 后端，覆盖 Antigravity 生成与控制面请求，通过 httpx 流式适配层保留请求取消、发送状态和代理边界（direct、SOCKS5 及内建 SS2022 经本地一次性认证 HTTP CONNECT bridge 穿透，TLS 仍由 Go 端到端建立）。库缺失、平台不支持或版本不匹配时明确失败，不静默降级；无法使用预编译原生库的环境可改用官方 Docker 镜像，或关闭 Antigravity 指纹开关。Linux amd64/arm64 原生库由维护者预编译并校验，Docker 内置，源码安装随 `requirements.txt` 安装；普通用户无需 Go/C 编译器（原生安装要求 glibc >=2.34）。版本/CL/平台身份固定成套，不能仅凭 JA3 或首帧相同宣称与官方全部行为一致。新登录使用 PKCE；存量账号不强制重登。详细配置、官网授权码入口及证据边界见 [Antigravity 客户端档案](docs/antigravity-client-profile.md)。
 
 ---
 

@@ -55,6 +55,9 @@ def parse_antigravity_error(raw: Any, *, http_status: int | None = None) -> dict
     reason is inferred from prose, model names, identity text or RetryInfo.
     """
     payload = _as_object(raw)
+    nested = payload.get("response")
+    if not isinstance(payload.get("error"), dict) and isinstance(nested, dict) and isinstance(nested.get("error"), dict):
+        payload = nested
     error = payload.get("error") if isinstance(payload.get("error"), dict) else payload
     status = _identifier(error.get("status"))
     # Numeric Google error codes describe HTTP categories, not request scope.

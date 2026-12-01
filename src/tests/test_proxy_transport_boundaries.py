@@ -25,7 +25,7 @@ from cryptography.x509.oid import NameOID
 from src import config, network
 from src.proxy.connector import SS2022Connector
 from src.tests import test_ss_aead as ss_fixture
-from src.transports import fingerprint, http_runtime, ws_runtime
+from src.transports import fingerprint, go_tls, http_runtime, ws_runtime
 
 AUTH = {"Authorization": "Bearer SYNTHETIC-TRANSPORT-TEST"}
 CIPHER = "2022-blake3-aes-128-gcm"
@@ -114,16 +114,20 @@ async def http_server(*, tls=None, response=None):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("trust_env", [False, True])
 @pytest.mark.parametrize("no_proxy", ["NO_PROXY", "no_proxy"])
-async def test_curl_explicit_proxy_cannot_be_bypassed(
+async def test_go_tls_explicit_proxy_cannot_be_bypassed(
     local_tls, closed_port, monkeypatch, trust_env, no_proxy,
 ):
+    from pathlib import Path
+
     ctx, pem = local_tls
-    monkeypatch.setenv("CURL_CA_BUNDLE", pem)
+    ca_pem = Path(pem).read_text(encoding="ascii")
     monkeypatch.setenv(no_proxy, "127.0.0.1")
     async with http_server(tls=ctx) as (url, seen):
-        async with fingerprint.create_impersonated_client(
-            "chrome131", timeout=httpx.Timeout(2),
-            proxy=f"socks5://127.0.0.1:{closed_port}", trust_env=trust_env,
+        async with go_tls.create_client(
+            timeout=httpx.Timeout(2),
+            proxy=f"socks5://127.0.0.1:{closed_port}",
+            trust_env=trust_env,
+            ca_pem=ca_pem,
         ) as client:
             with pytest.raises(httpx.ConnectError):
                 await client.get(url, headers=AUTH)
@@ -132,20 +136,47 @@ async def test_curl_explicit_proxy_cannot_be_bypassed(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("trust_env,bypass", [(False, False), (True, False), (True, True)])
-async def test_curl_direct_and_opt_in_environment_are_distinct(monkeypatch, trust_env, bypass):
-    async with http_server() as (proxy, proxy_seen), http_server() as (url, origin_seen):
-        monkeypatch.setenv("http_proxy", proxy)
-        if bypass:
-            monkeypatch.setenv("NO_PROXY", "127.0.0.1")
-        async with fingerprint.create_impersonated_client(
-            "chrome131", timeout=httpx.Timeout(2), trust_env=trust_env,
-        ) as client:
-            assert (await client.get(url, headers=AUTH)).status_code == 200
-        if trust_env and not bypass:
-            assert len(proxy_seen) == 1 and not origin_seen
-            assert proxy_seen[0].startswith(f"GET {url}/ ".encode())
-        else:
-            assert len(origin_seen) == 1 and not proxy_seen
+async def test_go_tls_direct_and_opt_in_environment_are_distinct(local_tls, monkeypatch, trust_env, bypass):
+    from pathlib import Path
+
+    ctx, pem = local_tls
+    ca_pem = Path(pem).read_text(encoding="ascii")
+    proxy_seen: list[bytes] = []
+
+    async def handle_connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2)
+            proxy_seen.append(head)
+            writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+
+    proxy_server = await asyncio.start_server(handle_connect, "127.0.0.1", 0)
+    proxy_port = proxy_server.sockets[0].getsockname()[1]
+    try:
+        async with http_server(tls=ctx) as (url, origin_seen):
+            monkeypatch.setenv("https_proxy", f"http://127.0.0.1:{proxy_port}")
+            if bypass:
+                monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+            async with go_tls.create_client(
+                timeout=httpx.Timeout(2), trust_env=trust_env, ca_pem=ca_pem,
+            ) as client:
+                if trust_env and not bypass:
+                    with pytest.raises(httpx.HTTPError):
+                        await client.get(url, headers=AUTH)
+                else:
+                    assert (await client.get(url, headers=AUTH)).status_code == 200
+            if trust_env and not bypass:
+                assert len(proxy_seen) == 1 and not origin_seen
+                assert proxy_seen[0].startswith(b"CONNECT 127.0.0.1:")
+            else:
+                assert len(origin_seen) == 1 and not proxy_seen
+    finally:
+        proxy_server.close()
+        await proxy_server.wait_closed()
 
 
 async def connect_ws(entry, url):
@@ -232,17 +263,20 @@ async def test_unconfigured_or_disabled_legacy_retains_direct(monkeypatch, legac
 
 
 @pytest.mark.asyncio
-async def test_curl_ss_bridge_cannot_be_bypassed(local_tls, closed_port, monkeypatch):
+async def test_go_tls_ss_bridge_cannot_be_bypassed(local_tls, closed_port, monkeypatch):
+    from pathlib import Path
+
     ctx, pem = local_tls
-    monkeypatch.setenv("CURL_CA_BUNDLE", pem)
+    ca_pem = Path(pem).read_text(encoding="ascii")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     connector = SS2022Connector("local", "127.0.0.1", closed_port, CIPHER, PASSWORD)
     async with http_server(tls=ctx) as (url, seen):
         target = httpx.URL(url)
         lease = await connector.acquire_curl_proxy(target.host, target.port, timeout=1)
-        async with fingerprint.create_impersonated_client(
-            "chrome131", timeout=httpx.Timeout(2), proxy=lease.proxy_url,
+        async with go_tls.create_client(
+            timeout=httpx.Timeout(2), proxy=lease.proxy_url,
             proxy_auth=lease.proxy_auth, trust_env=False, route_owner=lease,
+            ca_pem=ca_pem,
         ) as client:
             with pytest.raises(httpx.HTTPError):
                 await client.get(url, headers=AUTH)
@@ -251,9 +285,11 @@ async def test_curl_ss_bridge_cannot_be_bypassed(local_tls, closed_port, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_curl_real_ss_tls_uses_bridge_despite_no_proxy(local_tls, monkeypatch):
+async def test_go_tls_real_ss_tls_uses_bridge_despite_no_proxy(local_tls, monkeypatch):
+    from pathlib import Path
+
     ctx, pem = local_tls
-    monkeypatch.setenv("CURL_CA_BUNDLE", pem)
+    ca_pem = Path(pem).read_text(encoding="ascii")
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     server, port = await ss_fixture._start_ss_proxy(
         lambda r, w: ss_fixture._handle_ss2022_client(r, w, CIPHER, PASSWORD),
@@ -263,9 +299,10 @@ async def test_curl_real_ss_tls_uses_bridge_despite_no_proxy(local_tls, monkeypa
         async with http_server(tls=ctx) as (url, seen):
             target = httpx.URL(url)
             lease = await connector.acquire_curl_proxy(target.host, target.port, timeout=1)
-            async with fingerprint.create_impersonated_client(
-                "chrome131", timeout=httpx.Timeout(2), proxy=lease.proxy_url,
+            async with go_tls.create_client(
+                timeout=httpx.Timeout(2), proxy=lease.proxy_url,
                 proxy_auth=lease.proxy_auth, trust_env=False, route_owner=lease,
+                ca_pem=ca_pem,
             ) as client:
                 assert (await client.get(url, headers=AUTH)).status_code == 200
                 assert lease.tunnel_established and not lease.connect_failed

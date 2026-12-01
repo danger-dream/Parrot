@@ -257,8 +257,8 @@ async def test_catalog_roundtrip_sources_pause_recover_and_do_not_change_host(m,
     assert om.get_account(ak)["account_model_catalog"] == catalog
     row = catalog["models"][0]
     assert row["name"] == "Argon"
-    assert [s["endpoint"] for s in row["antigravitySources"]] == ["prod", "daily"]
-    assert [s["quotaInfo"]["remainingFraction"] for s in row["antigravitySources"]] == [.7, 0]
+    assert [s["endpoint"] for s in row["antigravitySources"]] == ["daily"]
+    assert [s["quotaInfo"]["remainingFraction"] for s in row["antigravitySources"]] == [0]
     assert "must-not-persist" not in json.dumps(catalog)
     ch = m["AntigravityOAuthChannel"](om.get_account(ak))
     assert ch.base_url == ag.daily_api_base_url()

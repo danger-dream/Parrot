@@ -26,6 +26,11 @@ func main() {
 		emit(map[string]any{"path": r.URL.Path, "method": r.Method})
 		switch r.URL.Path {
 		case "/hold":
+			// Finish the upload first so net/http can observe a peer close
+			// while an HTTP/1.1 handler is waiting for cancellation.
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				return
+			}
 			<-r.Context().Done()
 		case "/empty":
 			w.WriteHeader(204)

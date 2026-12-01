@@ -92,19 +92,50 @@ def quota_entries(key: str, provider: str) -> dict[str, dict]:
         return result
 
 
-def needs_recheck(account: dict, key: str, models: dict[str, dict]) -> bool:
+def needs_model_recheck(account: dict, key: str) -> bool:
+    """Model quota and account-level quota are distinct recovery targets."""
     provider = manager.provider_of(account)
-    reason = account.get("disabled_reason")
-    if provider not in PROVIDERS or reason not in (None, "quota"):
-        return False
-    if not account.get("enabled", True) and reason != "quota":
+    if provider not in PROVIDERS or account.get("disabled_reason") not in (None, "quota"):
         return False
     if cooldown.is_blocked(f"oauth:{key}", cooldown.ACCOUNT_SCOPE):
         return False
-    if any(model not in (account.get("disabledModels") or []) for model in models):
-        return True
-    # Google's account-wide credits refusal is not a model-catalog window.
-    return reason == "quota" and provider in {"claude", "openai"}
+    disabled = set(account.get("disabledModels") or ())
+    pauses = quota_entries(key, provider)
+    if provider != "antigravity" or not pauses:
+        return any(model not in disabled for model in pauses)
+
+    from .. import media_config, model_state
+    from ..image_catalog import is_image_name
+    from ..antigravity.quota import catalog_source
+    from . import antigravity
+
+    channel_key = f"oauth:{key}"
+    base = antigravity.effective_request_base_url(account)
+    catalog = account.get("account_model_catalog") or {}
+    text_models = set(account.get("models") or ())
+    # Check media configuration independently of a concurrent Credits pause:
+    # the account-level recovery must not hide a valid model recovery target.
+    media_account = ({**account, "enabled": True, "disabled_reason": None}
+                     if account.get("disabled_reason") == "quota" else account)
+    images = (set(media_config.account_models(account, "image"))
+              if media_config.oauth_state(media_account, "image")["enabled"] else set())
+    for model, state in pauses.items():
+        if (model in disabled or not model_state.is_global_enabled(model, source_key=channel_key)
+                or not model_state.is_source_enabled(channel_key, model)):
+            continue
+        if model not in images and (model not in text_models or is_image_name(model)
+                                    or not antigravity.model_at_generation_endpoint(account, model)):
+            continue
+        marker_base = _error(state)[1].get("baseUrl")
+        if marker_base == base:
+            return True
+        if not marker_base:
+            # Same legacy fallback as catalog trial recovery: an observation
+            # newer than this refusal cannot prove which route rejected it.
+            old = catalog_source(catalog, base, model).get("observedAt")
+            if type(old) is int and old <= (state.get("last_error_at") or 0):
+                return True
+    return False
 
 
 def _pct(value) -> float | None:

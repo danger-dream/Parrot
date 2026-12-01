@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import gzip
 import ipaddress
@@ -401,6 +401,44 @@ async def test_sync_helper_reuses_network_route_and_serializes_json(tls_files, m
 
 
 @pytest.mark.asyncio
+async def test_sync_helper_runs_explicit_guard_before_native_send(tls_files, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(go_tls.network, "_configured_proxy_chain_or_none",
+                        lambda **kw: [("direct", SimpleNamespace(type="direct"))])
+
+    class GuardRejected(Exception):
+        pass
+
+    def guard():
+        raise GuardRejected("fixture guard rejected")
+
+    async with h2_server(tls_files) as state:
+        original = go_tls.create_client
+        monkeypatch.setattr(go_tls, "create_client", lambda **kw: original(ca_pem=state["pem"], **kw))
+        with pytest.raises(GuardRejected):
+            await asyncio.to_thread(go_tls.request_sync, "POST", state["url"], timeout=2,
+                                    extensions={"parrot_before_native_handoff": guard})
+        assert state["calls"] == []
+        response = await asyncio.to_thread(go_tls.request_sync, "POST", state["url"], timeout=2)
+        assert response.status_code == 200 and len(state["calls"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_ls_client_defaults_do_not_override_explicit_wire_headers(tls_files):
+    async with h2_server(tls_files) as state, client_for(state) as client:
+        assert (await client.get(state["url"] + "/gzip")).content == b"local-body"
+        defaults = state["calls"][0]
+        assert defaults["accept-encoding"] == "gzip"
+        assert {"accept", "connection", "user-agent"}.isdisjoint(defaults)
+        headers = {"accept-encoding": "gzip;q=0, br;q=1", "connection": "close",
+                   "accept": "text/plain", "user-agent": "operator-fixture"}
+        response = await client.get(state["url"], headers=headers)
+        assert response.http_version == "HTTP/1.1"
+        assert {key: state["calls"][1].get(key) for key in headers} == headers
+
+
+@pytest.mark.asyncio
 async def test_sync_helper_does_not_replay_ambiguous_send(tls_files, monkeypatch):
     from types import SimpleNamespace
     monkeypatch.setattr(go_tls.network, "_configured_proxy_chain_or_none",
@@ -479,6 +517,108 @@ async def test_authenticated_proxy_keeps_remote_target_dns(tls_files, scheme):
         finally:
             server.close()
             await server.wait_closed()
+
+
+@pytest.fixture
+def clean_proxy_env(monkeypatch):
+    for key in tuple(os.environ):
+        if key.lower().endswith("_proxy"):
+            monkeypatch.delenv(key)
+
+
+@pytest.mark.asyncio
+async def test_shared_native_client_honors_distinct_environment_proxy_routes(tls_files, monkeypatch, clean_proxy_env):
+    from parrot_go_tls_client import Client
+
+    async with h2_server(tls_files) as direct, h2_server(tls_files) as proxied:
+        target = httpx.URL(proxied["url"])
+        seen = []
+        accepted = []
+
+        class ObservedClient(Client):
+            def __init__(self, **kw):
+                super().__init__(**kw)
+                accepted.append((kw["proxy"], self))
+
+        monkeypatch.setattr(go_tls, "native_client_type", lambda: ObservedClient)
+
+        async def pump(reader, writer):
+            while data := await reader.read(65536):
+                writer.write(data)
+                await writer.drain()
+
+        async def connect(reader, writer):
+            upstream = None
+            try:
+                headers = await reader.readuntil(b"\r\n\r\n")
+                seen.append(headers)
+                remote, upstream = await asyncio.open_connection("127.0.0.1", target.port)
+                writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                await writer.drain()
+                tasks = [asyncio.create_task(pump(reader, upstream)), asyncio.create_task(pump(remote, writer))]
+                try:
+                    await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                writer.close()
+                if upstream is not None:
+                    upstream.close()
+                    await upstream.wait_closed()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(connect, "127.0.0.1", 0)
+        proxy_url = f"http://fixture:secret@127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+        monkeypatch.setenv("NO_PROXY", httpx.URL(direct["url"]).netloc.decode())
+        try:
+            async with client_for(direct, trust_env=True) as client:
+                for path in ("one", "two"):
+                    assert (await client.get(f"{direct['url']}/direct-{path}")).content == b"local-body"
+                    assert (await client.get(f"{proxied['url']}/proxy-{path}")).content == b"local-body"
+                assert [c[":path"] for c in direct["calls"]] == ["/direct-one", "/direct-two"]
+                assert [c[":path"] for c in proxied["calls"]] == ["/proxy-one", "/proxy-two"]
+                assert seen and all(head.startswith(f"CONNECT {target.netloc.decode()} HTTP/1.1\r\n".encode())
+                                    and b"Proxy-Authorization: Basic Zml4dHVyZTpzZWNyZXQ=" in head for head in seen)
+                assert [route for route, _ in accepted] == ["", proxy_url]
+            assert all(native._closed for _, native in accepted)
+            await asyncio.wait_for(direct["closed"].wait(), 1)
+            await asyncio.wait_for(proxied["closed"].wait(), 1)
+        finally:
+            server.close()
+            await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_legacy_pool_uses_resolved_environment_proxy_as_part_of_key(tls_files, monkeypatch, clean_proxy_env):
+    async with h2_server(tls_files) as state:
+        init = go_tls.GoTLSTransport.__init__
+        monkeypatch.setattr(go_tls.GoTLSTransport, "__init__", lambda self, **kw: init(self, ca_pem=state["pem"], **kw))
+        monkeypatch.setattr(go_tls.network, "active_socks5_url", lambda: "")
+        proxy_url = "http://127.0.0.1:9"  # The changed route is checked out but no connection is made.
+        monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+        monkeypatch.setenv("NO_PROXY", "*")
+        args = dict(route_type="legacy", connector=None, target_url=httpx.URL(state["url"]),
+                    timeout=httpx.Timeout(2), connect_timeout=2, byte_counter=None, late_timing=None,
+                    account_scope="fixture-legacy-pool")
+        first = await go_tls.acquire_pooled_client(**args)
+        try:
+            async with aclosing(first):
+                direct_transport = first._transport
+                assert (await first.get(state["url"])).content == b"local-body"
+            monkeypatch.delenv("NO_PROXY")
+            async with aclosing(await go_tls.acquire_pooled_client(**args)) as second:
+                assert second._transport is not direct_transport
+                assert second._transport.proxy == proxy_url
+            monkeypatch.setenv("NO_PROXY", "*")
+            async with aclosing(await go_tls.acquire_pooled_client(**args)) as direct_again:
+                assert direct_again._transport is direct_transport
+        finally:
+            go_tls.invalidate_client_pool()
+            if state["request"].is_set():
+                await asyncio.wait_for(state["closed"].wait(), 1)
 
 
 @pytest.mark.asyncio

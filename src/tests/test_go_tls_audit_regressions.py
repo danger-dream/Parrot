@@ -1,4 +1,4 @@
-"""Release-audit regressions: loopback h2 or local fault injection only."""
+"""Release-audit regressions: loopback HTTP/1.1 or local fault injection only."""
 from __future__ import annotations
 
 import asyncio
@@ -59,8 +59,9 @@ async def local_server(tls_files, *, early=False, stall_upload=False, body=b"ok"
                     await writer.drain()
                     break
                 if stall_upload:
-                    await asyncio.sleep(5)
-                    break
+                    # Do not drain the body, including further TLS read-ahead.
+                    writer.transport.pause_reading()
+                    await asyncio.Future()
                 if cl > 0:
                     data = await reader.readexactly(cl)
                     state["body"].extend(data)
@@ -76,24 +77,37 @@ async def local_server(tls_files, *, early=False, stall_upload=False, body=b"ok"
         except (ConnectionError, asyncio.CancelledError, asyncio.IncompleteReadError):
             pass
         finally:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except (ConnectionError, asyncio.CancelledError):
-                pass
+            if stall_upload:
+                writer.transport.abort()
+            else:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except (ConnectionError, asyncio.CancelledError):
+                    pass
             state["active"].discard(asyncio.current_task())
 
-    server = await asyncio.start_server(accept, "127.0.0.1", 0, ssl=tls_files[0])
+    if stall_upload:
+        listener = socket.create_server(("127.0.0.1", 0))
+        try:
+            # Constrain receiver buffering before any TCP connection starts.
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32 << 10)
+            server = await asyncio.start_server(accept, sock=listener, ssl=tls_files[0])
+        except BaseException:
+            listener.close()
+            raise
+    else:
+        server = await asyncio.start_server(accept, "127.0.0.1", 0, ssl=tls_files[0])
     state["url"] = f"https://127.0.0.1:{server.sockets[0].getsockname()[1]}"
     try:
         yield state
     finally:
         server.close()
-        await server.wait_closed()
         tasks = tuple(state["active"])
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await server.wait_closed()
 
 
 @pytest.mark.asyncio
@@ -122,12 +136,15 @@ async def test_early_rejection_completes_nonstream_connection_without_fake_uploa
 
 @pytest.mark.asyncio
 async def test_actual_image_consumer_preserves_early_provider_error(tls_files, monkeypatch):
-    from src.antigravity.images import _fingerprinted_post
+    from src.antigravity import images
+    # The account dispatch guard is covered separately; this fixture has no account.
+    monkeypatch.setattr(images, "_validate_image_dispatch", lambda channel, base_url: None)
     monkeypatch.setattr(http_runtime, "_resolve_http_route_chain", lambda *a, **kw: ([("direct", None)], None))
     monkeypatch.setattr(http_runtime, "create_impersonated_client", lambda profile, **kw: go_tls.create_client(ca_pem=tls_files[1], **kw))
     async with local_server(tls_files, early=True, body=b"too large") as server:
-        status, _, body, _ = await _fingerprinted_post(
-            SimpleNamespace(tls_fingerprint=go_tls.PROFILE), model="fixture-image",
+        status, _, body, _ = await images._fingerprinted_post(
+            SimpleNamespace(tls_fingerprint=go_tls.PROFILE, base_url=server["url"], state_key="fixture-state"),
+            model="fixture-image",
             url=server["url"], headers={}, body=b"x" * (2 << 20), timeout_seconds=2,
         )
         assert (status, body) == (413, b"too large")
@@ -556,17 +573,19 @@ async def test_real_runtime_headers_timeout_does_not_replay(tls_files, monkeypat
 
 @pytest.mark.asyncio
 async def test_real_native_write_and_business_connection_timeout(tls_files, monkeypatch):
+    # A 2 MiB upload can fit entirely in HTTP/1.1 TCP/TLS buffers; that tests a
+    # read timeout, not a write timeout. Force genuine socket backpressure.
+    upload = b"x" * (16 << 20)
     async with local_server(tls_files, stall_upload=True) as server:
-        async with go_tls.create_client(timeout=httpx.Timeout(1, write=.06), ca_pem=tls_files[1]) as client:
+        async with go_tls.create_client(timeout=httpx.Timeout(2, write=.2), ca_pem=tls_files[1]) as client:
             with pytest.raises(httpx.WriteTimeout) as failure:
-                await client.post(server["url"], content=b"x" * (2 << 20))
-            assert failure.value.parrot_dispatched
+                await client.post(server["url"], content=upload)
+            assert failure.value.parrot_dispatched and len(server["headers"]) == 1
     async with local_server(tls_files, stall_upload=True) as server:
-        kwargs, second = _runtime_fixture(monkeypatch, tls_files, server["url"], body=b"x" * (2 << 20))
-        kwargs["connect_timeout"] = .1
-        # A throughput floor this high keeps the body inside the 0.1s connect
-        # timeout, which then covers the stalled upload as one business deadline
-        # well before the native write timer.
+        kwargs, second = _runtime_fixture(monkeypatch, tls_files, server["url"], body=upload)
+        kwargs.update(connect_timeout=.3, total_timeout=1)
+        # Keep the write inside the business connection deadline, well before
+        # the native write timer.
         monkeypatch.setattr(http_runtime, "upload_min_kbps", lambda: 1e9)
         opened = await http_runtime.open_response_with_proxy_chain(**kwargs)
         assert opened.error.outcome == "connection_timeout"

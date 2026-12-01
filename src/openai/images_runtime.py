@@ -369,7 +369,9 @@ async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> 
                                     outcome='http_error', http_status=response.status_code,
                                     full_response_text=response.text, retry_after_seconds=response.headers.get('retry-after')))
                 except DispatchGuardError as exc:
-                    if trial is None or exc.code != 'oauth_quota_trial_unavailable':
+                    validation = (antigravity_images.is_source(source)
+                                  and exc.code == 'antigravity_validation_required')
+                    if not validation and (trial is None or exc.code != 'oauth_quota_trial_unavailable'):
                         raise
                     calls -= 1
                     usages.pop()
@@ -410,6 +412,15 @@ async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> 
                                     retry_parsed = _copy.copy(attempt_parsed)
                                     retry_parsed._parrot_antigravity_use_credits = True
                                     response = await _send(source, retry_parsed, action=action, n=n, cfg=cfg)
+                                except DispatchGuardError as exc:
+                                    if exc.code != 'antigravity_validation_required':
+                                        raise
+                                    # The initial 429 was sent; only the
+                                    # guarded credits retry is known unsent.
+                                    calls -= 1
+                                    usages.pop()
+                                    sources.remove(source)
+                                    continue
                                 finally:
                                     concurrency.release(effect_key)
                                 if 200 <= response.status_code < 300:

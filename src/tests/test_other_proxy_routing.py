@@ -163,6 +163,9 @@ def test_socks5_sync_stream_completes_authenticated_domain_connect(monkeypatch):
             del self.pending[:size]
             return out
 
+        def get_extra_info(self, info):
+            return None
+
         def close(self):
             self.closed = True
 
@@ -262,9 +265,12 @@ def test_saved_oauth_refresh_adapters_forward_account_route(monkeypatch):
     monkeypatch.setattr(xai, "_mock_mode_enabled", lambda: False)
     monkeypatch.setattr(antigravity, "_mock_mode_enabled", lambda: False)
     monkeypatch.setattr(openai, "_mock_mode_enabled", lambda: False)
+    from src.transports import go_tls
+
     monkeypatch.setattr(xai.network, "post_sync", post)
     xai.refresh_sync("refresh", account_key="xai:user@example.com")
     monkeypatch.setattr(antigravity.network, "post_sync", post)
+    monkeypatch.setattr(go_tls, "request_sync", lambda method, url, **kwargs: post(url, **kwargs))
     antigravity.refresh_sync("refresh", account_key="antigravity:user@example.com")
     assert calls[0]["proxy_channel"] == "oauth:xai:user@example.com"
     assert calls[1]["proxy_channel"] == "oauth:antigravity:user@example.com"

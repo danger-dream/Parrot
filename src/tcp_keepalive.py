@@ -1,9 +1,8 @@
 """TCP keepalive for upstream connections.
 
-A streaming read only receives. When a path drops packets silently (a mesh
-member restarting, a NAT or firewall losing its state), nothing reaches the
-socket and the request waits for the business idle timeout. Keepalive probes
-after 15s idle make the kernel report the dead connection within about 30s.
+Probe an idle TCP peer before the business read deadline where the platform
+can. TCP_USER_TIMEOUT also bounds unacknowledged data on kernels supporting
+it. A proxied socket only probes its immediate peer, not the rest of the route.
 """
 from __future__ import annotations
 
@@ -60,16 +59,40 @@ class _AsyncBackend(httpcore.AsyncNetworkBackend):
         await self._inner.sleep(seconds)
 
 
+class _SyncBackend(httpcore.NetworkBackend):
+    def __init__(self, inner: httpcore.NetworkBackend):
+        self._inner = inner
+
+    def connect_tcp(self, host: str, port: int, timeout: float | None = None,
+                    local_address: str | None = None,
+                    socket_options: typing.Iterable | None = None) -> httpcore.NetworkStream:
+        stream = self._inner.connect_tcp(host, port, timeout=timeout, local_address=local_address,
+                                         socket_options=socket_options)
+        apply(stream.get_extra_info("socket"))
+        return stream
+
+    def connect_unix_socket(self, path: str, timeout: float | None = None,
+                            socket_options: typing.Iterable | None = None) -> httpcore.NetworkStream:
+        return self._inner.connect_unix_socket(path, timeout=timeout, socket_options=socket_options)
+
+    def sleep(self, seconds: float) -> None:
+        self._inner.sleep(seconds)
+
+
 def install(transport) -> None:
-    """Enable keepalive on every new TCP connection of an httpx async transport.
+    """Enable keepalive on new TCP connections of either httpx transport.
 
     Wrapping the pool's network backend covers direct, HTTP proxy and SOCKS
     proxy pools alike; httpcore's SOCKS pool ignores ``socket_options``.
     """
     pool = getattr(transport, "_pool", None)
     backend = getattr(pool, "_network_backend", None)
-    if backend is not None and not isinstance(backend, _AsyncBackend):
+    if isinstance(backend, (_AsyncBackend, _SyncBackend)):
+        return
+    if isinstance(backend, httpcore.AsyncNetworkBackend):
         pool._network_backend = _AsyncBackend(backend)
+    elif isinstance(backend, httpcore.NetworkBackend):
+        pool._network_backend = _SyncBackend(backend)
 
 
 def install_client(client) -> None:

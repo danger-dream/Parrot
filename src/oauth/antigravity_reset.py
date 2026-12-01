@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from .. import cooldown, oauth_manager as manager, state_db
+from ..antigravity import DispatchGuardError
+from ..antigravity.quota import is_account_validation_blocked
 from ..management_control.errors import ManagementError, ManagementErrorCode as Code
 from ..management_control.oauth.contracts import revision
 from . import antigravity as provider, antigravity_summary_cache as cache
@@ -48,6 +50,8 @@ def _live_account(target: QuotaTarget) -> dict:
 
 
 def _paused(account: dict) -> bool:
+    if is_account_validation_blocked(manager.get_account_key(account)):
+        return True
     reason = account.get("disabled_reason")
     return reason not in (None, "quota") or (not account.get("enabled", True) and reason != "quota")
 
@@ -196,6 +200,9 @@ def prepare(account: dict, reset_id: str, *, clock: Callable[[], datetime]) -> t
         if not current:
             raise ManagementError(Code.REVISION_CONFLICT)
         account = copy.deepcopy(_live_account(target))
+        if is_account_validation_blocked(target.account_id):
+            return {"accountId": target.account_id, "available": False, "reason": "accountPaused",
+                    "planToken": None, "expiresAt": None, "reset": None}, None
         before = state_db.antigravity_reset_load(key)
     _, query = _read(account, target)
     with manager.account_generation_guard(target.state_key) as current:
@@ -306,7 +313,11 @@ def execute(plan: dict, *, expires_at: datetime, clock: Callable[[], datetime]) 
             project_id=plan["project"], reset_id=reset_id, request_id=record["requestId"],
         )
     except Exception as exc:
-        status, reason = _classify_claim(exc)
+        if isinstance(exc, DispatchGuardError) and exc.code == "antigravity_validation_required":
+            # This is the local last-send guard, so no Claim reached Google.
+            status, reason = "rejected", "validationRequired"
+        else:
+            status, reason = _classify_claim(exc)
         result = {**record, "status": status, "reason": reason, "finishedAt": _now().isoformat()}
         _finish(plan, journal, result)
         return result

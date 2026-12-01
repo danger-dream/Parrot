@@ -392,7 +392,7 @@ async def test_no_anchor_multiturn_chain_restart_step_and_quota_poll_floor(monke
     assert int(w_restart["requestId"].rsplit("/", 1)[1]) >= 9
     assert int(w_restart["request"]["labels"]["last_step_index"]) >= 8
 
-    # Quota monitor floor: 300s minimum scheduled poll interval for Antigravity
+    # Healthy Antigravity accounts skip scheduled polling; paused accounts keep the 300s floor.
     clock = [1000.0]
     monkeypatch.setattr(om.time, "monotonic", lambda: clock[0])
     om._DUE_QUOTA_REFRESH_AT.clear()
@@ -400,17 +400,141 @@ async def test_no_anchor_multiturn_chain_restart_step_and_quota_poll_floor(monke
 
     async def fake_monitor(key, acc, **kw):
         calls.append(key)
-        return {}, {"utils": [], "action": "kept_enabled", "hit_windows": [], "disabled_until": None}
+        return {}, {"utils": [], "action": "still_over_quota", "hit_windows": [], "disabled_until": None}
 
     monkeypatch.setattr(om, "_monitor_quota_usage", fake_monitor)
     email = om.get_account(ak)["email"]
+    r_healthy = await om.quota_monitor_once(scheduled=True)
+    assert r_healthy[email] == "skipped:antigravity_healthy"
+    assert calls == []
+    om.set_disabled_by_quota(ak, None, observation={"source": "antigravity_account_quota",
+                                                    "reason": "INSUFFICIENT_G1_CREDITS_BALANCE"})
     r1 = await om.quota_monitor_once(scheduled=True)
-    assert r1[email].startswith("ok:")
+    assert r1[email] == "still_over_quota"
     clock[0] += 60.0  # 60s < 300s floor -> must throttle
     r2 = await om.quota_monitor_once(scheduled=True)
     assert r2[email] == "throttled"
     assert len(calls) == 1
     clock[0] += 250.0  # total 310s >= 300s -> allowed
     r3 = await om.quota_monitor_once(scheduled=True)
-    assert r3[email].startswith("ok:")
+    assert r3[email] == "still_over_quota"
     assert len(calls) == 2
+
+
+def _validation_freeze(om, key):
+    expected = om.account_state_key(om.get_account(key))
+    ag_quota.apply_request_429(expected, "fixture-model", {"error": {"status": "VALIDATION_REQUIRED"}},
+                              account_key=key, expected_state_key=expected, http_status=403)
+    return expected
+
+
+@pytest.mark.asyncio
+async def test_validation_freeze_rechecks_waiting_access_refresh(monkeypatch):
+    from src import cooldown
+    m = _import_modules()
+    _setup(m)
+    om = m["oauth_manager"]
+    m["config"].update(lambda cfg: cfg.update(quotaMonitor={"enabled": False}))
+    key = _add_ag_account(om, email="waiting-access@example.test")
+    calls = []
+
+    async def fetch(*a, **k):
+        calls.append(1)
+        return {"antigravity": {"known": False}}
+
+    monkeypatch.setattr(om, "fetch_usage_snapshot", fetch)
+    # Antigravity never runs background access-triggered quota fetches.
+    assert not await om.ensure_quota_fresh(key)
+    assert calls == []
+    # Even when paused and frozen during a token/probe wait, validation freeze blocks recovery.
+    om.set_disabled_by_quota(key, None, observation={"source": "antigravity_account_quota",
+                                                     "reason": "INSUFFICIENT_G1_CREDITS_BALANCE"})
+    expected = _validation_freeze(om, key)
+    assert list((await om.quota_monitor_once(scheduled=True)).values()) == ["skipped:validation_required"]
+    assert calls == []
+    cooldown.clear(expected, cooldown.ACCOUNT_SCOPE, notify_recovered=False)
+    assert list((await om.quota_monitor_once(scheduled=True)).values()) == ["quota_unknown_keep_disabled"]
+    assert calls == [1]
+
+
+@pytest.mark.asyncio
+async def test_validation_freeze_rechecks_automatic_usage_after_token_wait(monkeypatch):
+    m = _import_modules()
+    _setup(m)
+    om, ag = m["oauth_manager"], m["ag"]
+    key = _add_ag_account(om, email="waiting-token@example.test")
+    om.set_disabled_by_quota(key, None, observation={"source": "antigravity_account_quota",
+                                                     "reason": "INSUFFICIENT_G1_CREDITS_BALANCE"})
+    token_started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def token(*a, **k):
+        token_started.set()
+        await release.wait()
+        return om.get_account(key)["access_token"]
+
+    async def fetch(*a, **k):
+        calls.append(1)
+        return {"antigravity": {"known": False}}
+
+    monkeypatch.setattr(om, "ensure_valid_token", token)
+    monkeypatch.setattr(ag, "fetch_usage", fetch)
+    task = asyncio.create_task(om.quota_monitor_once(scheduled=True))
+    await asyncio.wait_for(token_started.wait(), 2)
+    _validation_freeze(om, key)
+    release.set()
+    assert list((await task).values()) == ["skipped:validation_required"]
+    assert calls == [] and m["state_db"].quota_load(key) is None
+
+
+@pytest.mark.asyncio
+async def test_validation_freeze_stops_automatic_token_and_model_sync(monkeypatch):
+    m = _import_modules()
+    _setup(m)
+    om = m["oauth_manager"]
+    key = _add_ag_account(om, email="job-freeze@example.test")
+    _validation_freeze(om, key)
+    monkeypatch.setattr(om, "_has_pending_refresh", lambda *a: True)
+    calls = []
+
+    async def token(*a, **k):
+        calls.append("token")
+        return "fixture-at"
+
+    async def catalog(*a, **k):
+        calls.append("catalog")
+        return {"action": "unchanged"}
+
+    async def usage(*a, **k):
+        calls.append("usage")
+        return {}
+
+    monkeypatch.setattr(om, "force_refresh", token)
+    monkeypatch.setattr(om, "refresh_account_models", catalog)
+    monkeypatch.setattr(om, "fetch_usage_snapshot", usage)
+    assert list((await om.proactive_refresh_once()).values()) == ["skipped:validation_required"]
+    assert (await om.oauth_model_sync_once(force=True))[0]["action"] == "skipped:validation_required"
+    assert calls == []
+
+
+def test_validation_freeze_and_credit_recovery_preserve_manual_and_rule_blocks():
+    from src import cooldown
+    m = _import_modules()
+    _setup(m)
+    om = m["oauth_manager"]
+    key = _add_ag_account(om, email="manual-rule@example.test")
+    state_key = om.account_state_key(om.get_account(key))
+    cooldown.record_error(state_key, cooldown.ACCOUNT_SCOPE, "operator freeze", cooldown_until=-1)
+    frozen = cooldown.get_exact_state(state_key, cooldown.ACCOUNT_SCOPE)
+    _validation_freeze(om, key)
+    assert cooldown.get_exact_state(state_key, cooldown.ACCOUNT_SCOPE) == frozen
+    marker = json.dumps({"error": {"code": ag_quota.CATALOG_PAUSE}})
+    until = int(time.time() * 1000) + 60000
+    cooldown.record_quota_pause(state_key, "rule", marker, cooldown_until=until, rule_id="fixture-rule")
+    cooldown.record_quota_pause(state_key, "quota", marker, cooldown_until=until)
+    cooldown.record_error(state_key, "other", "read_timeout", cooldown_until=until)
+    assert ag_quota.clear_quota_pauses_for_credits(key) == 1
+    assert cooldown.get_exact_state(state_key, "quota") is None
+    assert cooldown.get_exact_state(state_key, "rule")["rule_id"] == "fixture-rule"
+    assert cooldown.get_exact_state(state_key, "other") is not None
+    assert cooldown.get_exact_state(state_key, cooldown.ACCOUNT_SCOPE) == frozen

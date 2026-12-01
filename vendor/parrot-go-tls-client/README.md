@@ -1,18 +1,14 @@
-# parrot-go-tls-client 0.2.1
+# parrot-go-tls-client 0.3.2
 
-Python ctypes + Go/uTLS 的可取消 HTTPS/h2 传输原语。固定 profile：
-**`antigravity-ls-2.22.0`**。业务协议、OAuth、SSE 事件解析、路由与业务重试不属于本库。
+Python ctypes + Go/uTLS 的可取消 HTTPS/HTTP/1.1 传输原语。固定 profile：
+**`antigravity-ls-2.36.0`**。业务协议、OAuth、SSE 事件解析、路由与业务重试不属于本库。
 
 ## 指纹证据边界
 
-保留 LS 2.22.0 实际样本的 cipher/扩展顺序（含 ext50）、曲线组、签名算法、
-key_share 组/长度和已验证 h2 起始设置，`MaxReadFrameSize=1048576`。
-修正 ext11 长度字段解析后的 JA3 为 **03117a8ed39ef02427ebbc39f121275c**。
-
-基准为 `antigravity-unleash.goog_52006.bin` / `antigravity-unleash.goog_h2_6654.bin`。
-**业务 host 等价性、动态 HTTP/2 行为等价性均未确认；Go 同源不表示 100% 一致。**
+当前档案只提议 HTTP/1.1 ALPN；ClientHello 参数见 `ls_spec.go`。早期 LS 2.22.0
+样本的 h2 SETTINGS 与 JA3 比较是历史证据，不能当作 2.36.0 的线级验证。
 `daily-cloudcode*48676/66913.bin` 来自人工 curl/8.14.1 探测，不是 LS，不能据此改 profile。
-比较脚本只证明列出的初始字段，不证明所有 TLS 字节、会话恢复策略或业务成功。
+回环测试验证 ALPN 与传输契约，不证明官方所有 TLS 字节、会话恢复、动态行为或业务成功。
 
 ## 安装与预编译交付
 
@@ -61,12 +57,16 @@ with Client() as client:
 ```
 
 - `start` 立即返回句柄；事件为 dispatch、uploaded、headers、data、error、eof。
-- 有界生命周期事件与 body 队列、32KiB 分块及 h2 栈固定流控窗口；消费慢时背压，不累积无界 SSE。
+- 有界生命周期事件与 body 队列、32KiB 分块；消费慢时背压，不累积无界 SSE。最终响应前的
+  临时状态不会透出，源站状态行和响应头（含全部临时响应）共限 1 MiB。不支持 `101` 协议切换。
 - `cancel` 立即取消 Go context；`close` 等待 native 请求停止并释放句柄；Client.close 取消所有所属请求。
-- 每个请求独占 h2 连接，不跨请求建池。直接调用 `ClientConn.RoundTrip`，**零隐式 HTTP/h2 重试**，
-  包括 REFUSED_STREAM/GOAWAY。没有 http.Client 自动重定向。上层仅在确定未发时选择另一条路由。
-- dispatch 是 TLS 完成后、应用 HEADERS 可能发出前的保守边界；一旦跨过就永不回退为“未发”。
-  uploaded 来自 httptrace.WroteRequest。异常携带 code/phase/dispatched，不靠错误字符串判断安全重试。
+- 每个在途请求独占 HTTP/1.1 连接；仅在上传成功且完整读取最终响应后，才允许同一 Client
+  按源站及实际拨号地址复用健康空闲连接。无 `net/http.Transport` 隐式重试或重定向；
+  带 `Connection: close` 的请求不会归池。上层仅在确定未发时选择另一条路由。
+- 无法编码的 Host 在拨号前报错。dispatch 是 TLS 完成后、HTTP 请求字节可能发出前的保守边界；
+  一旦跨过就永不回退为“未发”。uploaded 仅在请求写入成功后发出。异常携带 code/phase/dispatched，
+  不靠错误字符串判断安全重试。上传失败后最多等待 250 ms 读完最终响应头（若读超时更短则遵从它），
+  让已到达的 413 等最终响应仍可按正常读超时交付。
 - connect/read/write timeout 为请求私有；可选 timeout 是整个 native 请求上限。
   Parrot 的 firstByte/idle/total 仍由其 runtime 管理，并调用 native cancel 终止 I/O。
 - 目标证书默认验证；支持附加 CA PEM。insecure 仅显式本地诊断使用，不能为指纹而关闭验证。
@@ -75,7 +75,9 @@ with Client() as client:
 - `dial_ips` 注入**直接 socket 对端**的解析结果；`require_resolved=True` 禁止 Go 静默 DNS 回退。
   目标 URL/SNI/Host 不改。代理场景只解析代理主机，不本地解析目标域名。
 - **原始压缩响应**，不自动添加 Accept-Encoding，也不解压。Parrot HTTPX 统一解码一次。
-- 仅 HTTPS/h2。协商 http/1.1 时明确报错，没有假 fallback；保留 LS ALPN 提议顺序。
+- 仅 HTTPS，源站 ALPN 只提议 HTTP/1.1（无 ALPN 的 HTTP/1.x 服务也可用），不回退其他档案。
+- TCP 保活配置在实际拨号的第一跳上；Linux 另尽力设置 `TCP_USER_TIMEOUT`。后续代理链路
+  和请求是否可切换仍由协议自身及上层控制。
 
 `Client.request/get/post` 是有限响应便利封装，默认最多128MiB，超限明确报错；**不是 SSE API**。
 Parrot 适配入口是 `src/transports/go_tls.py` 的 AsyncBaseTransport/AsyncByteStream。
@@ -85,7 +87,7 @@ Parrot 适配入口是 `src/transports/go_tls.py` 的 AsyncBaseTransport/AsyncBy
 ```sh
 GOTOOLCHAIN=local go test -race -count=1 ./...
 python -B test/test_compare.py
-# 已有离线指纹样本的比较（不连接上游；差异非零退出）
+# 历史 2.22.0 离线 h2 样本工具（不是当前档案验收）
 python test/final_compare.py --ls-ch /path/ls.bin --ls-h2 /path/ls-h2.bin \
   --pg-ch /path/client.bin --pg-h2 /path/client-h2.bin
 # 不含编译器的容器安装/加载预编译库（Go源码测试另行执行）

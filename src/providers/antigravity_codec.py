@@ -25,6 +25,7 @@ from typing import Any, Iterator
 
 from ..oauth import antigravity as ag_provider
 from ..antigravity.request_context import RequestIdentity
+from ..antigravity.opaque_replay import ReplayScope
 from . import antigravity_schema
 
 
@@ -592,6 +593,7 @@ def prepare_responses_request(
     api_key_name: str = "",
     provider_label: str = "Antigravity",
     code_prefix: str = "antigravity",
+    opaque_scope: ReplayScope | None = None,
 ) -> tuple[dict, Any]:
     """Resolve local Responses state and flatten ordinary namespace functions.
 
@@ -611,7 +613,10 @@ def prepare_responses_request(
                 key, code=f"{code_prefix}_unsupported_input",
             )
     prepared = copy.deepcopy(payload)
-    items = responses_to_chat.resolve_input_items(payload, api_key_name=api_key_name)
+    items = responses_to_chat.resolve_input_items(
+        payload, api_key_name=api_key_name,
+        visit_stored_output=opaque_scope.import_stored if opaque_scope is not None else None,
+    )
     for item in items:
         if not isinstance(item, dict):
             fail("Gemini input items must be objects", "input", code=f"{code_prefix}_unsupported_input")
@@ -694,7 +699,8 @@ def _restore_tool_identity(item: dict, plan: Any = None) -> dict:
     return restore_output_item(item, plan)
 
 
-def responses_to_gemini(payload: dict, *, antigravity_policy: bool = True) -> dict[str, Any]:
+def responses_to_gemini(payload: dict, *, antigravity_policy: bool = True,
+                        opaque_scope: ReplayScope | None = None, namespace_tool_map: Any = None) -> dict[str, Any]:
     """Convert an internal Responses-like request into Gemini generateContent.
 
     Channel callers prepare once and retain the returned identity map for
@@ -713,8 +719,8 @@ def responses_to_gemini(payload: dict, *, antigravity_policy: bool = True) -> di
             for item in raw_items
         )
     if needs_prepare:
-        payload, _ = prepare_responses_request(
-            payload,
+        payload, namespace_tool_map = prepare_responses_request(
+            payload, opaque_scope=opaque_scope,
             api_key_name=str(payload.get("_api_key_name") or ""),
             provider_label="Antigravity" if antigravity_policy else "Gemini",
             code_prefix="antigravity" if antigravity_policy else "gemini",
@@ -733,6 +739,8 @@ def responses_to_gemini(payload: dict, *, antigravity_policy: bool = True) -> di
     items = ([{"type": "message", "role": "user", "content": raw_input}]
              if isinstance(raw_input, str)
              else list(raw_input) if isinstance(raw_input, list) else [])
+    if opaque_scope is not None:
+        items = opaque_scope.rewrite(items, namespace_tool_map)
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -764,7 +772,7 @@ def responses_to_gemini(payload: dict, *, antigravity_policy: bool = True) -> di
 
         if typ == "reasoning":
             text = _text_from_content(item.get("summary") or item.get("content"))
-            signature = str(item.get("encrypted_content") or item.get("thoughtSignature") or "").strip()
+            signature = _part_thought_signature(item)
             if not text and not signature:
                 continue
             part: dict[str, Any] = {"text": text, "thought": True}
@@ -1131,7 +1139,8 @@ def _inline_image_part(part: dict) -> dict[str, Any] | None:
     }
 
 
-def gemini_parts_to_output_items(parts: list[Any]) -> list[dict[str, Any]]:
+def gemini_parts_to_output_items(parts: list[Any], *, opaque_scope: ReplayScope | None = None,
+                                 namespace_tool_map: Any = None) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     text_buf: list[str] = []
     call_index = 0
@@ -1170,6 +1179,8 @@ def gemini_parts_to_output_items(parts: list[Any]) -> list[dict[str, Any]]:
             signature = _part_thought_signature(part)
             if signature:
                 item["encrypted_content"] = signature
+            if opaque_scope is not None:
+                opaque_scope.observe(_restore_tool_identity(item, namespace_tool_map), native=bool(native_id))
             items.append(item)
             continue
         if part.get("thought") is True:
@@ -1184,6 +1195,8 @@ def gemini_parts_to_output_items(parts: list[Any]) -> list[dict[str, Any]]:
             }
             if signature:
                 item["encrypted_content"] = signature
+                if opaque_scope is not None:
+                    opaque_scope.observe(item)
             items.append(item)
             continue
         if part.get("text"):
@@ -1203,7 +1216,8 @@ def gemini_parts_to_output_items(parts: list[Any]) -> list[dict[str, Any]]:
     return items
 
 
-def gemini_to_responses(payload: dict, *, model: str, namespace_tool_map: Any = None) -> dict[str, Any]:
+def gemini_to_responses(payload: dict, *, model: str, namespace_tool_map: Any = None,
+                        opaque_scope: ReplayScope | None = None) -> dict[str, Any]:
     data = unwrap_cloud_code(payload)
     candidate = {}
     candidates = data.get("candidates")
@@ -1211,7 +1225,9 @@ def gemini_to_responses(payload: dict, *, model: str, namespace_tool_map: Any = 
         candidate = candidates[0]
     content = candidate.get("content") if isinstance(candidate.get("content"), dict) else {}
     parts = content.get("parts") if isinstance(content.get("parts"), list) else []
-    items = [_restore_tool_identity(item, namespace_tool_map) for item in gemini_parts_to_output_items(parts)]
+    items = [_restore_tool_identity(item, namespace_tool_map) for item in gemini_parts_to_output_items(
+        parts, opaque_scope=opaque_scope, namespace_tool_map=namespace_tool_map,
+    )]
     reason = candidate.get("finishReason") or candidate.get("finish_reason")
     feedback = data.get("promptFeedback", data.get("prompt_feedback"))
     error = data.get("error", payload.get("error"))
@@ -1257,7 +1273,10 @@ class GeminiStreamToResponses:
 
     def __init__(self, *, model: str, request_body: dict | None = None, stream_mode: str = "auto",
                  namespace_tool_map: Any = None, local_store_context: dict | None = None,
-                 request_identity: RequestIdentity | None = None, defer_completion: bool = False):
+                 request_identity: RequestIdentity | None = None, defer_completion: bool = False,
+                 identity_request_body: dict | None = None, identity_ingress: str = "responses",
+                 opaque_scope: ReplayScope | None = None):
+        self.opaque_scope = opaque_scope
         self.defer_completion = defer_completion
         self.request_identity = request_identity
         self.namespace_tool_map = namespace_tool_map
@@ -1273,6 +1292,8 @@ class GeminiStreamToResponses:
         self.closed = False
         self.model = model
         self.request_body = request_body or {}
+        self.identity_request_body = identity_request_body if identity_request_body is not None else self.request_body
+        self.identity_ingress = identity_ingress
         self.resp_id = _gen_id("resp_")
         self.created_at = int(time.time())
         self.seq = 0
@@ -1370,7 +1391,8 @@ class GeminiStreamToResponses:
             if error is not None:
                 from .antigravity_errors import GoogleErrorObservation
                 self.google_error = GoogleErrorObservation.capture(error)
-            response = gemini_to_responses(payload, model=self.model, namespace_tool_map=self.namespace_tool_map)
+            response = gemini_to_responses(payload, model=self.model, namespace_tool_map=self.namespace_tool_map,
+                                           opaque_scope=self.opaque_scope)
             self.request_failure = request_failure_info(response)
             self._save_local_response(response)
             return _json_dumps(response).encode("utf-8")
@@ -1478,7 +1500,7 @@ class GeminiStreamToResponses:
                 fc_seen += 1
                 continue
             if part.get("thought") is True:
-                yield from self._on_thought(str(part.get("text") or ""), str(part.get("thoughtSignature") or ""))
+                yield from self._on_thought(str(part.get("text") or ""), _part_thought_signature(part))
                 continue
             if part.get("text"):
                 yield from self._on_text(str(part.get("text") or ""))
@@ -1557,6 +1579,8 @@ class GeminiStreamToResponses:
         }
         if item.get("signature"):
             completed["encrypted_content"] = item["signature"]
+            if self.opaque_scope is not None:
+                self.opaque_scope.observe(completed)
         yield _emit("response.output_item.done", {
             "type": "response.output_item.done",
             "sequence_number": self._next_seq(),
@@ -1600,6 +1624,8 @@ class GeminiStreamToResponses:
             if item.get("signature"):
                 completed["encrypted_content"] = item["signature"]
             completed = _restore_tool_identity(completed, self.namespace_tool_map)
+            if self.opaque_scope is not None:
+                self.opaque_scope.observe(completed, native=bool(item["native_id"]))
             yield _emit("response.output_item.done", {
                 "type": "response.output_item.done",
                 "sequence_number": self._next_seq(),
@@ -1757,18 +1783,18 @@ class GeminiStreamToResponses:
             self.fc_items[index] = item
             if native_id:
                 self.fc_ids[native_id] = index
+            added = _restore_tool_identity({
+                "type": "function_call", "id": item["id"], "call_id": item["call_id"],
+                "name": name, "arguments": "", "status": "in_progress",
+            }, self.namespace_tool_map)
+            if self.opaque_scope is not None:
+                observation = {**added, "encrypted_content": signature}
+                self.opaque_scope.observe(observation, native=bool(native_id), partial=True)
             yield _emit("response.output_item.added", {
                 "type": "response.output_item.added",
                 "sequence_number": self._next_seq(),
                 "output_index": item["output_index"],
-                "item": _restore_tool_identity({
-                    "type": "function_call",
-                    "id": item["id"],
-                    "call_id": item["call_id"],
-                    "name": name,
-                    "arguments": "",
-                    "status": "in_progress",
-                }, self.namespace_tool_map),
+                "item": added,
             })
         elif name and not item["name"]:
             item["name"] = name
@@ -1849,7 +1875,8 @@ class GeminiStreamToResponses:
             self.local_error_code = error["code"]
         if self.request_identity is not None:
             from ..antigravity.request_context import complete_response
-            complete_response(self.request_identity, response, request_body=self.request_body)
+            complete_response(self.request_identity, response, request_body=self.identity_request_body,
+                              ingress=self.identity_ingress, namespace_tool_map=self.namespace_tool_map)
         ctx = self.local_store_context
         if ctx is None:
             return
@@ -1865,6 +1892,8 @@ class GeminiStreamToResponses:
                 response["id"], ctx.get("parent_id"), api_key_name=ctx["api_key_name"],
                 model=self.model, channel_key=ctx["channel_key"],
                 input_items=ctx["current_input_items"], output_items=response["output"],
+                **({"antigravity_origin": (self.opaque_scope.route, tuple(sorted(self.opaque_scope.native_items)))}
+                   if self.opaque_scope is not None else {}),
             )
             # save() intentionally no-ops before application Store init.
             # Verify the record rather than advertising a phantom anchor.

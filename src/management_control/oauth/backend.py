@@ -14,6 +14,7 @@ from src.oauth import cursor as cursor_provider
 from src.oauth import openai as openai_provider
 from src.oauth import xai as xai_provider
 from src.oauth.openai_import import OpenAIImportCandidate, parse_openai_import_payload
+from ..errors import ManagementError, ManagementErrorCode
 
 
 class OAuthBackend:
@@ -403,15 +404,15 @@ class OAuthBackend:
         # Frozen TG treats every historical/non-dynamic value (including
         # ``static``) as disabled.  Keep that fallback at the API boundary.
         mode = raw_mode if raw_mode in {"disabled", "dynamic"} else "disabled"
-        antigravity = cfg.get("antigravityOAuth") or {}
-        fingerprint = antigravity.get("tlsFingerprint") if isinstance(antigravity, dict) else {}
-        fingerprint = fingerprint if isinstance(fingerprint, dict) else {}
+        from ...oauth import antigravity as ag_provider
+
+        fp_enabled, _ = ag_provider.resolve_tls_fingerprint(cfg.get("antigravityOAuth"))
         return (
             bool(quota.get("enabled", False)),
             int(quota.get("intervalSeconds", 60) or 60),
             float(quota.get("disableThresholdPercent", 95) or 95),
             mode,
-            bool(fingerprint.get("enabled", False)),
+            fp_enabled,
         )
 
     def get_settings(self) -> tuple[bool, int, float, str, bool]:
@@ -425,6 +426,33 @@ class OAuthBackend:
                 ("thresholdPercent", threshold_percent),
             ) if value is not None
         })
+
+    @staticmethod
+    def _apply_antigravity_tls_fingerprint(cfg: dict, enabled: bool) -> None:
+        from ...oauth import antigravity as ag_provider
+        from ...transports import fingerprint as tls_fingerprint
+
+        _, resolved_profile = ag_provider.resolve_tls_fingerprint(cfg.get("antigravityOAuth"))
+        if enabled:
+            try:
+                tls_fingerprint.validate_profile(resolved_profile)
+            except ValueError as exc:
+                raise ManagementError(
+                    ManagementErrorCode.VALIDATION_FAILED,
+                    str(exc),
+                ) from exc
+        antigravity = cfg.get("antigravityOAuth")
+        if not isinstance(antigravity, dict):
+            antigravity = copy.deepcopy(config.DEFAULT_CONFIG["antigravityOAuth"])
+            cfg["antigravityOAuth"] = antigravity
+        fp_section = antigravity.get("tlsFingerprint")
+        if not isinstance(fp_section, dict):
+            fp_section = {"enabled": True, "profile": ag_provider.DEFAULT_TLS_PROFILE}
+            antigravity["tlsFingerprint"] = fp_section
+        raw_profile = str(fp_section.get("profile") or "").strip()
+        if raw_profile in {"", "chrome131", "antigravity-ls-2.22.0"}:
+            fp_section["profile"] = ag_provider.DEFAULT_TLS_PROFILE
+        fp_section["enabled"] = bool(enabled)
 
     def update_settings_conditional(
         self,
@@ -442,19 +470,11 @@ class OAuthBackend:
         def mutate(cfg: dict) -> None:
             if self._settings_from(cfg) != expected:
                 return
+            if antigravity_tls_fingerprint_enabled is not None:
+                self._apply_antigravity_tls_fingerprint(cfg, bool(antigravity_tls_fingerprint_enabled))
             mutate_quota(cfg)
             if cch_mode is not None:
                 cfg["cchMode"] = cch_mode
-            if antigravity_tls_fingerprint_enabled is not None:
-                antigravity = cfg.get("antigravityOAuth")
-                if not isinstance(antigravity, dict):
-                    antigravity = {}
-                    cfg["antigravityOAuth"] = antigravity
-                fingerprint = antigravity.get("tlsFingerprint")
-                if not isinstance(fingerprint, dict):
-                    fingerprint = {}
-                    antigravity["tlsFingerprint"] = fingerprint
-                fingerprint["enabled"] = bool(antigravity_tls_fingerprint_enabled)
             result["status"] = "updated"
 
         config.update(mutate, skip_if_unchanged=True)
@@ -472,19 +492,11 @@ class OAuthBackend:
         mutate_quota = self._quota_mutator(quota_enabled, interval_seconds, threshold_percent)
 
         def mutate(cfg: dict) -> None:
+            if antigravity_tls_fingerprint_enabled is not None:
+                self._apply_antigravity_tls_fingerprint(cfg, bool(antigravity_tls_fingerprint_enabled))
             mutate_quota(cfg)
             if cch_mode is not None:
                 cfg["cchMode"] = cch_mode
-            if antigravity_tls_fingerprint_enabled is not None:
-                antigravity = cfg.get("antigravityOAuth")
-                if not isinstance(antigravity, dict):
-                    antigravity = {}
-                    cfg["antigravityOAuth"] = antigravity
-                fingerprint = antigravity.get("tlsFingerprint")
-                if not isinstance(fingerprint, dict):
-                    fingerprint = {}
-                    antigravity["tlsFingerprint"] = fingerprint
-                fingerprint["enabled"] = bool(antigravity_tls_fingerprint_enabled)
 
         config.update(mutate)
 

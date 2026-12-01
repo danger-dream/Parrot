@@ -1,7 +1,6 @@
-"""Bounded, cancellable native h2 streams. Protocol parsing belongs to callers.
+"""Bounded, cancellable native HTTP/1.1 streams using the LS 2.36.0 profile.
 
-ClientHello/initial h2 settings target LS 2.22.0; dynamic equivalence and the
-CloudCode business-host fingerprint are NOT established by the sample comparison.
+The profile is not a claim of complete wire equivalence with the official client.
 """
 from __future__ import annotations
 
@@ -12,6 +11,8 @@ import os
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from . import __version__
 
 
 class _PyBuffer(ctypes.Structure):
@@ -107,8 +108,9 @@ class NativeRequest:
 class Client:
     """An explicitly owned handle, no global native connection cache.
 
-    Each request owns its h2 connection (no invisible retry or redirect).
-    Bodies are raw/compressed bytes: httpx adapters perform decoding once.
+    Each request exclusively owns its HTTP/1.1 connection while in flight.
+    No invisible retry or redirect. Bodies are raw/compressed bytes so the
+    httpx adapter can decode once.
     """
     def __init__(self, lib_path: str | None = None, *, proxy: str = "",
                  proxy_auth: tuple[str, str] | None = None, insecure: bool = False,
@@ -140,8 +142,9 @@ class Client:
         self._lib.ParrotFree.argtypes = [ctypes.c_void_p]
         self._lib.ParrotFree.restype = None
         self.native_info = self._call("ParrotBuildInfo")
-        if self.native_info.get("abi") != 3 or self.native_info.get("version") != "0.3.0":
-            raise OSError("Go TLS wrapper/native version or ABI mismatch")
+        if (self.native_info.get("abi") != 3 or self.native_info.get("version") != __version__
+                or self.native_info.get("profile") != "antigravity-ls-2.36.0"):
+            raise OSError("Go TLS wrapper/native version, ABI or profile mismatch")
         self._lock = threading.Lock()
         self._close_lock = threading.Lock()
         self._requests: dict[int, NativeRequest] = {}

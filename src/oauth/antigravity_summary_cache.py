@@ -22,7 +22,7 @@ class QuotaTarget:
         account_id = manager.get_account_key(account)
         state_key = manager.account_state_key(account)
         base_url = provider.effective_request_base_url(account)
-        load_url = provider.load_code_assist_url()
+        load_url = provider.load_code_assist_url(base_url=base_url)
         project_id = str(account.get("project_id") or account.get("projectId") or "")
         return cls(account_id, state_key, base_url, load_url, project_id, revision((
             account_id, state_key, base_url, load_url, project_id, provider._mock_mode_enabled(), credential_fingerprint(account),

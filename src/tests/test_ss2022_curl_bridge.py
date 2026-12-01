@@ -201,15 +201,57 @@ async def test_close_cancels_blocked_connect_and_releases_listener_socket_and_ta
 
 
 @pytest.mark.asyncio
-async def test_real_curl_streams_http2_over_real_local_ss2022_protocol(tmp_path):
-    from curl_cffi.requests import AsyncSession
+async def test_real_go_tls_streams_https_over_real_local_ss2022_protocol(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    import ipaddress
+    import ssl
+    import httpx
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
     from src.tests.test_ss_aead import (
         _handle_ss2022_client,
-        _start_h2_tls_origin,
         _start_ss_proxy,
     )
+    from src.transports import go_tls
 
-    origin, origin_port = await _start_h2_tls_origin(tmp_path)
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "loopback-ss2022-go-tls")])
+    cert = (
+        x509.CertificateBuilder().subject_name(name).issuer_name(name)
+        .public_key(key.public_key()).serial_number(x509.random_serial_number())
+        .not_valid_before(datetime.now(timezone.utc) - timedelta(days=1))
+        .not_valid_after(datetime.now(timezone.utc) + timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+        .add_extension(x509.SubjectAlternativeName([
+            x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+        ]), False).sign(key, hashes.SHA256())
+    )
+    cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+    pem_path, key_path = tmp_path / "origin.pem", tmp_path / "origin.key"
+    pem_path.write_bytes(cert_pem)
+    key_path.write_bytes(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ))
+    tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls_ctx.load_cert_chain(pem_path, key_path)
+    tls_ctx.set_alpn_protocols(["http/1.1"])
+
+    async def handle_origin(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nok-go-tls"
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+
+    origin = await asyncio.start_server(handle_origin, "127.0.0.1", 0, ssl=tls_ctx)
+    origin_port = origin.sockets[0].getsockname()[1]
+
     cipher = "2022-blake3-aes-128-gcm"
     password = base64.urlsafe_b64encode(os.urandom(16)).decode()
     ss_server, ss_port = await _start_ss_proxy(
@@ -225,31 +267,24 @@ async def test_real_curl_streams_http2_over_real_local_ss2022_protocol(tmp_path)
         "127.0.0.1", origin_port, timeout=2,
     )
     bridge_host, bridge_port = _address(lease)
-    session = AsyncSession(
-        impersonate="chrome131",
+    client = go_tls.create_client(
+        timeout=httpx.Timeout(5.0),
         proxy=lease.proxy_url,
         proxy_auth=lease.proxy_auth,
-        verify=False,
-        allow_redirects=False,
-        retry=0,
-        max_clients=1,
-        default_headers=False,
         trust_env=False,
+        route_owner=lease,
+        ca_pem=cert_pem.decode("ascii"),
     )
     try:
-        response = await session.get(
-            f"https://127.0.0.1:{origin_port}/",
-            stream=True,
-            timeout=(2, 5),
-            allow_redirects=False,
-        )
-        body = b"".join([chunk async for chunk in response.aiter_content()])
-        assert response.status_code == 200
-        assert response.http_version == 3  # libcurl CURL_HTTP_VERSION_2_0
-        assert body == b"ok-h2"
+        async with client.stream("GET", f"https://127.0.0.1:{origin_port}/") as response:
+            body = b"".join([chunk async for chunk in response.aiter_bytes()])
+            assert response.status_code == 200
+            assert response.http_version == "HTTP/1.1"
+            assert body == b"ok-go-tls"
+        assert lease.tunnel_established and not lease.connect_failed
     finally:
-        # Production ownership order: curl handle first, bridge second.
-        await session.close()
+        # Production ownership order: native handle first, bridge second.
+        await client.aclose()
         await lease.aclose()
         ss_server.close()
         origin.close()

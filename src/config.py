@@ -824,17 +824,37 @@ def _retire_oauth_default_models(cfg: dict) -> bool:
 
 
 def _migrate_antigravity_client_defaults(cfg: dict, raw: dict | None = None) -> bool:
-    """Upgrade identity defaults; a saved TLS profile is never rewritten.
+    """Upgrade and normalize Antigravity identity and TLS profile defaults to 2.36.0.
 
-    Legacy profile names (``chrome131``, ``antigravity-ls-2.22.0``) are mapped
-    to the current LS backend at use time, so the file stays readable by an
-    older process that may still be serving from the same config.
+    Explicitly disabled TLS fingerprinting (``enabled: false`` or bare ``false``)
+    is preserved. Malformed non-dict ``antigravityOAuth`` / ``tlsFingerprint``
+    values and legacy/missing profiles (``""``, ``chrome131``,
+    ``antigravity-ls-2.22.0``) are normalized onto ``antigravity-ls-2.36.0`` so
+    control plane, generation, images, and management UI never silently diverge.
     """
-    section = cfg.get("antigravityOAuth")
-    if not isinstance(section, dict):
-        return False
     defaults = DEFAULT_CONFIG["antigravityOAuth"]
+    target_profile = defaults["tlsFingerprint"]["profile"]
+    section = cfg.get("antigravityOAuth")
     changed = False
+    if not isinstance(section, dict):
+        cfg["antigravityOAuth"] = copy.deepcopy(defaults)
+        return True
+    raw_fp = section.get("tlsFingerprint")
+    if not isinstance(raw_fp, dict):
+        section["tlsFingerprint"] = {
+            "enabled": False if raw_fp is False else True,
+            "profile": target_profile,
+        }
+        changed = True
+    else:
+        if not isinstance(raw_fp.get("enabled"), bool):
+            raw_fp["enabled"] = True
+            changed = True
+        current = str(raw_fp.get("profile") or "").strip()
+        if current in {"", "chrome131", "antigravity-ls-2.22.0"}:
+            if raw_fp.get("profile") != target_profile:
+                raw_fp["profile"] = target_profile
+                changed = True
     if section.get("userAgent") in _antigravity_client_profile.LEGACY_USER_AGENTS:
         section["userAgent"] = defaults["userAgent"]
         changed = True

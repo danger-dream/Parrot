@@ -185,7 +185,7 @@ async def test_active_catalog_only_selects_active_models_and_keeps_side_metadata
     assert saved["disabledModels"] == ["shared"]
     records = {r["id"]: r for r in saved["account_model_catalog"]["models"]}
     other = "prod-only" if active == "daily" else "daily-only"
-    assert records[other]["antigravityAvailability"] == "discovery_only"
+    assert other not in records
     ch = m["AntigravityOAuthChannel"](saved)
     assert ch.base_url == base and ch.supports_model(other) is None
     assert ch.supports_model(active + "-only") == active + "-only"
@@ -194,7 +194,7 @@ async def test_active_catalog_only_selects_active_models_and_keeps_side_metadata
     assert disk["disabledModels"] == ["shared"]
     for snapshot in (saved, disk):
         catalog = snapshot["account_model_catalog"]
-        assert [row["id"] for row in catalog["models"]] == ["shared", "prod-only", "daily-only"]
+        assert [row["id"] for row in catalog["models"]] == ["shared", active + "-only"]
         shared = catalog["models"][0]
         assert shared["name"] == expected["displayName"]
         assert shared["contextWindow"] == expected["maxTokens"]
@@ -209,8 +209,8 @@ async def test_active_catalog_only_selects_active_models_and_keeps_side_metadata
                 assert shared[field] == expected[field]
         assert shared["antigravityAvailability"] == "generation"
         sources = shared["antigravitySources"]
-        assert [source["endpoint"] for source in sources] == ["prod", "daily"]
-        assert [source["baseUrl"] for source in sources] == [ag.api_base_url(), ag.daily_api_base_url()]
+        assert [source["endpoint"] for source in sources] == [active]
+        assert [source["baseUrl"] for source in sources] == [base]
         for source in sources:
             assert source["quotaInfo"] == payloads[source["endpoint"]]["models"]["shared"]["quotaInfo"]
             assert type(source["observedAt"]) is int and source["observedAt"] > 0

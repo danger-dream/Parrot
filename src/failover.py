@@ -22,7 +22,7 @@ import re
 import time
 import traceback
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from typing import Optional, Any
 
@@ -783,6 +783,10 @@ def _maybe_save_native_responses_store(
         return
     if channel_key:
         channel_key = channel_state.resolve(channel_key)
+        if channel_key.startswith("oauth:antigravity:"):
+            # The AG decoder owns this Store write, including endpoint
+            # provenance and the caller's explicit store:false preference.
+            return
     response_id = response_obj.get("id")
     output_items = response_obj.get("output")
     if not isinstance(response_id, str) or not response_id:
@@ -1368,6 +1372,16 @@ def _antigravity_error_evidence(result: AttemptResult):
     if local_code == "transform_error" and not isinstance(decoder, GeminiStreamToResponses):
         local_code = "request_transform_error"
     return raw, present_error(signal, local_code=local_code)
+
+
+def _freeze_antigravity_validation(channel, signal: dict) -> bool:
+    if signal["classification"] != "validation_required":
+        return False
+    from .antigravity.quota import freeze_account_validation
+    freeze_account_validation(channel.account_key, signal,
+                              expected_state_key=getattr(channel, "state_key", None),
+                              base_url=getattr(channel, "base_url", None))
+    return True
 
 
 def _structured_attempt_error(
@@ -2906,8 +2920,10 @@ async def run_failover(
                     )
             result = _request_invalid_result_if_needed(result, ch)
             ag_signal = None
+            ag_validation = False
             if getattr(ch, "provider", "") == "antigravity" and not result.success:
                 ag_raw, ag_signal = _antigravity_error_evidence(result)
+                ag_validation = _freeze_antigravity_validation(ch, ag_signal)
                 # Application errors inside a 200 JSON/SSE envelope carry their
                 # original identities in the decoder, not in translated text.
                 if not result.stream_started and ag_signal["diagnostic"].get("http_status") == 200:
@@ -2935,7 +2951,7 @@ async def run_failover(
             if ag_signal is not None and not ag_signal["account_quota_exhausted"]:
                 quota_exhaustion = None
             rule_obs = error_rules.observe(ch, resolved_model, result)
-            rule_chain = error_rules.match_chain(rule_obs)
+            rule_chain = [] if ag_validation else error_rules.match_chain(rule_obs)
             rule_match = error_rules.decisive(rule_chain)
             if not result.success and not result.stream_started:
                 structured_attempts.append(
@@ -3058,6 +3074,18 @@ async def run_failover(
                 raise
         # 非成功：立即释放 slot，进入下一候选
         _release_once()
+
+        if ag_validation or (
+            getattr(ch, "provider", "") == "antigravity"
+            and result.outcome == "candidate_guard"
+            and result.error_code == "antigravity_validation_required"
+        ):
+            # Neither a verified challenge nor a local pre-dispatch freeze is
+            # a reason to refresh a token, apply a generic rule, or retry A.
+            queued_candidates.extend(reserved_alternates)
+            retry_count += 1
+            idx += 1
+            continue
 
         if getattr(result, "_workbuddy_pause_guard", False):
             # No upstream attempt was dispatched. Do not refresh, retry this
@@ -3265,8 +3293,10 @@ async def run_failover(
             try:
                 expected = getattr(ch, "state_key", None)
                 observed = (result.translator_ctx or {}).get("oauth_refresh")
-                await oauth_manager.force_refresh(ak, **({"expected_state_key": expected} if expected else {}),
-                                                  **({"observation": observed} if observed else {}))
+                business = getattr(ch, "provider", "") == "antigravity"
+                with (oauth_manager.antigravity_business_refresh(ak) if business else nullcontext()):
+                    await oauth_manager.force_refresh(ak, **({"expected_state_key": expected} if expected else {}),
+                                                      **({"observation": observed} if observed else {}))
                 with oauth_manager.account_generation_guard(expected) as current:
                     if not current:
                         raise ValueError("OAuth account generation was deleted")
@@ -3274,6 +3304,12 @@ async def run_failover(
                 retry_count += 1
                 continue
             except Exception as exc:
+                from .antigravity import DispatchGuardError
+                if isinstance(exc, DispatchGuardError) and exc.code == "antigravity_validation_required":
+                    queued_candidates.extend(reserved_alternates)
+                    retry_count += 1
+                    idx += 1
+                    continue
                 print(f"[failover] OAuth refresh failed for {ch.key}: {exc}")
                 with oauth_manager.account_generation_guard(getattr(ch, "state_key", None)) as current:
                     if not current:
@@ -3434,21 +3470,6 @@ async def run_failover(
 
         if zhipu_body_started:
             break  # No transient retry, PAT recovery or alternate candidate.
-
-        if ag_signal is not None and ag_signal["classification"] == "validation_required":
-            # This account needs human verification, not a token refresh or
-            # credits. Keep alternate accounts usable; never infer a pool ban.
-            from .antigravity.quota import apply_request_429
-            apply_request_429(
-                channel_state.effect_key(ch), resolved_model,
-                ag_raw,
-                account_key=ch.account_key, expected_state_key=getattr(ch, "state_key", None),
-                http_status=ag_signal["diagnostic"].get("http_status"),
-                base_url=getattr(ch, "base_url", None),
-            )
-            retry_count += 1
-            idx += 1
-            continue
 
         # The PAT recovery ran before the rules; a 401 it did not resolve marks the model.
         if getattr(ch, "provider", "") == "zhipu":
@@ -6756,6 +6777,10 @@ async def _consume_stream(
                                      http_status=terminal_status, full_response_text=tracker.get_full_response(),
                                      translator_ctx=translator_ctx)
         quota_result = _request_invalid_result_if_needed(quota_result, ch)
+        ag_frozen = False
+        if getattr(ch, "provider", "") == "antigravity":
+            _, signal = _antigravity_error_evidence(quota_result)
+            ag_frozen = _freeze_antigravity_validation(ch, signal)
         if quota_result.outcome == "account_restricted":
             outcome, message, failure_policy = quota_result.outcome, quota_result.error_detail, "runtime"
             terminal_code = quota_result.error_code
@@ -6776,7 +6801,7 @@ async def _consume_stream(
         codex_handled = (quota_recovery.failed(trial, ch, resolved_model, quota_result)
                          or _apply_codex_error_policy(ch, resolved_model, quota_result))
         plan = finalize_policy.error_plan(
-            "connection_lifecycle" if codex_handled else outcome,
+            "connection_lifecycle" if codex_handled or ag_frozen else outcome,
             failure_policy=failure_policy,
             http_status=(400 if outcome == "request_invalid" else 403 if outcome == "account_restricted" else terminal_status),
         )

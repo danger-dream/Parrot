@@ -405,7 +405,7 @@ async def test_antigravity_fingerprint_uses_shared_route_runtime_and_closes(setu
         state_key=source.state_key,
         base_url='https://daily-cloudcode-pa.googleapis.com',
         project_id='project-x',
-        tls_fingerprint='chrome131',
+        tls_fingerprint='antigravity-ls-2.36.0',
         supports_media_model=lambda kind, model: kind == 'image' and model == source.upstream,
     )
 

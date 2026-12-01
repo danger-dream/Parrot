@@ -63,6 +63,12 @@ class StoredResponse:
     expires_at: float
     input_items: list[dict]
     output_items: list[dict]
+    antigravity_origin: tuple[str, tuple[str, ...]] | None = None
+
+
+# Private metadata carried on the existing Store record, never returned as an
+# output item or passed to another bridge. Only the AG decoder writes it.
+_ANTIGRAVITY_ORIGIN = "_parrot_antigravity_origin"
 
 
 # ─── 模块级状态 ───────────────────────────────────────────────────
@@ -402,9 +408,12 @@ def _cleanup_time_budget_seconds() -> float:
 def save(response_id: str, parent_id: Optional[str], *,
          api_key_name: str, model: str, channel_key: Optional[str],
          input_items: list, output_items: list,
-         ttl_seconds: Optional[int] = None) -> None:
+         ttl_seconds: Optional[int] = None,
+         antigravity_origin: tuple[str, tuple[str, ...]] | None = None) -> None:
     if not _initialized:
         return
+    if antigravity_origin and str(channel_key or "").startswith("oauth:antigravity:"):
+        output_items = [*output_items, {_ANTIGRAVITY_ORIGIN: antigravity_origin}]
     now = time.time()
     expires_at = now + (ttl_seconds if ttl_seconds is not None else _ttl_seconds())
     conn = _get_conn()
@@ -453,6 +462,15 @@ def _row_to_response(row: sqlite3.Row, response_id: str, api_key_name: str) -> S
         raise ResponseHistoryError(f"corrupt response history at {response_id}") from exc
     if not isinstance(input_items, list) or not isinstance(output_items, list):
         raise ResponseHistoryError(f"corrupt response history at {response_id}: expected item arrays")
+    antigravity_origin = None
+    if str(row["channel_key"] or "").startswith("oauth:antigravity:") and output_items:
+        marker = output_items[-1]
+        if isinstance(marker, dict) and set(marker) == {_ANTIGRAVITY_ORIGIN}:
+            output_items.pop()
+            value = marker[_ANTIGRAVITY_ORIGIN]
+            if (isinstance(value, list) and len(value) == 2 and isinstance(value[0], str)
+                    and isinstance(value[1], list) and all(isinstance(v, str) for v in value[1])):
+                antigravity_origin = (value[0], tuple(value[1]))
     return StoredResponse(
         response_id=row["response_id"],
         parent_id=row["parent_id"] or None,
@@ -463,6 +481,7 @@ def _row_to_response(row: sqlite3.Row, response_id: str, api_key_name: str) -> S
         expires_at=float(row["expires_at"]),
         input_items=input_items,
         output_items=output_items,
+        antigravity_origin=antigravity_origin,
     )
 
 
@@ -479,7 +498,7 @@ def lookup(response_id: str, *, api_key_name: str) -> StoredResponse:
 
 
 def expand_history(response_id: str, *, api_key_name: str,
-                   max_depth: int | None = None) -> list[dict]:
+                   max_depth: int | None = None, visit_output=None) -> list[dict]:
     """Replay the complete chain, oldest first; never return a truncated prefix.
 
     TTL and ownership checks remain in lookup for *every* ancestor. An optional
@@ -500,6 +519,8 @@ def expand_history(response_id: str, *, api_key_name: str,
     chain.reverse()
     items: list[dict] = []
     for rec in chain:
+        if visit_output is not None:
+            visit_output(rec)
         items.extend(rec.input_items)
         items.extend(rec.output_items)
     return items

@@ -54,7 +54,7 @@ from .oauth_ids import (
     split_account_key as _split_ak,
     xai_subject as _xai_subject,
 )
-from .oauth import add_context
+from .oauth import add_context, quota_reset_timer
 from .oauth import antigravity as antigravity_provider
 from .oauth import cursor as cursor_provider
 from .oauth import openai as openai_provider
@@ -330,7 +330,7 @@ def _resolve_existing_account_key_or_raise(value: str) -> str:
     return key
 
 
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from contextlib import contextmanager
 _exact_operation_target = ContextVar("oauth_exact_operation_target", default=None)
 _usage_commit_observation = ContextVar("oauth_usage_commit_observation", default=None)
@@ -1056,6 +1056,8 @@ def _refresh_sync_locked(account_key: str, force: bool, *, expected_state_key: s
             if acc is None:
                 raise ValueError(f"unknown OAuth account: {account_key}")
             expected_state_key = account_state_key(acc)
+            validate_antigravity_automatic_request(account_key)
+            validate_antigravity_business_refresh(account_key)
 
         quota_recovery = allow_quota_disabled and acc.get("disabled_reason") == "quota"
         if observation is not None and (
@@ -1287,9 +1289,11 @@ def _refresh_sync_locked(account_key: str, force: bool, *, expected_state_key: s
 async def ensure_channel_token(channel) -> str:
     """Do not let an already selected retired Channel refresh its replacement."""
     expected = getattr(channel, "state_key", None)
-    if expected is None:
-        return await ensure_valid_token(channel.account_key)
-    token = await ensure_valid_token(channel.account_key, expected_state_key=expected)
+    business = getattr(channel, "provider", "") == "antigravity"
+    with (antigravity_business_refresh(channel.account_key) if business else nullcontext()):
+        if expected is None:
+            return await ensure_valid_token(channel.account_key)
+        token = await ensure_valid_token(channel.account_key, expected_state_key=expected)
     with account_generation_guard(expected) as current:
         if not current:
             raise ValueError("OAuth account generation was deleted")
@@ -1661,6 +1665,7 @@ async def fetch_usage(account_key: str, *, fresh: bool = False) -> dict:
         return await _fetch_openai_usage(account_key)
     ag_target = None
     if provider == "antigravity":
+        validate_antigravity_automatic_request(account_key)
         from .oauth import antigravity_summary_cache as ag_summary
         before_token = get_account(account_key)
         if before_token:
@@ -1669,6 +1674,8 @@ async def fetch_usage(account_key: str, *, fresh: bool = False) -> dict:
             ag_started = time.time_ns()
     try:
         access_token = await ensure_valid_token(account_key)
+    except _AutomaticAccountUnavailable:
+        raise
     except Exception as exc:
         if ag_target:
             ag_summary.record_failure(ag_target, ag_started, ag_summary.safe_error(antigravity_provider._safe_quota_error(exc)),
@@ -1698,6 +1705,7 @@ async def fetch_usage(account_key: str, *, fresh: bool = False) -> dict:
         return await cursor_provider.fetch_usage(access_token, account_key=account_key)
 
     if provider == "antigravity":
+        validate_antigravity_automatic_request(account_key)
         generation = _quota_observation_generation(account)
         target = ag_summary.QuotaTarget.from_account(account)
         started = time.time_ns()
@@ -1706,12 +1714,19 @@ async def fetch_usage(account_key: str, *, fresh: bool = False) -> dict:
                 access_token, account_key=account_key,
                 **_compatible_kwargs(antigravity_provider.fetch_usage, **target.wire_route()),
             )
+        except _AutomaticAccountUnavailable:
+            raise
         except Exception as exc:
             ag_summary.record_failure(target, started, ag_summary.safe_error(antigravity_provider._safe_quota_error(exc)),
                                       generation=generation)
             raise
         usage.setdefault("antigravity", {})["quota_observation_generation"] = generation
-        return ag_summary.attach_observation(usage, target, started)
+        ag_summary.attach_observation(usage, target, started)
+        if (usage.get("_ag_query") or {}).get("error") == "validationRequired":
+            # Keep the safe status even if the automatic worker stops at its
+            # post-I/O freeze check. An error is not fresh Credits evidence.
+            ag_summary.record_failure(target, started, "validationRequired", generation=generation)
+        return usage
 
     # OpenAI 路径：主动 quota 走 ChatGPT 私有 wham/usage。业务响应头里的
     # x-codex-* 仍由 failover/images/ws 实时采样，不在这里发最小 Codex 请求。
@@ -1910,12 +1925,75 @@ def _quota_refresh_lock(account_key: str) -> asyncio.Lock:
 _ANTIGRAVITY_MIN_QUOTA_POLL_SECONDS = 300.0
 
 
-def _antigravity_validation_blocked(account_key: str) -> bool:
+def _automatic_quota_block_reason(account_key: str, account: dict | None) -> str | None:
+    if not account:
+        return "deleted_generation"
+    reason = account.get("disabled_reason")
+    if reason not in (None, "quota") or (not account.get("enabled", True) and reason != "quota"):
+        return reason or "disabled"
+    if provider_of(account) == "antigravity":
+        from . import cooldown
+        from .antigravity.quota import is_account_validation_blocked
+        if is_account_validation_blocked(account_key):
+            return "validation_required"
+        if cooldown.is_blocked(f"oauth:{account_key}", cooldown.ACCOUNT_SCOPE):
+            return "account_blocked"
+    return None
+
+
+class _AutomaticAccountUnavailable(Exception):
+    pass
+
+
+_automatic_antigravity_target = ContextVar("automatic_antigravity_target", default=None)
+_business_antigravity_refresh = ContextVar("business_antigravity_refresh", default=None)
+
+
+@contextmanager
+def antigravity_business_refresh(account_key: str):
+    """A request's token rotation (including 401 recovery) is not a manual probe."""
+    token = _business_antigravity_refresh.set(account_key)
     try:
-        from .antigravity import quota as ag_quota
-        return ag_quota.is_account_validation_blocked(account_key)
-    except Exception:
-        return False
+        validate_antigravity_business_refresh(account_key)
+        yield
+    finally:
+        _business_antigravity_refresh.reset(token)
+
+
+def validate_antigravity_business_refresh(account_key: str) -> None:
+    bound = _business_antigravity_refresh.get()
+    if not bound or not account_key:
+        return
+    from . import channel_state
+    if channel_state.resolve(f"oauth:{bound}") == channel_state.resolve(f"oauth:{account_key}"):
+        from .antigravity.quota import guard_account_validation
+        guard_account_validation(account_key)
+
+
+@contextmanager
+def _automatic_antigravity_work(account: dict):
+    """Bind background/access work without restricting explicit management reads."""
+    if provider_of(account) != "antigravity":
+        yield
+        return
+    token = _automatic_antigravity_target.set(account_state_key(account))
+    try:
+        yield
+    finally:
+        _automatic_antigravity_target.reset(token)
+
+
+def validate_antigravity_automatic_request(account_key: str) -> None:
+    """Recheck an automatic operation after waiting, just before provider I/O."""
+    expected = _automatic_antigravity_target.get()
+    if expected is None:
+        return
+    with account_generation_guard(expected) as current:
+        account = get_account(account_key) if current else None
+        if not account or account_state_key(account) != expected:
+            raise _AutomaticAccountUnavailable("deleted_generation")
+        if reason := _automatic_quota_block_reason(account_key, account):
+            raise _AutomaticAccountUnavailable(reason)
 
 
 def _access_refresh_throttle_seconds() -> int:
@@ -1946,61 +2024,55 @@ async def ensure_quota_fresh(account_key: str, *, timeout_s: float = 5.0) -> boo
     except Exception as exc:
         safe_diagnostics.report(exc, operation="ensure_quota_fresh")
         return False
-    if _should_skip_access_refresh():
+    account = get_account(account_key)
+    if _should_skip_access_refresh() or _automatic_quota_block_reason(account_key, account):
         return False
-    if provider_of(account_key) == "antigravity" and _antigravity_validation_blocked(account_key):
+    # Never trigger background/access quota reads for Antigravity; only paused
+    # recovery checks and explicit manual refreshes query Google's quota endpoints.
+    if provider_of(account) == "antigravity":
         return False
-
+    expected = account_state_key(account)
     throttle_s = _access_refresh_throttle_seconds()
-    if provider_of(account_key) == "antigravity":
-        throttle_s = max(throttle_s, int(_ANTIGRAVITY_MIN_QUOTA_POLL_SECONDS))
-    row = state_db.quota_load(account_key)
-    if row:
-        fetched_at_ms = int(row.get("fetched_at") or 0)
-        if fetched_at_ms > 0:
-            age_s = (state_db.now_ms() - fetched_at_ms) / 1000.0
-            if age_s < throttle_s:
-                return False
+    if provider_of(account) == "antigravity":
+        throttle_s = max(throttle_s, _ANTIGRAVITY_MIN_QUOTA_POLL_SECONDS)
 
-    lock = _quota_refresh_lock(account_key)
-    async with lock:
-        row = state_db.quota_load(account_key)
-        if row:
-            fetched_at_ms = int(row.get("fetched_at") or 0)
-            if fetched_at_ms > 0:
-                age_s = (state_db.now_ms() - fetched_at_ms) / 1000.0
-                if age_s < throttle_s:
-                    return False
-        expected_state_key = account_state_key(get_account(account_key) or {})
+    def cache_is_fresh():
+        row = state_db.quota_load(account_key) or {}
+        fetched_at_ms = int(row.get("fetched_at") or 0)
+        return fetched_at_ms > 0 and (state_db.now_ms() - fetched_at_ms) / 1000.0 < throttle_s
+
+    if cache_is_fresh():
+        return False
+    async with _quota_refresh_lock(account_key):
+        if _should_skip_access_refresh() or cache_is_fresh():
+            return False
+        # The common admission check below takes place after this wait and
+        # verifies the original generation and current freeze state.
+        async def fetch_and_save():
+            usage = await fetch_usage_snapshot(account_key, usage_timeout_s=timeout_s, detail_timeout_s=timeout_s)
+            usage = preserve_antigravity_cached_summary(account_key, usage)
+            with account_generation_guard(expected) as current:
+                reason = _automatic_quota_block_reason(account_key, get_account(account_key) if current else None)
+                if reason:
+                    raise _AutomaticAccountUnavailable(reason)
+                state_db.quota_save(account_key, flatten_usage(usage), email=account_key_to_email(account_key))
+                # Keep UI-triggered quota evaluation; a cache read alone cannot recover.
+                try:
+                    evaluate_and_toggle_by_usage(account_key, usage, expected_state_key=expected)
+                except Exception as exc:
+                    safe_diagnostics.report(exc, operation="ensure_quota_fresh")
+            return usage, {"action": "refreshed"}
+
         try:
-            usage = await fetch_usage_snapshot(
-                account_key, usage_timeout_s=timeout_s, detail_timeout_s=timeout_s,
+            _, result = await _run_automatic_quota_check(
+                account_key, account, fetch_and_save, minimum=throttle_s, opportunistic=True,
             )
+            return result["action"] == "refreshed"
         except asyncio.TimeoutError:
             print(f"[oauth] ensure_quota_fresh timeout ({timeout_s}s): {account_key}")
-            return False
         except Exception as exc:
             safe_diagnostics.report(exc, operation="ensure_quota_fresh")
-            return False
-        try:
-            usage = preserve_antigravity_cached_summary(account_key, usage)
-            with account_generation_guard(expected_state_key) as current:
-                if not current:
-                    return False
-                state_db.quota_save(account_key, flatten_usage(usage),
-                                    email=account_key_to_email(account_key))
-        except Exception as exc:
-            safe_diagnostics.report(exc, operation="ensure_quota_fresh")
-            return False
-        # 访问路径刷新到新鲜用量后，也要按 quotaMonitor.disableThresholdPercent
-        # 立即收敛状态；否则 UI 会显示已超当前配置阈值但账户仍保持 enabled，
-        # 直到后台轮询下一轮才禁用。
-        try:
-            evaluate_and_toggle_by_usage(account_key, usage, expected_state_key=expected_state_key)
-        except Exception as exc:
-            safe_diagnostics.report(exc, operation="ensure_quota_fresh")
-    return True
-
+        return False
 
 async def ensure_quota_fresh_many(account_keys: list[str], *,
                                   timeout_s: float = 5.0) -> dict[str, bool]:
@@ -3396,6 +3468,12 @@ def _evaluate_antigravity_credits(
         if (observed["scope"] != QuotaTarget.from_account(acc).scope
                 or cached.get("started_ns", 0) > observed["started_ns"]):
             return {**base, "action": "quota_observation_conflict"}
+    from .antigravity import quota as ag_quota
+    quota_error = block.get("quota_error")
+    if (ag_quota.is_account_validation_blocked(account_key)
+            or (observed or {}).get("error") == "validationRequired"
+            or (isinstance(quota_error, dict) and quota_error.get("kind") == "validation_required")):
+        return {**base, "action": "skipped:validation_required"}
     observed_generation = block.get("quota_observation_generation")
     if "quota_observation_generation" in block and (
         type(observed_generation) is not int or observed_generation != expected_quota_generation
@@ -3424,7 +3502,6 @@ def _evaluate_antigravity_credits(
     if not fresh:
         return {**base, "action": "quota_stale_keep_disabled" if reason == "quota" else "kept_enabled"}
     if antigravity_credits_usable(account_key, usage):
-        from .antigravity import quota as ag_quota
         ag_quota.clear_quota_pauses_for_credits(account_key)
     if reason != "quota":
         return {**base, "action": "kept_enabled"}
@@ -5405,12 +5482,12 @@ def set_enabled(account_key: str, enabled: bool, reason: str | None = None,
 
 
 def set_disabled_by_quota(account_key: str, resets_at: str | None, *,
-                          observation: dict | None = None) -> dict:
+                          observation: dict | None = None, renew_reset: bool = False) -> dict:
     """Persist a quota disable and advance its observation generation.
 
     Repeated percentage observations retain the original disabled_until. Explicit
-    refusal observations update it from the merged server deadline. Both advance
-    the generation, so concurrent recovery CAS cannot erase new quota evidence.
+    refusal observations use the merged server deadline; WorkBuddy can supply a
+    fresh, reliable new cycle with renew_reset. All advance the generation.
     """
     canonical = _resolve_existing_account_key(account_key)
     has_prov = ":" in account_key
@@ -5476,6 +5553,9 @@ def set_disabled_by_quota(account_key: str, resets_at: str | None, *,
                 decision["disabled_until"] = resets_at
             else:
                 decision["state"] = "already_quota_disabled"
+                if renew_reset and resets_at is not None:
+                    acc["disabled_until"] = resets_at
+                    decision["disabled_until"] = resets_at
                 if isinstance(observation, dict) and isinstance(observation.get("limit_error"), dict):
                     latest_error = (acc.get(_QUOTA_OBSERVATION_FIELD) or {}).get("limit_error") or {}
                     latest_reset = _ms_timestamp(latest_error.get("reset_ms"))
@@ -6078,7 +6158,7 @@ def set_account_disabled_models(
     return set(saved)
 
 
-_model_discovery_flights: dict[str, concurrent.futures.Future] = {}
+_model_discovery_flights: dict[tuple[str, bool], concurrent.futures.Future] = {}
 _model_discovery_tasks_guard = threading.Lock()
 # The gate is shared by scheduler, manual refreshes and foreground account-add
 # workers, so the limit is truly process-wide rather than per event loop.
@@ -6176,9 +6256,13 @@ async def _discover_account_models_once(
         return {"action": "stale", "account_key": canonical}
     initial_generation = _discovery_generation(initial)
     try:
+        validate_antigravity_automatic_request(canonical)
         if provider_of(initial) != "zhipu" or not mock_mode_enabled():
             await ensure_valid_token(canonical, **_compatible_kwargs(
                 ensure_valid_token, expected_state_key=expected_state_key))
+        validate_antigravity_automatic_request(canonical)
+    except _AutomaticAccountUnavailable as exc:
+        return {"action": f"skipped:{exc}", "account_key": canonical}
     except asyncio.TimeoutError:
         with account_generation_guard(expected_state_key) as current:
             if not current:
@@ -6229,6 +6313,7 @@ async def _discover_account_models_once(
             with account_generation_guard(expected_state_key) as current:
                 if not current:
                     return None
+            validate_antigravity_automatic_request(canonical)
             snapshot = copy.deepcopy(account)
             kwargs = _compatible_kwargs(
                 oauth_model_discovery.discover,
@@ -6238,14 +6323,17 @@ async def _discover_account_models_once(
 
         result = await loop.run_in_executor(
             _model_discovery_network_executor,
-            discover_with_context,
+            copy_context().run, discover_with_context,
         )
         with account_generation_guard(expected_state_key) as current:
             if not current or result is None:
                 return {"action": "stale", "account_key": canonical}
+            validate_antigravity_automatic_request(canonical)
         if time.monotonic() >= deadline:
             _persist_model_discovery_failure(canonical, generation, "timeout")
             return {"action": "timeout", "account_key": canonical}
+    except _AutomaticAccountUnavailable as exc:
+        return {"action": f"skipped:{exc}", "account_key": canonical}
     except (asyncio.TimeoutError, TimeoutError):
         with account_generation_guard(expected_state_key) as current:
             if not current:
@@ -6256,6 +6344,13 @@ async def _discover_account_models_once(
         with account_generation_guard(expected_state_key) as current:
             if not current:
                 return {"action": "stale", "account_key": canonical}
+        # Discovery may have just persisted a validation challenge before
+        # raising the original upstream status. Do not schedule that failure
+        # for retry as if this were a transient catalog error.
+        try:
+            validate_antigravity_automatic_request(canonical)
+        except _AutomaticAccountUnavailable as blocked:
+            return {"action": f"skipped:{blocked}", "account_key": canonical}
         error = _safe_discovery_error(exc)
         _persist_model_discovery_failure(canonical, generation, error)
         return {"action": "error", "account_key": canonical, "error": error}
@@ -6462,13 +6557,16 @@ async def refresh_account_models(
         canonical = _resolve_existing_account_key_or_raise(account_key)
         before = copy.deepcopy(get_account(canonical))
         expected_state_key = account_state_key(before)
+    # A guarded background request and an explicit diagnostic read must
+    # never inherit one another's eligibility or wire dispatch policy.
+    flight_key = (canonical, _automatic_antigravity_target.get() is not None)
     owner = False
     with _model_discovery_tasks_guard:
-        flight = _model_discovery_flights.get(canonical)
+        flight = _model_discovery_flights.get(flight_key)
         if flight is None or flight.done() or getattr(flight, "oauth_state_key", None) != expected_state_key:
             flight = concurrent.futures.Future()
             flight.oauth_state_key = expected_state_key
-            _model_discovery_flights[canonical] = flight
+            _model_discovery_flights[flight_key] = flight
             owner = True
     if not owner:
         waiter = asyncio.wrap_future(flight)
@@ -6506,8 +6604,8 @@ async def refresh_account_models(
         raise
     finally:
         with _model_discovery_tasks_guard:
-            if _model_discovery_flights.get(canonical) is flight:
-                _model_discovery_flights.pop(canonical, None)
+            if _model_discovery_flights.get(flight_key) is flight:
+                _model_discovery_flights.pop(flight_key, None)
 
 
 _codex_catalog_observation_lock = threading.Lock()
@@ -6922,10 +7020,14 @@ async def oauth_model_sync_once(
     async def run(key: str, snapshot: dict) -> dict:
         async with semaphore:
             try:
-                result = await refresh_account_models(
-                    key, timeout_s=OAUTH_MODEL_SYNC_REQUEST_TIMEOUT_SECONDS,
-                    expected_state_key=account_state_key(snapshot),
-                )
+                with (_automatic_antigravity_work(snapshot) if trigger == "background" else nullcontext()):
+                    validate_antigravity_automatic_request(key)
+                    result = await refresh_account_models(
+                        key, timeout_s=OAUTH_MODEL_SYNC_REQUEST_TIMEOUT_SECONDS,
+                        expected_state_key=account_state_key(snapshot),
+                    )
+            except _AutomaticAccountUnavailable as exc:
+                return {"action": f"skipped:{exc}", "account_key": key}
             except Exception as exc:
                 result = {"action": "error", "account_key": key, "error": safe_diagnostics.summary(exc, operation="oauth_management", stage="run")}
         if (
@@ -7392,8 +7494,8 @@ async def proactive_refresh_once(refresh_threshold_seconds: int = 600) -> dict:
         if not acc.get("enabled", True):
             out[email] = "skipped:disabled"
             continue
-        if acc.get("disabled_reason") in ("user", "auth_error"):
-            out[email] = f"skipped:{acc['disabled_reason']}"
+        if reason := _automatic_quota_block_reason(ak, acc):
+            out[email] = f"skipped:{reason}"
             continue
 
         if provider_of(acc) == "openai":
@@ -7429,31 +7531,26 @@ async def proactive_refresh_once(refresh_threshold_seconds: int = 600) -> dict:
         expected_state_key = account_state_key(acc)
         notification_observation = reporting.observation(ak)
         try:
-            if provider == "workbuddy" and expired is None:
-                await asyncio.to_thread(_refresh_sync_locked, ak, False,
-                                        expected_state_key=expected_state_key, observation=refresh_observation(acc))
-            else:
-                await force_refresh(ak, expected_state_key=expected_state_key,
-                                    observation=refresh_observation(acc))
+            with _automatic_antigravity_work(acc):
+                if provider == "workbuddy" and expired is None:
+                    await asyncio.to_thread(_refresh_sync_locked, ak, False,
+                                            expected_state_key=expected_state_key, observation=refresh_observation(acc))
+                else:
+                    await force_refresh(ak, expected_state_key=expected_state_key,
+                                        observation=refresh_observation(acc))
             out[email] = "refreshed"
-            usage_flat: dict | None = None
-            usage: dict | None = None
-            try:
-                usage = await fetch_usage_snapshot(ak)
-                usage_flat = flatten_usage(usage)
-                # 统一用 quota_save 写入；OpenAI 主动拉取来自 wham/usage，
-                # 不覆盖响应头实时采样保存在 codex_* 列里的细节。
-                with account_generation_guard(expected_state_key) as current:
-                    if not current:
-                        out[email] = "skipped:deleted_generation"
-                        continue
-                    usage = preserve_antigravity_cached_summary(ak, usage)
-                    usage_flat = flatten_usage(usage)
-                    state_db.quota_save(ak, usage_flat, email=email)
-            except Exception as exc:
-                safe_diagnostics.report(exc, operation="proactive_refresh_once")
+            if provider != "antigravity":
+                try:
+                    await _run_automatic_quota_check(
+                        ak, acc, lambda: _cache_automatic_quota_usage(ak, email, expected_state_key),
+                        minimum=_access_refresh_throttle_seconds(), opportunistic=True,
+                    )
+                except Exception as exc:
+                    safe_diagnostics.report(exc, operation="proactive_refresh_once")
 
             reporting.refreshed(ak, observation=notification_observation)
+        except _AutomaticAccountUnavailable as exc:
+            out[email] = f"skipped:{exc}"
         except Exception as exc:
             from . import oauth_refresh_failure
             err, effect = oauth_refresh_failure.apply(ak, exc, expected_state_key=expected_state_key, provider=provider)
@@ -7494,6 +7591,7 @@ async def _monitor_quota_usage(ak: str, acc: dict, *, threshold: float,
         with account_generation_guard(expected) as current:
             if not current:
                 return {}, {"action": "skipped:deleted_generation", "utils": []}
+            validate_antigravity_automatic_request(ak)
             if guarded:
                 try:
                     validate_usage_commit(ak)
@@ -7534,8 +7632,6 @@ async def quota_monitor_once(*, scheduled: bool = False) -> dict:
       - "resumed"
       - "fetch_failed:<reason>"
     """
-    from .oauth import quota_recovery
-
     cfg = config.get()
     monitor_cfg = cfg.get("quotaMonitor") or {}
     threshold = float(monitor_cfg.get("disableThresholdPercent", 95))
@@ -7546,45 +7642,35 @@ async def quota_monitor_once(*, scheduled: bool = False) -> dict:
         if not email:
             continue
         ak = _account_key(acc)
-        provider = provider_of(acc)
-        if acc.get("disabled_reason") in ("user", "auth_error"):
-            out[email] = f"skipped:{acc['disabled_reason']}"
-            continue
-        if provider == "antigravity" and _antigravity_validation_blocked(ak):
-            out[email] = "skipped:validation_required"
+        if reason := _automatic_quota_block_reason(ak, acc):
+            out[email] = f"skipped:{reason}"
             continue
 
-        expected_state_key = account_state_key(acc)
-        paused = (provider in quota_recovery.PROVIDERS
-                  and quota_recovery.needs_recheck(acc, ak, quota_recovery.quota_entries(ak, provider)))
-        if scheduled and provider == "antigravity" and not paused:
-            if not _due_quota_attempt(expected_state_key, time.monotonic(), _ANTIGRAVITY_MIN_QUOTA_POLL_SECONDS):
-                out[email] = "throttled"
+        state_key = account_state_key(acc)
+        account_paused, model_paused = _quota_pause_scope(ak, acc)
+        paused = account_paused or model_paused
+        if scheduled:
+            quota_reset_timer.observe_pause(state_key, active=paused, account_paused=account_paused, monitoring=True)
+            if provider_of(acc) == "antigravity" and not paused:
+                out[email] = "skipped:antigravity_healthy"
                 continue
-        if scheduled and paused:
             if _quota_reset_check_target(acc, ak, state_db.quota_load(ak), threshold=threshold,
                                          now_s=time.time()) is not None:
-                out[email] = "reset_timer"  # refresh_due_quota_windows_once backs off after a reset.
-                continue
-            if not _due_quota_attempt(expected_state_key, time.monotonic(), _paused_recheck_interval(monitor_cfg)):
-                out[email] = "throttled"
+                out[email] = "reset_timer"
                 continue
         notification_observation = reporting.observation(ak)
-        if provider == "zhipu" and acc.get("credential_mode") == "oauth":
-            # Cards and automatic grants share the existing monitor. Neither
-            # failure may block quota recovery; consumption is never automatic.
-            try:
-                from .oauth.zhipu import actions as zhipu_actions
-                cards = await asyncio.to_thread(zhipu_runtime.fetch_reset_status, copy.deepcopy(acc), ak)
-                latest = copy.deepcopy(get_account(ak))
-                if latest and zhipu_runtime.c.fingerprint(latest) == zhipu_runtime.c.fingerprint(acc):
-                    await asyncio.to_thread(zhipu_actions.auto_claim, ak, latest, cards)
-            except Exception as exc:
-                safe_diagnostics.report(exc, operation="quota_monitor_once")
+
+        async def probe():
+            return await _probe_quota(ak, acc, threshold=threshold, fresh_claude=paused,
+                                      model_paused=model_paused, zhipu_cards=True)
+
         try:
-            if provider == "antigravity" and paused:
-                await refresh_account_models(ak, expected_state_key=expected_state_key)
-            usage, result = await _monitor_quota_usage(ak, acc, threshold=threshold, fresh_claude=paused)
+            if scheduled:
+                usage, result = await _run_automatic_quota_check(
+                    ak, acc, probe, minimum=_paused_recheck_interval(monitor_cfg) if paused else 0,
+                )
+            else:
+                usage, result = await probe()
         except Exception as exc:
             from .oauth import claude_usage_queries
             if not isinstance(exc, claude_usage_queries.CoolingDown):
@@ -7613,6 +7699,18 @@ async def quota_monitor_once(*, scheduled: bool = False) -> dict:
     return out
 
 
+async def _cache_automatic_quota_usage(ak: str, email: str, expected: str, *, timeout_s: float | None = None):
+    kwargs = {} if timeout_s is None else {"usage_timeout_s": timeout_s, "detail_timeout_s": timeout_s}
+    usage = await fetch_usage_snapshot(ak, **kwargs)
+    with account_generation_guard(expected) as current:
+        reason = _automatic_quota_block_reason(ak, get_account(ak) if current else None)
+        if reason:
+            raise _AutomaticAccountUnavailable(reason)
+        usage = preserve_antigravity_cached_summary(ak, usage)
+        state_db.quota_save(ak, flatten_usage(usage), email=email)
+    return usage, {"action": "refreshed"}
+
+
 async def preload_openai_reset_credit_details_once() -> dict[str, str]:
     """Warm OpenAI usage/card caches once without delaying app readiness.
 
@@ -7635,15 +7733,11 @@ async def preload_openai_reset_credit_details_once() -> dict[str, str]:
             continue
         expected_state_key = account_state_key(acc)
         try:
-            usage = await fetch_usage_snapshot(
-                ak, usage_timeout_s=5.0, detail_timeout_s=5.0,
+            _, result = await _run_automatic_quota_check(
+                ak, acc, lambda: _cache_automatic_quota_usage(ak, email, expected_state_key, timeout_s=5.0),
+                record_poll=False,  # Data-only startup warmup, not a routing recovery check.
             )
-            with account_generation_guard(expected_state_key) as current:
-                if not current:
-                    out[ak] = "skipped:deleted_generation"
-                    continue
-                state_db.quota_save(ak, flatten_usage(usage), email=email)
-            out[ak] = "refreshed"
+            out[ak] = result["action"]
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -7698,34 +7792,137 @@ def _paused_recheck_interval(monitor_cfg: dict, min_retry_interval_s: float = 60
     return max(_EARLY_RECHECK_MIN_SECONDS, configured, min_retry_interval_s)
 
 
-def _quota_reset_check_target(account: dict, account_key: str, row: dict | None, *,
-                              threshold: float, now_s: float, windows: bool = True) -> float | None:
-    """Reset time whose check is due now; such checks belong to the reset timer."""
-    from .oauth import quota_reset_timer
+def _quota_pause_scope(account_key: str, account: dict) -> tuple[bool, bool]:
+    from .oauth import quota_recovery
+    account_paused = not account.get("enabled", True) and account.get("disabled_reason") == "quota"
+    return account_paused, quota_recovery.needs_model_recheck(account, account_key)
 
+
+def _quota_reset_check_target(account: dict, account_key: str, row: dict | None, *,
+                              threshold: float, now_s: float, windows: bool = True,
+                              followup: bool = True) -> float | None:
+    """Return the reset handled by the due scan, including a retained next cycle."""
     target = quota_reset_timer.resume_at(account, row, threshold)
+    if followup and account.get("disabled_reason") == "quota":
+        known_next = quota_reset_timer.followup_reset(account_state_key(account), account.get("disabled_until"))
+        if known_next is not None:
+            return known_next
     if target is not None and target <= now_s:
         return target
     return due_quota_window_reset_at(account_key, row, now_s=now_s) if windows else None
 
 
-_IDLE_QUOTA_RECHECK_SECONDS = 1800.0
+async def _run_automatic_quota_check(ak: str, account: dict, probe, *, minimum: float = 0,
+                                     reset_at: float | None = None, idle: bool = False,
+                                     now_s: float | None = None, threshold: float = 95.0,
+                                     opportunistic: bool = False, record_poll: bool = True) -> tuple[dict, dict]:
+    """Shared per-generation admission, freeze guard, and completion accounting."""
+    from .oauth import claude_usage_queries
+
+    def clock():
+        return (now_s, now_s) if now_s is not None else (time.time(), time.monotonic())
+
+    def skip(action):
+        return {}, {"action": action, "utils": []}
+
+    expected = account_state_key(account)
+    with account_generation_guard(expected) as current:
+        live = get_account(ak) if current else None
+        if reason := _automatic_quota_block_reason(ak, live):
+            return skip(f"skipped:{reason}")
+        if opportunistic and any(_quota_pause_scope(ak, live)):
+            return skip("throttled")  # Only the recovery schedule probes a paused account.
+        if provider_of(live) == "antigravity":
+            minimum = max(minimum, _ANTIGRAVITY_MIN_QUOTA_POLL_SECONDS)
+        wall_now, monotonic_now = clock()
+        if not quota_reset_timer.claim(expected, _DUE_QUOTA_REFRESH_AT, monotonic_now,
+                                       minimum=minimum, reset_at=reset_at, idle=idle,
+                                       wall_now=wall_now, record_poll=record_poll):
+            return skip("throttled")
+
+    retry, retry_after, next_reset, account_deadline, cancelled = False, 0.0, None, None, False
+    try:
+        previous_row = (state_db.quota_load(ak) or {}) if reset_at is not None else None
+        with _automatic_antigravity_work(account):
+            validate_antigravity_automatic_request(ak)
+            usage, result = await probe()
+        action = result["action"]
+        if action.startswith("skipped:"):
+            cancelled = True
+        elif result.get("catalog_failed") or action in {"error", "timeout", "empty"}:
+            retry = True
+        elif reset_at is not None and action != "resumed":
+            wall_now, _ = clock()
+            live = get_account(ak) or {}
+            row = state_db.quota_load(ak)
+            if live.get("disabled_reason") == "quota":
+                account_deadline = live.get("disabled_until")
+                updated = _parse_iso(account_deadline) if account_deadline != account.get("disabled_until") else None
+                windows = (quota_reset_timer.latest_reset(row, threshold, after=wall_now, changed_since=previous_row)
+                           if provider_of(live) != "antigravity" else None)
+                next_reset = max((at for at in (updated.timestamp() if updated else None, windows)
+                                  if at is not None and at > wall_now), default=None)
+                if (next_reset is None and provider_of(live) != "antigravity"
+                        and quota_reset_timer.latest_reset(row, threshold) == reset_at):
+                    # The provider still reports the expired window as exhausted.
+                    # A new fetched_at is not itself proof that this window reset.
+                    next_reset, retry = reset_at, True
+            if next_reset is None:
+                retry = _quota_reset_check_target(live, ak, row, threshold=threshold,
+                                                  now_s=wall_now, followup=False) is not None
+        return usage, result
+    except _AutomaticAccountUnavailable as exc:
+        cancelled = True
+        return skip(f"skipped:{exc}")
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
+    except Exception as exc:
+        retry = True
+        if isinstance(exc, claude_usage_queries.CoolingDown):
+            retry_after = max(0.0, exc.until - clock()[0])
+        raise
+    finally:
+        quota_reset_timer.complete(expected, clock()[1], retry=retry, retry_after=retry_after,
+                                   next_reset=next_reset, account_deadline=account_deadline, cancelled=cancelled)
 
 
-def _idle_quota_recheck_due(state_key: str, now: float) -> bool:
-    """With the monitor off, a quota pause is rechecked every 30 minutes for early provider resets."""
-    if state_key not in _DUE_QUOTA_REFRESH_AT:
-        _DUE_QUOTA_REFRESH_AT[state_key] = now  # A fresh pause waits a full interval first.
-        return False
-    return _due_quota_attempt(state_key, now, _IDLE_QUOTA_RECHECK_SECONDS)
+async def _probe_quota(ak: str, acc: dict, *, threshold: float, fresh_claude: bool,
+                       model_paused: bool, read_usage: bool = True, zhipu_cards: bool = False) -> tuple[dict, dict]:
+    provider = provider_of(acc)
+    expected = account_state_key(acc)
+    if zhipu_cards and provider == "zhipu" and acc.get("credential_mode") == "oauth":
+        # Card failures never block quota recovery; consumption is not automatic.
+        try:
+            from .oauth.zhipu import actions as zhipu_actions
+            cards = await asyncio.to_thread(zhipu_runtime.fetch_reset_status, copy.deepcopy(acc), ak)
+            latest = copy.deepcopy(get_account(ak))
+            if latest and zhipu_runtime.c.fingerprint(latest) == zhipu_runtime.c.fingerprint(acc):
+                await asyncio.to_thread(zhipu_actions.auto_claim, ak, latest, cards)
+        except Exception as exc:
+            safe_diagnostics.report(exc, operation="quota_monitor_once")
 
+    # Check account usage even when an AG model is paused. Apply the catalog
+    # after account recovery so the existing model evidence policy can run on it.
+    usage, result, usage_error = {}, None, None
+    if read_usage:
+        try:
+            usage, result = await _monitor_quota_usage(ak, acc, threshold=threshold, fresh_claude=fresh_claude)
+        except _AutomaticAccountUnavailable:
+            raise
+        except Exception as exc:
+            usage_error = exc
 
-def _due_quota_attempt(state_key: str, now: float, interval: float) -> bool:
-    # The generation key keeps a replacement account from inheriting throttles.
-    if now - _DUE_QUOTA_REFRESH_AT.get(state_key, float("-inf")) < interval:
-        return False
-    _DUE_QUOTA_REFRESH_AT[state_key] = now
-    return True
+    if provider == "antigravity" and model_paused and not (result or {}).get("action", "").startswith("skipped:"):
+        validate_antigravity_automatic_request(ak)
+        catalog = await refresh_account_models(ak, expected_state_key=expected)
+        if result is None:
+            result = {"action": catalog["action"], "utils": []}
+        elif catalog["action"] in {"error", "timeout", "empty"}:
+            result = {**result, "catalog_failed": True}
+    if usage_error is not None:
+        raise usage_error
+    return usage, result
 
 
 def has_due_quota_window_reset(account_key: str, row: dict | None = None, *,
@@ -7802,81 +7999,61 @@ def due_quota_window_reset_at(account_key: str, row: dict | None = None, *,
 
 async def refresh_due_quota_windows_once(*, min_retry_interval_s: float = 60.0,
                                          now_s: float | None = None) -> dict[str, str]:
-    """Check quota pauses at their recorded reset, plus the monitor's early rechecks.
+    """Check recorded resets and due early probes through the shared quota gate."""
+    from .oauth import claude_usage_queries
 
-    Pause resets are checked whether or not the quota monitor is enabled; only
-    the monitor adds pre-reset rechecks and refreshes of stale cached windows.
-    """
-    from .oauth import claude_usage_queries, quota_recovery, quota_reset_timer
-
-    cfg = config.get()
-    monitor_cfg = cfg.get("quotaMonitor") or {}
+    monitor_cfg = config.get().get("quotaMonitor") or {}
     monitoring = bool(monitor_cfg.get("enabled", True))
     threshold = float(monitor_cfg.get("disableThresholdPercent", 95))
-    now_ts = float(now_s if now_s is not None else time.time())
-    retry_clock = now_ts if now_s is not None else time.monotonic()
     out: dict[str, str] = {}
-    timed: set[str] = set()
     for acc in list_accounts()[:]:
         email = acc.get("email") or (account_key_to_email(_account_key(acc)) if provider_of(acc) in {"workbuddy", "zhipu", "qoder"} else "")
         if not email:
             continue
         ak = _account_key(acc)
-        if acc.get("disabled_reason") in ("user", "auth_error"):
+        if reason := _automatic_quota_block_reason(ak, acc):
+            if reason == "validation_required":
+                out[email] = f"skipped:{reason}"
             continue
-        provider = provider_of(acc)
-        paused = (provider in quota_recovery.PROVIDERS
-                  and quota_recovery.needs_recheck(acc, ak, quota_recovery.quota_entries(ak, provider)))
-        row = state_db.quota_load(ak)
-        target = _quota_reset_check_target(acc, ak, row, threshold=threshold, now_s=now_ts,
-                                           windows=monitoring)
-        expected_state_key = account_state_key(acc)
-        quota_paused = paused or acc.get("disabled_reason") == "quota"
-        if target is None and not quota_paused and not monitoring:
-            _DUE_QUOTA_REFRESH_AT.pop(expected_state_key, None)
-        if target is None and not (paused if monitoring else quota_paused):
+        account_paused, model_paused = _quota_pause_scope(ak, acc)
+        paused = account_paused or model_paused
+        expected = account_state_key(acc)
+        quota_reset_timer.observe_pause(expected, active=paused, account_paused=account_paused, monitoring=monitoring)
+        if provider_of(acc) == "antigravity" and not paused:
             continue
-        if target is not None:
-            timed.add(expected_state_key)
-            if not quota_reset_timer.due(expected_state_key, target, now_ts):
-                out[email] = "throttled"
-                continue
-            # This query also counts as the early recheck, which then waits a full interval.
-            _DUE_QUOTA_REFRESH_AT[expected_state_key] = retry_clock
-        elif monitoring and not _due_quota_attempt(expected_state_key, retry_clock,
-                                                   _paused_recheck_interval(monitor_cfg, min_retry_interval_s)):
-            out[email] = "throttled"
-            continue
-        elif not monitoring and not _idle_quota_recheck_due(expected_state_key, retry_clock):
-            out[email] = "throttled"
+        target = _quota_reset_check_target(acc, ak, state_db.quota_load(ak), threshold=threshold,
+                                           now_s=now_s if now_s is not None else time.time(), windows=monitoring)
+        if target is None and not paused:
             continue
         notification_observation = reporting.observation(ak)
+
+        async def probe():
+            return await _probe_quota(
+                ak, acc, threshold=threshold, fresh_claude=True, model_paused=model_paused,
+                read_usage=account_paused or target is not None or provider_of(acc) != "antigravity",
+                zhipu_cards=monitoring,
+            )
+
         try:
-            if provider == "antigravity" and paused:
-                catalog = await refresh_account_models(ak, expected_state_key=expected_state_key)
-                if target is None:
-                    out[email] = catalog["action"]
-                    continue  # Group/credit data is not model recovery evidence.
-            usage, result = await _monitor_quota_usage(ak, acc, threshold=threshold, fresh_claude=True)
+            usage, result = await _run_automatic_quota_check(
+                ak, acc, probe, reset_at=target, idle=not monitoring and paused, now_s=now_s,
+                minimum=(min_retry_interval_s if target is not None and not paused else
+                         _paused_recheck_interval(monitor_cfg, min_retry_interval_s)
+                         if monitoring and target is None else 0),
+                threshold=threshold,
+            )
         except Exception as exc:
-            cooling = isinstance(exc, claude_usage_queries.CoolingDown)
-            if not cooling:
+            if not isinstance(exc, claude_usage_queries.CoolingDown):
                 safe_diagnostics.report(exc, operation="refresh_due_quota_windows_once")
-            if target is not None:
-                quota_reset_timer.attempted(expected_state_key, now_ts,
-                                            retry_at=exc.until if cooling else None)
             out[email] = f"fetch_failed:{exc}"
             continue
-        action = result["action"]
+        action = out[email] = result["action"]
         if action == "resumed":
             reporting.quota(ak, recovered=True, usage=usage, observation=notification_observation)
-        if target is not None and action == "resumed":
-            quota_reset_timer.finished(expected_state_key)
-        elif target is not None:
-            quota_reset_timer.attempted(expected_state_key, now_ts, next_reset=quota_reset_timer.latest_reset(
-                state_db.quota_load(ak), threshold, after=now_ts))
-        out[email] = action
-    quota_reset_timer.keep(timed)
+        elif action in ("disabled", "wham_limit_disabled"):
+            reporting.quota(ak, windows=result["hit_windows"], usage=usage, threshold=threshold,
+                            reset_at=result["disabled_until"], observation=notification_observation)
+    quota_reset_timer.keep({account_state_key(acc) for acc in list_accounts()}, _DUE_QUOTA_REFRESH_AT)
     return out
 
 
@@ -7892,8 +8069,8 @@ async def _run_due_quota_checks() -> None:
 async def quota_monitor_loop() -> None:
     """后台任务：启动时预热 OpenAI 卡片明细，之后按配置监控额度。
 
-    监控关闭时不轮询，但仍每 15 秒在本地检查一次：额度暂停到了记录的重置时间，
-    就查一次用量。
+    监控关闭时不轮询健康账号；每 15 秒在本地检查暂停，到了记录的重置时间
+    或 30 分钟提前探测时间才发请求。
     """
     try:
         startup = await preload_openai_reset_credit_details_once()

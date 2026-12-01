@@ -29,8 +29,8 @@ from src.proxy.connector import (
 from src.transports import ws_runtime
 
 
-class ScriptedSocksStream:
-    """Scripted byte stream; responses are deliberately returned one byte at a time."""
+class ScriptedSocksStream(httpcore.NetworkStream):
+    """Scripted byte stream with no physical socket; responses arrive one byte at a time."""
 
     def __init__(self, *, auth=False, auth_ok=True, method=0, method_reply=None,
                  reply=None, eof_stage=None, timeout_stage=None):

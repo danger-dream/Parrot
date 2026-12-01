@@ -57,7 +57,10 @@ def test_pkce_verifier_exchange_and_oauth_ua(monkeypatch):
         calls.append(kwargs)
         return httpx.Response(200, json={"access_token": "fake"}, request=httpx.Request("POST", url))
 
+    from src.transports import go_tls
+
     monkeypatch.setattr(ag.network, "post_sync", post)
+    monkeypatch.setattr(go_tls, "request_sync", lambda method, url, **kwargs: post(url, **kwargs))
     ag.exchange_code_sync("code", code_verifier="verifier")
     assert calls[0]["data"]["code_verifier"] == "verifier"
     assert calls[0]["headers"]["user-agent"] == "Go-http-client/1.1"
@@ -143,14 +146,17 @@ def test_quota_body_carries_only_known_project(monkeypatch):
         calls.append({"url": url, **kwargs})
         return httpx.Response(200, json={}, request=httpx.Request("POST", url))
 
+    from src.transports import go_tls
+
     monkeypatch.setattr(ag.network, "post_sync", post)
+    monkeypatch.setattr(go_tls, "request_sync", lambda method, url, **kwargs: post(url, **kwargs))
     ag.fetch_quota_summary_sync("token", project_id="project-a")
     ag.fetch_quota_summary_sync("token")
     assert [item["json"] for item in calls] == [{"project": "project-a"}, {}]
     assert all(item["url"] == f"{ag.daily_api_base_url()}/{ag.API_VERSION}:retrieveUserQuotaSummary" for item in calls)
 
 
-def test_control_plane_selects_go_only_for_explicit_profile(monkeypatch):
+def test_control_plane_selects_go_for_converged_profiles_and_fails_closed_on_unknown(monkeypatch):
     import sys
     from types import SimpleNamespace
     calls = []
@@ -160,17 +166,24 @@ def test_control_plane_selects_go_only_for_explicit_profile(monkeypatch):
     monkeypatch.setattr(ag.network, "post_sync", lambda url, **kwargs: calls.append(("old", "POST", kwargs)) or "old-result")
     for setting, expected in [
         ({"enabled": False, "profile": ag.DEFAULT_TLS_PROFILE}, "old-result"),
+        ({"enabled": False, "profile": "chrome131"}, "old-result"),
+        ({"enabled": True, "profile": ""}, "go-result"),
         ({"enabled": True, "profile": "chrome131"}, "go-result"),
+        ({"enabled": True, "profile": " chrome131 "}, "go-result"),
         ({"enabled": True, "profile": "antigravity-ls-2.22.0"}, "go-result"),
         ({"enabled": True, "profile": ag.DEFAULT_TLS_PROFILE}, "go-result"),
         ({"enabled": True, "profile": " " + ag.DEFAULT_TLS_PROFILE + "\t"}, "go-result"),
         ({"enabled": False, "profile": " " + ag.DEFAULT_TLS_PROFILE + " "}, "old-result"),
-        ({"enabled": True, "profile": " chrome131 "}, "go-result"),
-        ({"enabled": True, "profile": "operator-custom"}, "old-result"),
     ]:
         monkeypatch.setattr(ag, "_ag_cfg", lambda: {"tlsFingerprint": setting})
         assert ag.request_sync("POST", "https://example.invalid", json={}, proxy_purpose="oauth_antigravity", proxy_channel="oauth:account") == expected
         assert calls[-1][2]["proxy_channel"] == "oauth:account"
+
+    before = len(calls)
+    monkeypatch.setattr(ag, "_ag_cfg", lambda: {"tlsFingerprint": {"enabled": True, "profile": "operator-custom"}})
+    with pytest.raises(ValueError, match="unsupported TLS fingerprint profile"):
+        ag.request_sync("POST", "https://example.invalid", json={})
+    assert len(calls) == before
 
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
@@ -205,8 +218,10 @@ def test_padded_ls_profile_matches_generation_and_never_falls_back(monkeypatch, 
     ({"profile": ag.DEFAULT_TLS_PROFILE}, {"enabled": True, "profile": ag.DEFAULT_TLS_PROFILE}),
     ({"enabled": True}, {"enabled": True, "profile": ag.DEFAULT_TLS_PROFILE}),
     ({"enabled": False}, {"enabled": False, "profile": ag.DEFAULT_TLS_PROFILE}),
-    ({"enabled": True, "profile": "chrome131"}, {"enabled": True, "profile": "chrome131"}),
-    ({"enabled": True, "profile": "antigravity-ls-2.22.0"}, {"enabled": True, "profile": "antigravity-ls-2.22.0"}),
+    ({"enabled": True, "profile": "chrome131"}, {"enabled": True, "profile": ag.DEFAULT_TLS_PROFILE}),
+    ({"enabled": False, "profile": "chrome131"}, {"enabled": False, "profile": ag.DEFAULT_TLS_PROFILE}),
+    ({"enabled": True, "profile": " chrome131 "}, {"enabled": True, "profile": ag.DEFAULT_TLS_PROFILE}),
+    ({"enabled": True, "profile": "antigravity-ls-2.22.0"}, {"enabled": True, "profile": ag.DEFAULT_TLS_PROFILE}),
     ({"enabled": False, "profile": ag.DEFAULT_TLS_PROFILE}, {"enabled": False, "profile": ag.DEFAULT_TLS_PROFILE}),
     ({"enabled": True, "profile": " " + ag.DEFAULT_TLS_PROFILE + " "}, {"enabled": True, "profile": " " + ag.DEFAULT_TLS_PROFILE + " "}),
     ({"enabled": True, "profile": "operator-profile", "extra": "keep"}, {"enabled": True, "profile": "operator-profile", "extra": "keep"}),
@@ -237,7 +252,7 @@ def test_existing_disk_profile_migration_preserves_credentials_and_custom_settin
     assert path.read_bytes() == serialized
 
 
-def test_minimal_enabled_legacy_file_get_keeps_control_plane_on_old_backend(tmp_path, monkeypatch):
+def test_minimal_enabled_legacy_file_get_converges_control_plane_to_go(tmp_path, monkeypatch):
     import json
     import sys
     from types import SimpleNamespace
@@ -251,7 +266,7 @@ def test_minimal_enabled_legacy_file_get_keeps_control_plane_on_old_backend(tmp_
     monkeypatch.setattr(config, "_reload_callbacks", [])
     monkeypatch.setattr(config, "_rejected_rewrite_version", None)
     calls = []
-    monkeypatch.setattr(ag.network, "post_sync", lambda *a, **kw: pytest.fail("legacy enabled file must not fall back to ordinary httpx"))
+    monkeypatch.setattr(ag.network, "post_sync", lambda *a, **kw: pytest.fail("enabled legacy file must converge to Go"))
     monkeypatch.setitem(sys.modules, "src.transports.go_tls", SimpleNamespace(
         request_sync=lambda *a, **kw: calls.append("go"),
     ))
@@ -264,8 +279,8 @@ def test_minimal_enabled_legacy_file_get_keeps_control_plane_on_old_backend(tmp_
     assert config.reload()["antigravityOAuth"]["tlsFingerprint"]["profile"] == ag.DEFAULT_TLS_PROFILE
 
 
-@pytest.mark.parametrize("initial", [None, {}, {"antigravityOAuth": {}}])
-def test_new_file_defaults_to_ls_but_existing_implicit_profile_stays_chrome(tmp_path, monkeypatch, initial):
+@pytest.mark.parametrize("initial", [None, {}, {"antigravityOAuth": {}}, {"antigravityOAuth": {"tlsFingerprint": {"enabled": True, "profile": "chrome131"}}}])
+def test_new_and_upgraded_files_converge_to_current_ls_profile(tmp_path, monkeypatch, initial):
     import json
     from src import config
 
@@ -344,3 +359,122 @@ def test_generation_preserves_existing_credit_and_id_policy():
     assert "userPromptId" not in result
     assert result["requestId"].startswith("agent-")
     assert result["request"]["sessionId"].startswith("-")
+
+
+@pytest.mark.parametrize("raw_payload, expected_enabled", [
+    ({"antigravityOAuth": None}, True),
+    ({"antigravityOAuth": "broken"}, True),
+    ({"antigravityOAuth": {"tlsFingerprint": None}}, True),
+    ({"antigravityOAuth": {"tlsFingerprint": True}}, True),
+    ({"antigravityOAuth": {"tlsFingerprint": "invalid"}}, True),
+    ({"antigravityOAuth": {"tlsFingerprint": {"enabled": None}}}, True),
+    ({"antigravityOAuth": {"tlsFingerprint": {"enabled": "yes"}}}, True),
+    ({"antigravityOAuth": {"tlsFingerprint": False}}, False),
+    ({"antigravityOAuth": {"tlsFingerprint": {"enabled": False}}}, False),
+])
+def test_malformed_antigravity_and_tls_fingerprint_config_never_silently_downgrade(
+    tmp_path, monkeypatch, raw_payload, expected_enabled,
+):
+    import json
+    from src import config
+    from src.channel import antigravity_oauth_channel as ag_channel
+    from src.management_control.oauth.backend import OAuthBackend
+    from src.telegram.menus import oauth_menu
+    from src.transports import go_tls
+
+    path = tmp_path / "malformed.json"
+    path.write_text(json.dumps(raw_payload), encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_PATH", str(path))
+    monkeypatch.setattr(config, "_cache", None)
+    monkeypatch.setattr(config, "_mtime", 0.0)
+    monkeypatch.setattr(config, "_reload_callbacks", [])
+    monkeypatch.setattr(config, "_rejected_rewrite_version", None)
+
+    loaded = config.get()
+    assert loaded["antigravityOAuth"]["tlsFingerprint"] == {
+        "enabled": expected_enabled,
+        "profile": ag.DEFAULT_TLS_PROFILE,
+    }
+    assert json.loads(path.read_text(encoding="utf-8"))["antigravityOAuth"]["tlsFingerprint"] == {
+        "enabled": expected_enabled,
+        "profile": ag.DEFAULT_TLS_PROFILE,
+    }
+    # Second reload is idempotent.
+    serialized = path.read_bytes()
+    assert config.reload() == loaded
+    assert path.read_bytes() == serialized
+
+    # Channel, control plane, Web settings, and TG menu all agree with each other.
+    monkeypatch.setattr(ag_channel.oauth_manager, "account_state_key", lambda _acc: "state-key")
+    ch = ag_channel.AntigravityOAuthChannel({"email": "u@example.invalid", "project_id": "p"})
+    assert ch.tls_fingerprint == (ag.DEFAULT_TLS_PROFILE if expected_enabled else None)
+
+    backend = OAuthBackend()
+    assert backend._settings_from(raw_payload)[4] is expected_enabled
+    assert backend._settings_from(loaded)[4] is expected_enabled
+    monkeypatch.setattr(oauth_menu.oauth_control, "config_snapshot", lambda: raw_payload)
+    assert oauth_menu._antigravity_tls_fingerprint_enabled() is expected_enabled
+
+    calls = []
+    monkeypatch.setattr(go_tls, "request_sync", lambda *a, **kw: calls.append("go") or "ok")
+    monkeypatch.setattr(ag.network, "post_sync", lambda *a, **kw: calls.append("ordinary") or "ok")
+    ag.request_sync("POST", "https://example.invalid/control")
+    assert calls == (["go"] if expected_enabled else ["ordinary"])
+
+
+def test_toggle_switch_rejects_unknown_profile_and_converges_legacy_profile(tmp_path, monkeypatch):
+    import json
+    from src import config
+    from src.management_control.errors import ManagementErrorCode
+    from src.management_control.oauth.backend import OAuthBackend
+    from src.telegram.menus import oauth_menu
+
+    path = tmp_path / "toggle.json"
+    path.write_text(
+        json.dumps({"antigravityOAuth": {"tlsFingerprint": {"enabled": False, "profile": "operator-custom"}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "CONFIG_PATH", str(path))
+    monkeypatch.setattr(config, "_cache", None)
+    monkeypatch.setattr(config, "_mtime", 0.0)
+    monkeypatch.setattr(config, "_reload_callbacks", [])
+    monkeypatch.setattr(config, "_rejected_rewrite_version", None)
+    config.get()
+
+    backend = OAuthBackend()
+    expected = backend.get_settings()
+    assert expected[4] is False
+
+    # Web conditional update rejects enabling an unknown profile and leaves disk unchanged.
+    with pytest.raises(ManagementError) as caught:
+        backend.update_settings_conditional(expected, antigravity_tls_fingerprint_enabled=True)
+    assert caught.value.code is ManagementErrorCode.VALIDATION_FAILED
+    assert config.get()["antigravityOAuth"]["tlsFingerprint"] == {
+        "enabled": False,
+        "profile": "operator-custom",
+    }
+
+    # Direct update_settings also rejects it.
+    with pytest.raises(ManagementError) as caught2:
+        backend.update_settings(antigravity_tls_fingerprint_enabled=True)
+    assert caught2.value.code is ManagementErrorCode.VALIDATION_FAILED
+    assert config.get()["antigravityOAuth"]["tlsFingerprint"]["enabled"] is False
+
+    # TG toggle surfaces an alert instead of falsely reporting success.
+    alerts = []
+    edits = []
+    monkeypatch.setattr(oauth_menu.ui, "answer_cb", lambda cb_id, text="", show_alert=False: alerts.append((text, show_alert)))
+    monkeypatch.setattr(oauth_menu.ui, "edit", lambda *a, **kw: edits.append(a))
+    oauth_menu.on_toggle_antigravity_tls_fingerprint(123, 456, "cb-1")
+    assert len(alerts) == 1 and alerts[0][1] is True and "无法更新" in alerts[0][0]
+    assert edits == []
+    assert config.get()["antigravityOAuth"]["tlsFingerprint"]["enabled"] is False
+
+    # Legacy chrome131 while disabled converges cleanly to 2.36.0 when re-enabled.
+    config.update(lambda cfg: cfg["antigravityOAuth"]["tlsFingerprint"].update({"enabled": False, "profile": "chrome131"}))
+    outcome = backend.update_settings_conditional(backend.get_settings(), antigravity_tls_fingerprint_enabled=True)
+    assert outcome["status"] == "updated"
+    assert config.get()["antigravityOAuth"]["tlsFingerprint"] == {
+        "enabled": True,
+        "profile": ag.DEFAULT_TLS_PROFILE,
+    }

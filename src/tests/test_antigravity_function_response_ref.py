@@ -79,7 +79,7 @@ def test_wrap_cloud_code_preserves_valid_part_display_name_ref_and_does_not_muta
     assert parts[1]["functionResponse"]["response"] == {"result": '{"item":{"$ref":"#/$defs/Node"}}'}
 
 
-def test_apply_request_429_without_delay_uses_min_window_for_rpm_and_max_for_quota_or_challenge():
+def test_429_rpm_and_quota_use_finite_windows_but_challenge_freezes_account():
     m = _import_modules()
     _setup(m)
     from src import cooldown
@@ -116,5 +116,7 @@ def test_apply_request_429_without_delay_uses_min_window_for_rpm_and_max_for_quo
         {"error": {"status": "VALIDATION_REQUIRED"}},
         account_key=ak, expected_state_key=ch.state_key, http_status=403,
     )
-    val_until = cooldown.get_state(ch.key, "m3")["cooldown_until"]
-    assert 840_000 <= val_until - now_ms <= 960_000
+    account_freeze = cooldown.get_exact_state(ch.key, cooldown.ACCOUNT_SCOPE)
+    assert account_freeze is not None and account_freeze["cooldown_until"] == -1
+    assert cooldown.is_blocked(ch.key, "different-model")
+    assert cooldown.get_exact_state(ch.key, "m3") is None

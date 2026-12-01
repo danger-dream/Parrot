@@ -228,6 +228,40 @@ def test_oauth_07_defaults_settings_strict_trace(case, monkeypatch):
         "TG-OA-SET-01.settings_toggles": (0, 5),
     }
     assert (buttons, phrases) == deltas.get(case["caseId"], (0, 0))
+    if case["caseId"] == "TG-OA-SET-01.settings_toggles":
+        # Antigravity TLS fingerprinting now defaults to enabled (antigravity-ls-2.36.0)
+        # when tlsFingerprint is absent, so toggling from an omitted section disables it
+        # and persists the converged official profile.
+        ag_on = "🛡️ <b>Antigravity 指纹伪装</b>\n当前状态: ✅ 已启用"
+        ag_off = "🛡️ <b>Antigravity 指纹伪装</b>\n当前状态: 🚫 已关闭"
+        btn_open = "🛡 AG指纹：开启"
+        btn_close = "🛡 AG指纹：关闭"
+        toggled_texts = toggled_buttons = toggled_answers = 0
+        for call in expected["tgApi"]:
+            payload = call.get("payload", {})
+            text = payload.get("text", "")
+            if call.get("method") == "answerCallbackQuery" and text == "Antigravity 指纹伪装已开启":
+                payload["text"] = "Antigravity 指纹伪装已关闭"
+                toggled_answers += 1
+            elif ag_off in text:
+                payload["text"] = text.replace(ag_off, ag_on, 1)
+                toggled_texts += 1
+            elif ag_on in text:
+                payload["text"] = text.replace(ag_on, ag_off, 1)
+                toggled_texts += 1
+            for row in payload.get("reply_markup", {}).get("inline_keyboard", []):
+                for btn in row:
+                    if btn.get("callback_data") == "oa:antigravity_tls_toggle":
+                        if btn.get("text") == btn_open:
+                            btn["text"] = btn_close
+                            toggled_buttons += 1
+                        elif btn.get("text") == btn_close:
+                            btn["text"] = btn_open
+                            toggled_buttons += 1
+        assert (toggled_answers, toggled_texts, toggled_buttons) == (1, 5, 5)
+        converged_fp = {"enabled": False, "profile": "antigravity-ls-2.36.0"}
+        expected["finalBusinessState"]["config"]["antigravityOAuth"]["tlsFingerprint"] = dict(converged_fp)
+        expected["finalBusinessState"]["events"][3][1]["antigravityOAuth"]["tlsFingerprint"] = dict(converged_fp)
     check_trace(expected, RUNNERS[case["capabilityId"]](case, monkeypatch))
 
 

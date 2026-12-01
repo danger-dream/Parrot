@@ -57,9 +57,10 @@ def runtime(monkeypatch):
 
 class Clock:
     """Advance only the monitor's clock/sleep; do not replace its selection or I/O."""
-    def __init__(self, monkeypatch):
+    def __init__(self, monkeypatch, *, wall=False):
         self.at = 0
         self.until = 120
+        self.epoch = int(time.time())
         clock = self
 
         class MonitorTime:
@@ -68,6 +69,9 @@ class Clock:
 
             def monotonic(self):
                 return clock.at
+
+            def time(self):
+                return clock.epoch + clock.at if wall else time.time()
 
         class MonitorAsync:
             def __getattr__(self, name):
@@ -87,6 +91,11 @@ class Clock:
     async def run(self):
         with pytest.raises(asyncio.CancelledError):
             await om.quota_monitor_loop()
+
+
+def _settings(enabled, interval=60):
+    config.update(lambda cfg: cfg.update(quotaMonitor={"enabled": enabled, "intervalSeconds": interval,
+                                                       "disableThresholdPercent": 95}))
 
 
 def _account(key, **fields):
@@ -644,8 +653,8 @@ async def test_google_monitor_refreshes_exact_model_without_waiting_six_hours(mo
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake_post)) as client:
         upstream.set_client(client)
         await clock.run()
-        # Before the official reset arrives, Antigravity follows the 600s monitor cadence rather than polling every 60s.
-        assert catalogs == [(45, False), (45, True), (645, False), (645, True)] and len(summaries) == 2
+        # Before the official reset arrives, Antigravity follows the 600s monitor cadence and queries only its active endpoint.
+        assert catalogs == [(45, True), (645, True)] and len(summaries) == 2
         assert not posts
         if mode in {"other_host", "missing_window"}:
             assert not _routed(key, GOOGLE) and cooldown.is_blocked(ch.key, GOOGLE)
@@ -852,6 +861,7 @@ async def test_codex_wham_does_not_apply_to_different_workspace_route(openai_env
 async def test_codex_unknown_generation_endpoint_refreshes_usage_without_recovery(openai_env, monkeypatch, age, action):
     _, key, ch = _codex_paused(openai_env, monkeypatch, age=age)
     # Leave the data-only adapter usable while the generation route cannot be resolved.
+    _settings(True)
     cfg = {**config.get(), "openaiOAuth": {}}
     monkeypatch.setattr(config, "get", lambda: cfg)
     calls = []

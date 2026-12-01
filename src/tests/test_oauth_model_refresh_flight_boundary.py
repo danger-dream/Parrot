@@ -58,15 +58,16 @@ def refresh_config():
         yield key, valid_provider, valid_profile
     finally:
         with oauth_manager._model_discovery_tasks_guard:
-            stale = oauth_manager._model_discovery_flights.pop(key, None)
-        if stale is not None and not stale.done():
-            stale.cancel()
+            for automatic in (False, True):
+                stale = oauth_manager._model_discovery_flights.pop((key, automatic), None)
+                if stale is not None and not stale.done():
+                    stale.cancel()
         config.update(lambda cfg: (cfg.clear(), cfg.update(copy.deepcopy(before))))
 
 
-def _registered_flight(key: str):
+def _registered_flight(key: str, *, automatic: bool = False):
     with oauth_manager._model_discovery_tasks_guard:
-        return oauth_manager._model_discovery_flights.get(key)
+        return oauth_manager._model_discovery_flights.get((key, automatic))
 
 
 async def _wait_for_thread_event(event: threading.Event) -> None:

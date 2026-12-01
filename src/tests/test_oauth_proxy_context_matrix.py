@@ -58,9 +58,12 @@ async def test_all_provider_model_public_entry_routes_canonical_context(accounts
         calls.append((url, kwargs["proxy_purpose"], kwargs["proxy_channel"]))
         return Response({"models": {"gemini-x": {}}})
 
+    from src.transports import go_tls
+
     monkeypatch.setattr(om, "mock_mode_enabled", lambda: False)
     monkeypatch.setattr(oauth_model_discovery.network, "get_sync", get_sync)
     monkeypatch.setattr(oauth_model_discovery.network, "post_sync", post_sync)
+    monkeypatch.setattr(go_tls, "request_sync", lambda method, url, **kwargs: post_sync(url, **kwargs))
     cursor_context = []
     monkeypatch.setattr(
         om.cursor_provider, "fetch_model_catalog_sync",
@@ -134,9 +137,12 @@ def test_pre_account_token_exchanges_never_invent_account_channel(monkeypatch):
     def post(url, **kwargs):
         calls.append((kwargs["proxy_purpose"], kwargs.get("proxy_channel", "")))
         return Response({"access_token": "at", "refresh_token": "rt", "expires_in": 3600})
+    from src.transports import go_tls
+
     monkeypatch.setattr(openai.network, "post_sync", post)
     monkeypatch.setattr(xai.network, "post_sync", post)
     monkeypatch.setattr(antigravity.network, "post_sync", post)
+    monkeypatch.setattr(go_tls, "request_sync", lambda method, url, **kwargs: post(url, **kwargs))
     monkeypatch.setattr(openai, "_mock_mode_enabled", lambda: False)
     monkeypatch.setattr(xai, "_mock_mode_enabled", lambda: False)
     monkeypatch.setattr(antigravity, "_mock_mode_enabled", lambda: False)

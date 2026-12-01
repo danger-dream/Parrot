@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import socket
 
 import httpx
@@ -74,6 +75,41 @@ async def test_every_async_route_sets_keepalive_on_its_tcp_connection(monkeypatc
     assert response.text == "ok"
     assert seen == [_expected()]
     assert _expected()[(socket.SOL_SOCKET, socket.SO_KEEPALIVE)] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["direct", "legacy_socks5", "chain_socks5", "http_proxy", "raw_direct", "raw_socks5"])
+async def test_sync_routes_set_keepalive_on_the_physical_peer(monkeypatch, route):
+    from src.tests.conftest import _ORIG_TO_THREAD
+
+    monkeypatch.setattr(asyncio, "to_thread", _ORIG_TO_THREAD)
+    seen = _record(monkeypatch)
+    origin, origin_port = await _serve(_http_ok)
+    proxy, proxy_port = await _serve(_socks5)
+    socks_url = f"socks5://127.0.0.1:{proxy_port}"
+    socks = SOCKS5Connector("s", socks_url)
+    chain = [("s", socks)] if route == "chain_socks5" else None
+    monkeypatch.setattr(network, "_configured_proxy_chain_or_none", lambda **kw: chain)
+    monkeypatch.setattr(network, "active_socks5_url", lambda: socks_url if route == "legacy_socks5" else None)
+    if route == "http_proxy":
+        monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{origin_port}")
+        for name in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+
+    def run():
+        if route.startswith("raw_"):
+            connector = socks if route == "raw_socks5" else DirectConnector()
+            with closing(connector.open_sync_stream("127.0.0.1", origin_port, timeout=2)) as stream:
+                stream.sendall(b"GET / HTTP/1.1\r\nHost: fixture\r\n\r\n")
+                assert stream.recv(256).startswith(b"HTTP/1.1 200")
+        else:
+            url = "http://example.invalid/" if route == "http_proxy" else f"http://127.0.0.1:{origin_port}/"
+            with network.sync_client(timeout=2, trust_env=route == "http_proxy") as client:
+                assert client.get(url).text == "ok"
+
+    async with origin, proxy:
+        await asyncio.to_thread(run)
+    assert seen == [_expected()]
 
 
 def test_options_match_the_detection_budget():

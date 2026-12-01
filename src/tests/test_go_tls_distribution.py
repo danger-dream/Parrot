@@ -45,11 +45,27 @@ def synthetic_package(tmp_path, artifacts):
 
 def test_shipped_source_and_both_artifact_hashes_match():
     receipt = sync_go_tls_vendor.check(VENDOR)
-    assert receipt["version"] == "0.2.1"
+    from src.transports.go_tls import NATIVE_VERSION
+
+    assert receipt["version"] == NATIVE_VERSION == "0.3.2"
+    assert f"# parrot-go-tls-client {NATIVE_VERSION}:" in (ROOT / "requirements.txt").read_text()
     assert {name for name in receipt["files"] if name.endswith(".so")} == {
         "prebuilt/linux_amd64/libparrot_go_tls_client.so",
         "prebuilt/linux_arm64/libparrot_go_tls_client.so",
     }
+
+
+@pytest.mark.parametrize("profile", ["antigravity-ls-2.22.0", "antigravity-ls-2.36.0"])
+@pytest.mark.parametrize("old_version", ["0.2.1", "0.3.1"])
+def test_app_rejects_old_wrapper_even_if_native_abi_matches(monkeypatch, profile, old_version):
+    import httpx
+    import sys
+    from types import SimpleNamespace
+    from src.transports import fingerprint
+
+    monkeypatch.setitem(sys.modules, "parrot_go_tls_client", SimpleNamespace(Client=object, __version__=old_version))
+    with pytest.raises(fingerprint.FingerprintBackendUnavailable, match=r"0\.3\.2"):
+        fingerprint.create_impersonated_client(profile, timeout=httpx.Timeout(1))
 
 
 @pytest.mark.parametrize("arch", ["amd64", "arm64"])

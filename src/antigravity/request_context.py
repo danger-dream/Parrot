@@ -115,24 +115,116 @@ def history_progress(body: dict | None) -> tuple[int, int]:
     return max(1, assistant_turns), len(prior)
 
 
-def history_chain_query(body: dict | None) -> str:
-    """Compute a tenant-neutral conversation chain key from prior turns (>=3 items)."""
-    items = _responses_items(body)
-    if len(items) < 3:
+def _chain_content(content) -> list:
+    from ..providers.antigravity_codec import _part_from_content_item
+
+    out = []
+    parts = content if isinstance(content, list) else [content] if isinstance(content, str) else []
+    for value in parts:
+        if isinstance(value, str):
+            value = {"type": "text", "text": value}
+        elif isinstance(value, dict):
+            if value.get("type") in {"input_text", "output_text", "text"}:
+                value = {"type": "text", "text": str(value.get("text") or "")}
+            elif value.get("type") in {"input_image", "output_image", "image_url"}:
+                part = _part_from_content_item(value)
+                if part and "inlineData" in part:
+                    value = {"type": "image", **part["inlineData"]}
+        if isinstance(value, dict) and value.get("type") == "text":
+            if not value["text"]:
+                continue
+            if out and isinstance(out[-1], dict) and out[-1].get("type") == "text":
+                out[-1]["text"] += value["text"]
+                continue
+        out.append(value)
+    return out
+
+
+def _chain_items(items: list[dict], *, ingress: str, namespace_tool_map=None) -> list[dict]:
+    from ..fingerprint import _normalize_resp_item
+    from ..openai.transform.responses_to_anthropic import restore_output_item
+    from ..providers.antigravity_codec import _parse_args
+
+    normalized = []
+    assistant_content = []
+    assistant_calls = []
+
+    def flush_chat_turn():
+        if assistant_content:
+            normalized.append({"role": "assistant", "content": _chain_content(assistant_content)})
+            assistant_content.clear()
+        normalized.extend(assistant_calls)
+        assistant_calls.clear()
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if not item.get("namespace") and namespace_tool_map is not None:
+            item = restore_output_item(item, namespace_tool_map)
+        value = _normalize_resp_item(item)
+        if value is None:
+            continue
+        if "role" in value:
+            value["content"] = _chain_content(value.get("content"))
+        if value.get("type") == "function_call":
+            # The wire consumes protobuf Structs, not the client JSON spelling.
+            value["arguments"] = _parse_args(item.get("arguments"))
+            if item.get("namespace"):
+                value["namespace"] = item["namespace"]
+        if ingress == "chat":
+            # Chat aggregates assistant text and replays its calls separately;
+            # the Chat message cannot express their original interleaving.
+            if value.get("role") == "assistant":
+                assistant_content.extend(value["content"])
+                continue
+            if value.get("type") == "function_call":
+                assistant_calls.append(value)
+                continue
+            flush_chat_turn()
+        normalized.append(value)
+    flush_chat_turn()
+    return normalized
+
+
+def _chain_digest(body: dict | None, items: list[dict]) -> str:
+    return _digest(json.dumps(
+        {"instructions": (body or {}).get("instructions") or "", "input": items},
+        sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+    ))
+
+
+def history_chain_query(body: dict | None, *, ingress: str = "responses", namespace_tool_map=None) -> str:
+    """Match the complete history before the current user/tool-result batch."""
+    items = _chain_items(_responses_items(body), ingress=ingress, namespace_tool_map=namespace_tool_map)
+    end = len(items)
+    while end and (items[end - 1].get("role") == "user"
+                   or items[end - 1].get("type") == "function_call_output"):
+        end -= 1
+    if end == len(items) or not end:
         return ""
-    from .. import fingerprint as fp_mod
-    return fp_mod.fingerprint_query_responses("", "", items) or ""
+    last = items[end - 1]
+    if last.get("role") != "assistant" and last.get("type") != "function_call":
+        return ""
+    return _chain_digest(body, items[:end])
 
 
-def history_chain_write(body: dict | None, response: dict | None) -> str:
+def history_chain_write(body: dict | None, response: dict | None, *, ingress: str = "responses",
+                        namespace_tool_map=None) -> str:
     if not isinstance(response, dict):
         return ""
     items = _responses_items(body)
     output = response.get("output")
     if not items or not isinstance(output, list) or not output:
         return ""
-    from .. import fingerprint as fp_mod
-    return fp_mod.fingerprint_write_responses("", "", items, output) or ""
+    normalized_output = _chain_items(output, ingress=ingress)
+    if not normalized_output:
+        return ""
+    if ingress == "chat":
+        return _chain_digest(body, _chain_items(items + output, ingress=ingress))
+    # Responses output already contains public namespaces. Normalize the
+    # prepared input in that same space without reinterpreting output names.
+    normalized_input = _chain_items(items, ingress=ingress, namespace_tool_map=namespace_tool_map)
+    return _chain_digest(body, normalized_input + normalized_output)
 
 
 def _session_anchor(body: dict) -> str:
@@ -201,7 +293,7 @@ def next_attempt(
                         session = candidate
                         key = candidate.key
             if session is None and principal and chain_query and not anchor:
-                linked = _chains.get(_digest(owner, chain_query))
+                linked = _chains.get(_digest(owner, model, chain_query))
                 if linked:
                     candidate = _sessions.get(linked[0])
                     if candidate and candidate.cascade == linked[1] and candidate.model == model:
@@ -241,20 +333,27 @@ def complete_response(
     identity: RequestIdentity,
     response: dict,
     *,
-    request_body: dict | None = None,
+    request_body: dict | None = None, ingress: str = "responses", namespace_tool_map=None,
 ) -> None:
     if response.get("status") not in {"completed", "incomplete"}:
         return
     events = sum(item.get("type") == "function_call" for item in response.get("output", []) if isinstance(item, dict))
-    chain_fp = history_chain_write(request_body, response) if request_body is not None else ""
+    chain_fp = (history_chain_write(request_body, response, ingress=ingress, namespace_tool_map=namespace_tool_map)
+                if request_body is not None else "")
     now = time.monotonic()
     with _guard:
         session = _sessions.get(identity.session_key)
-        if session is not None and session.cascade == identity.cascade and session.round == identity.round:
-            session.next_events = max(1, events)
+        if session is not None and session.cascade == identity.cascade:
+            if session.round == identity.round:
+                session.next_events = max(1, events)
             if chain_fp:
-                ckey = _digest(identity.owner, chain_fp)
-                _chains[ckey] = (session.key, session.cascade, now)
+                ckey = _digest(identity.owner, session.model, chain_fp)
+                linked = _chains.get(ckey)
+                # Identical histories from independent sessions are ambiguous.
+                if linked is not None and linked[:2] != (session.key, session.cascade):
+                    _chains[ckey] = ("", "", now)
+                else:
+                    _chains[ckey] = (session.key, session.cascade, now)
                 _chains.move_to_end(ckey)
                 _prune(now)
 
@@ -273,6 +372,8 @@ def remember_response(response_id: str, identity: RequestIdentity) -> None:
 
 
 def clear_for_tests() -> None:
+    from . import opaque_replay
+    opaque_replay.clear_for_tests()
     with _guard:
         _sessions.clear()
         _responses.clear()

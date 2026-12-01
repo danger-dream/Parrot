@@ -18,6 +18,7 @@ import httpx
 from .. import image_artifacts, image_catalog, media_cache, media_config, network
 from ..async_owned import await_owned
 from ..oauth import antigravity as ag_provider
+from . import DispatchGuardError
 from ..providers.antigravity_codec import unwrap_cloud_code, wrap_cloud_code
 from ..providers.antigravity_errors import ImageResponseError, parse_antigravity_error, present_error
 
@@ -286,6 +287,19 @@ def _decoded_body_headers(headers: Any) -> dict[str, str]:
     return result
 
 
+def _validate_image_dispatch(state_key: str, base_url: str) -> None:
+    from .. import channel_state, oauth_manager
+    from .quota import guard_account_validation
+
+    with oauth_manager.account_generation_guard(state_key) as current:
+        account_key = channel_state.resolve(state_key).removeprefix("oauth:")
+        live = oauth_manager.get_account(account_key) if current else None
+        if not live or ag_provider.effective_request_base_url(live) != base_url:
+            raise DispatchGuardError(400, "invalid_request_error",
+                                     "Antigravity image endpoint changed before dispatch", param="model")
+        guard_account_validation(account_key)
+
+
 async def _fingerprinted_post(
     channel: Any,
     *,
@@ -295,7 +309,7 @@ async def _fingerprinted_post(
     body: bytes,
     timeout_seconds: float,
 ) -> tuple[int, dict[str, str], bytes, httpx.Request]:
-    """Use the shared route runtime so images get the same curl/SS lifecycle."""
+    """Use the shared route runtime so images get the same Go TLS/SS lifecycle."""
     from ..channel.base import UpstreamRequest
     from ..transports import (
         BUSINESS_TIMEOUT_OUTCOMES,
@@ -310,7 +324,17 @@ async def _fingerprinted_post(
     from ..oauth import quota_recovery
     from .. import oauth_manager
 
-    upstream_request = UpstreamRequest(url=url, headers=headers, body=body)
+    from ..channel.antigravity_oauth_channel import _guarded_stream_context
+
+    request_base = url.rpartition(f"/{ag_provider.API_VERSION}:")[0] or channel.base_url
+
+    def validate():
+        _validate_image_dispatch(channel.state_key, request_base)
+
+    upstream_request = UpstreamRequest(
+        url=url, headers=headers, body=body,
+        stream_context_hook=lambda request, factory: _guarded_stream_context(request, factory, validate),
+    )
     trial = quota_recovery.current_trial()
     if trial is not None:
         oauth_manager.observe_request_credentials(channel, upstream_request)
@@ -332,9 +356,13 @@ async def _fingerprinted_post(
         error = opened.error
         detail = str(getattr(error, "error_detail", None) or "Antigravity image transport failed")
         outcome = str(getattr(error, "outcome", "transport_error") or "transport_error")
-        if getattr(error, "error_code", None) == "oauth_quota_trial_unavailable":
-            from . import DispatchGuardError
-            raise DispatchGuardError(429, "rate_limit_error", detail, code=error.error_code)
+        code = getattr(error, "error_code", None)
+        if code == "antigravity_validation_required":
+            raise DispatchGuardError(403, "permission_error", detail, code=code)
+        if code == "antigravity_model_unavailable":
+            raise DispatchGuardError(400, "invalid_request_error", detail, code=code)
+        if code == "oauth_quota_trial_unavailable":
+            raise DispatchGuardError(429, "rate_limit_error", detail, code=code)
         if outcome in BUSINESS_TIMEOUT_OUTCOMES or outcome in TRANSPORT_TIMEOUT_OUTCOMES:
             raise httpx.TimeoutException(detail)
         raise httpx.TransportError(detail)
@@ -390,7 +418,10 @@ async def request(
         raise ValueError("selected Antigravity image account generation was deleted")
     if not channel.supports_media_model("image", source.upstream) or not source.available_for(getattr(parsed, 'requested_model', None)):
         raise ValueError("selected Antigravity image source is no longer available")
+    from . import quota as ag_quota
+    ag_quota.guard_account_validation(account_id)
     headers = await channel.build_media_headers()
+    ag_quota.guard_account_validation(account_id)
     # A refresh may replace the persisted account generation. Revalidate before I/O.
     current_id, _account = image_catalog.current_oauth_account(source)
     if not source.available_for(getattr(parsed, 'requested_model', None)):
@@ -398,7 +429,6 @@ async def request(
     if current_id != account_id:
         raise ValueError("selected Antigravity image account changed during token refresh")
     gemini = build_request(parsed, prompt=prompt, n=n, action=action)
-    from . import quota as ag_quota
     from ..oauth import quota_recovery
     trial = quota_recovery.current_trial()
     use_credits = ag_quota.should_inject_credits(
@@ -414,7 +444,8 @@ async def request(
         session_id="",
         enabled_credit_types=(ag_provider.CREDIT_TYPE,) if use_credits else None,
     )
-    url = f"{channel.base_url}/{ag_provider.API_VERSION}:generateContent"
+    request_base = channel.base_url
+    url = f"{request_base}/{ag_provider.API_VERSION}:generateContent"
     timeout_seconds = float(cfg.get("requestTimeoutSeconds") or 180)
     body = json.dumps(
         envelope, ensure_ascii=False, separators=(",", ":"),
@@ -443,19 +474,32 @@ async def request(
                 dispatch = UpstreamRequest(url=url, headers=headers, body=body)
                 oauth_manager.observe_request_credentials(channel, dispatch)
                 quota_recovery.guard_dispatch(trial, dispatch.translator_ctx, wire_url=url)
-            async with client.stream(
-                "POST", url, headers=headers, content=body,
+            from ..channel.antigravity_oauth_channel import _guarded_stream_context
+            from ..transports.http import HttpStreamRequest
+            stream_request = HttpStreamRequest("POST", url, headers, body, timeout, 15)
+
+            def physical_context(request):
+                return client.stream("POST", url, headers=headers, content=body, extensions=request.extensions)
+
+            async with _guarded_stream_context(
+                stream_request, physical_context,
+                lambda: _validate_image_dispatch(source.state_key, request_base),
             ) as upstream:
                 raw = await _read_bounded(upstream)
                 status = upstream.status_code
                 response_headers = dict(upstream.headers)
                 request_obj = upstream.request
 
-    # Both httpx and curl return decoded bytes from ``aiter_bytes``. Reusing the
+    # Both httpx and the Go TLS adapter return decoded bytes from ``aiter_bytes``. Reusing the
     # upstream representation header would make the in-memory response decode a
     # second time. Framing headers are stale for the normalized body as well.
     response_headers = _decoded_body_headers(response_headers)
     if status < 200 or status >= 300:
+        if status in {401, 403}:
+            ag_quota.freeze_account_validation(
+                account_id, parse_antigravity_error(raw, http_status=status),
+                expected_state_key=source.state_key, base_url=request_base,
+            )
         return httpx.Response(
             status,
             headers=response_headers,
@@ -471,7 +515,11 @@ async def request(
                 quota_recovery.failed(trial, channel, source.upstream, AttemptResult(
                     outcome="http_error", http_status=status, full_response_text=json.dumps(data)))
         normalized = normalize_response(payload, model=source.upstream)
-    except ImageResponseError:
+    except ImageResponseError as exc:
+        # A 2xx error envelope may be a valid rejection signal, but it is not
+        # evidence that regenerating the image on another account is safe.
+        ag_quota.freeze_account_validation(account_id, exc.signal, expected_state_key=source.state_key,
+                                           base_url=request_base)
         raise
     except (json.JSONDecodeError, ValueError) as exc:
         code = "invalid_upstream_json" if isinstance(exc, json.JSONDecodeError) else "image_result_error"

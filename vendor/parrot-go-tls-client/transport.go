@@ -18,6 +18,7 @@ import (
 	"time"
 
 	tlsu "github.com/refraction-networking/utls"
+	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/proxy"
 )
 
@@ -77,6 +78,17 @@ func (s *requestState) run(in requestIn) {
 	if !hasUserAgent {
 		req.Header["User-Agent"] = nil
 	}
+	// Request.Write can reject an unencodable Host before writing anything.
+	// Validate it while still in setup; the remaining body is an in-memory
+	// reader with a known length and NewRequest already checked URL and method.
+	host := req.Host
+	if host == "" {
+		host = req.URL.Host
+	}
+	if req.Host, err = httpguts.PunycodeHostPort(host); err != nil {
+		finalErr = errors.New("invalid HTTP request Host")
+		return
+	}
 	connectTimeout := in.ConnectTimeout
 	if connectTimeout == 0 {
 		connectTimeout = 15
@@ -91,11 +103,11 @@ func (s *requestState) run(in requestIn) {
 	s.phase.Store("connect")
 	poolKey := originPoolKey(req.URL, in.DialIPs)
 	var conn net.Conn
-	var br *bufio.Reader
+	var reader *h1ResponseReader
 	if pooled := s.owner.takeIdle(poolKey); pooled != nil {
 		if s.ctx.Err() == nil && pooled.probeAlive() {
 			conn = pooled.conn
-			br = pooled.br
+			reader = pooled.reader
 		} else {
 			pooled.close()
 			if s.ctx.Err() != nil {
@@ -116,7 +128,7 @@ func (s *requestState) run(in requestIn) {
 			return
 		}
 		conn = dialedConn
-		br = bufio.NewReaderSize(dialedConn, 32*1024)
+		reader = newH1ResponseReader(dialedConn)
 	}
 	cancelConnect()
 	reused := false
@@ -134,19 +146,31 @@ func (s *requestState) run(in requestIn) {
 		}
 	}()
 	s.phase.Store("write")
+	var headerMu sync.Mutex
+	headersDone, writeFinished := false, false
+	var headerWriteErr error
+	stopHeader := func() {}
 	var uploadTimer *time.Timer
 	if in.WriteTimeout > 0 {
-		uploadTimer = time.AfterFunc(seconds(in.WriteTimeout), func() { s.timeoutPhase.Store("write"); s.cancel() })
-		defer uploadTimer.Stop()
+		uploadTimer = time.AfterFunc(seconds(in.WriteTimeout), func() {
+			headerMu.Lock()
+			defer headerMu.Unlock()
+			// A parsed final response takes precedence over an unfinished upload.
+			if !writeFinished && !headersDone {
+				s.timeoutPhase.Store("write")
+				s.cancel()
+			}
+		})
 	}
-	var headerMu sync.Mutex
-	headersDone := false
-	stopHeader := func() {}
-	finishHeaderWait := func() {
+	finishHeaderWait := func() error {
 		headerMu.Lock()
+		defer headerMu.Unlock()
 		headersDone = true
 		stopHeader()
-		headerMu.Unlock()
+		if uploadTimer != nil {
+			uploadTimer.Stop()
+		}
+		return headerWriteErr
 	}
 	defer finishHeaderWait()
 	// Conservative boundary: after TLS handshake but before HTTP/1.1 bytes leave.
@@ -156,33 +180,58 @@ func (s *requestState) run(in requestIn) {
 	writeDone = make(chan error, 1)
 	go func() {
 		err := req.Write(conn)
+		headerMu.Lock()
+		writeFinished = true
 		if uploadTimer != nil {
 			uploadTimer.Stop()
 		}
 		if err == nil {
 			s.phase.Store("read")
-			headerMu.Lock()
 			if !headersDone {
 				stopHeader = s.readGuard(in.ReadTimeout)
 			}
-			headerMu.Unlock()
+		} else if !headersDone && s.ctx.Err() == nil {
+			headerWriteErr = err
+			// Don't cancel the read: a peer that stops taking upload bytes may
+			// already be sending a final response (e.g. 413). Give its headers
+			// a bounded window, even when no read/total timeout was configured.
+			grace := 250 * time.Millisecond
+			if in.ReadTimeout > 0 {
+				grace = min(grace, seconds(in.ReadTimeout))
+			}
+			if conn.SetReadDeadline(time.Now().Add(grace)) != nil {
+				conn.Close()
+			}
+		}
+		headerMu.Unlock()
+		if err == nil {
 			s.uploaded.Store(true)
 			s.notifyLifecycle()
 		}
 		writeDone <- err
 	}()
-	resp, err := http.ReadResponse(br, req)
-	finishHeaderWait()
+	resp, err := reader.readFinalResponse(req)
+	writeBeforeHeaders := finishHeaderWait()
 	if err != nil {
 		conn.Close()
 		writeErr = <-writeDone
 		writeCollected = true
+		var ne net.Error
 		if s.timeoutPhase.Load().(string) == "write" && writeErr != nil {
 			finalErr = writeErr
+		} else if writeBeforeHeaders != nil && (errors.Is(err, io.ErrUnexpectedEOF) ||
+			errors.Is(err, net.ErrClosed) || (errors.As(err, &ne) && ne.Timeout())) {
+			finalErr = writeBeforeHeaders
 		} else {
+			s.phase.Store("read")
 			finalErr = err
 		}
 		return
+	}
+	if writeBeforeHeaders != nil {
+		// The short grace applied only to parsing headers. Use the ordinary
+		// body read timeout for the valid final response.
+		_ = conn.SetReadDeadline(time.Time{})
 	}
 	defer resp.Body.Close()
 	s.phase.Store("read")
@@ -194,11 +243,7 @@ func (s *requestState) run(in requestIn) {
 			headersB64 = append(headersB64, [2][]byte{[]byte(k), []byte(v)})
 		}
 	}
-	proto := resp.Proto
-	if proto == "" {
-		proto = "HTTP/1.1"
-	}
-	if !s.emit(event{Kind: "headers", Status: resp.StatusCode, Proto: proto, Headers: headers, HeadersB64: headersB64}) {
+	if !s.emit(event{Kind: "headers", Status: resp.StatusCode, Proto: resp.Proto, Headers: headers, HeadersB64: headersB64}) {
 		finalErr = s.ctx.Err()
 		return
 	}
@@ -218,8 +263,9 @@ func (s *requestState) run(in requestIn) {
 			default:
 			}
 			if writeCollected && writeErr == nil && finalErr == nil && s.ctx.Err() == nil &&
-				!resp.Close && !req.Close && resp.ProtoAtLeast(1, 1) && br.Buffered() == 0 && stopClose() {
-				reused = s.owner.putIdle(poolKey, conn, br)
+				!resp.Close && !req.Close && !httpguts.HeaderValuesContainsToken(req.Header.Values("Connection"), "close") &&
+				resp.ProtoAtLeast(1, 1) && reader.br.Buffered() == 0 && stopClose() {
+				reused = s.owner.putIdle(poolKey, conn, reader)
 			}
 			return
 		}
@@ -229,6 +275,64 @@ func (s *requestState) run(in requestIn) {
 		}
 	}
 }
+
+const maxResponseHeaderBytes = 1 << 20 // Wire bytes, including interim responses.
+
+var errResponseHeaderLimit = errors.New("HTTP response header limit exceeded")
+
+// Enforce the budget below bufio and net/http's MIME parser. There is one
+// reader per connection, exclusively owned by the current request. It starts
+// each header read with an empty buffer (a condition of idle reuse), and any
+// prefetched body bytes stay in that same reader after we disable the budget.
+type h1ResponseReader struct {
+	source    io.Reader
+	br        *bufio.Reader
+	remaining int // -1 when reading body or checking an idle socket.
+}
+
+func newH1ResponseReader(source io.Reader) *h1ResponseReader {
+	r := &h1ResponseReader{source: source, remaining: -1}
+	r.br = bufio.NewReaderSize(r, 32*1024)
+	return r
+}
+
+func (r *h1ResponseReader) Read(p []byte) (int, error) {
+	if r.remaining < 0 {
+		return r.source.Read(p)
+	}
+	if r.remaining == 0 {
+		return 0, errResponseHeaderLimit
+	}
+	n, err := r.source.Read(p[:min(len(p), r.remaining)])
+	r.remaining -= n
+	return n, err
+}
+
+func (r *h1ResponseReader) readFinalResponse(req *http.Request) (*http.Response, error) {
+	r.remaining = maxResponseHeaderBytes
+	defer func() { r.remaining = -1 }()
+	closeAfter := false
+	for {
+		resp, err := http.ReadResponse(r.br, req)
+		if err != nil {
+			return nil, err
+		}
+		if resp.ProtoMajor != 1 {
+			return nil, errors.New("invalid protocol version in HTTP/1 response")
+		}
+		if resp.StatusCode == http.StatusSwitchingProtocols {
+			return nil, errors.New("HTTP protocol upgrades are not supported")
+		}
+		if resp.StatusCode < 100 || resp.StatusCode >= 200 {
+			resp.Close = resp.Close || closeAfter
+			return resp, nil
+		}
+		// Interim responses have no body. Keep the same buffer, total header
+		// budget and header wait timer until the final status arrives.
+		closeAfter = closeAfter || resp.Close
+	}
+}
+
 func (s *requestState) readGuard(timeout float64) func() {
 	if timeout <= 0 {
 		return func() {}
@@ -292,7 +396,10 @@ func (d *resolvedDialer) DialContext(ctx context.Context, network, address strin
 		if len(d.ips) > 0 && net.ParseIP(ip) == nil {
 			return nil, errors.New("dial_ips must contain IP literals")
 		}
-		conn, err := (&net.Dialer{KeepAlive: 30 * time.Second}).DialContext(ctx, network, net.JoinHostPort(ip, port))
+		dialer := net.Dialer{KeepAliveConfig: net.KeepAliveConfig{
+			Enable: true, Idle: 15 * time.Second, Interval: 5 * time.Second, Count: 3,
+		}, Control: tcpUserTimeout}
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
 		if err == nil {
 			return conn, nil
 		}
@@ -443,7 +550,7 @@ const (
 
 type idleH1Conn struct {
 	conn     net.Conn
-	br       *bufio.Reader
+	reader   *h1ResponseReader
 	lastUsed time.Time
 }
 
@@ -454,13 +561,13 @@ func (ic *idleH1Conn) close() {
 }
 
 func (ic *idleH1Conn) probeAlive() bool {
-	if ic.conn == nil || ic.br == nil || ic.br.Buffered() > 0 {
+	if ic.conn == nil || ic.reader == nil || ic.reader.br.Buffered() > 0 {
 		return false
 	}
 	if err := ic.conn.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
 		return false
 	}
-	_, err := ic.br.Peek(1)
+	_, err := ic.reader.br.Peek(1)
 	_ = ic.conn.SetReadDeadline(time.Time{})
 	if err == nil {
 		return false
@@ -511,8 +618,8 @@ func (c *clientState) takeIdle(key string) *idleH1Conn {
 	return chosen
 }
 
-func (c *clientState) putIdle(key string, conn net.Conn, br *bufio.Reader) bool {
-	if conn == nil || br == nil {
+func (c *clientState) putIdle(key string, conn net.Conn, reader *h1ResponseReader) bool {
+	if conn == nil || reader == nil {
 		return false
 	}
 	c.mu.Lock()
@@ -522,7 +629,7 @@ func (c *clientState) putIdle(key string, conn net.Conn, br *bufio.Reader) bool 
 	}
 	c.idle[key] = append(c.idle[key], &idleH1Conn{
 		conn:     conn,
-		br:       br,
+		reader:   reader,
 		lastUsed: time.Now(),
 	})
 	c.mu.Unlock()

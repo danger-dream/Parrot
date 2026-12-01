@@ -5,17 +5,17 @@
       "glibc_min": "2.34",
       "go_version": "go1.24.4",
       "path": "prebuilt/linux_amd64/libparrot_go_tls_client.so",
-      "sha256": "3e73f7e56ad35815954b00da8ce6b6ce6d6c29a243993415f60741d8f2d8aeb2"
+      "sha256": "bbae052543761571cdbf219935d436247318fb6096121155dc6215d0df6eeb05"
     },
     "arm64": {
       "compiler": "aarch64-linux-gnu-gcc",
       "glibc_min": "2.34",
       "go_version": "go1.24.4",
       "path": "prebuilt/linux_arm64/libparrot_go_tls_client.so",
-      "sha256": "05f924448dc0edf834f9089be3d32c964b63d154858acd3a5afaefde1861dfaa"
+      "sha256": "736d3562e885f48609aef3b446f4219343ce6b5df593bc4ca2e23b209d402d6e"
     }
   },
   "schema": 1,
-  "source_sha256": "bc2d8261bab4c4eef526df1fec0ad79949549479a4d9f5385b5ffe8bc004a0b0",
-  "version": "0.3.0"
+  "source_sha256": "d2eda15a5a7de128442aa60cf61fadc4e44f50c772f6cf8eee539778384fa318",
+  "version": "0.3.2"
 }

@@ -6,7 +6,7 @@ OAuth contract:
   - authorize: https://accounts.google.com/o/oauth2/v2/auth
   - token:     https://oauth2.googleapis.com/token
   - userinfo:  https://www.googleapis.com/oauth2/v2/userinfo?alt=json
-  - project:   POST cloudcode-pa.googleapis.com/v1internal:loadCodeAssist
+  - project:   POST daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist (or account request_base_url)
   - onboard:   POST daily-cloudcode-pa.googleapis.com/v1internal:onboardUser
   - credits:   same loadCodeAssist, ``paidTier.availableCredits`` / ``GOOGLE_ONE_AI``
 
@@ -30,6 +30,8 @@ import secrets
 import time
 from datetime import datetime, timezone
 from typing import Any
+
+import httpx
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from .. import network
@@ -93,23 +95,119 @@ def _mock_mode_enabled() -> bool:
 def _ag_cfg() -> dict[str, Any]:
     try:
         from .. import config
-        cfg = config.get().get("antigravityOAuth") or {}
+        cfg = config.get().get("antigravityOAuth")
+        if isinstance(cfg, dict):
+            return cfg
+        default_cfg = config.DEFAULT_CONFIG.get("antigravityOAuth")
+        return default_cfg if isinstance(default_cfg, dict) else {}
     except Exception:
         return {}
-    return cfg if isinstance(cfg, dict) else {}
+
+
+def resolve_tls_fingerprint(section: Any) -> tuple[bool, str]:
+    """Resolve effective (enabled, profile) from an ``antigravityOAuth`` section.
+
+    Only an explicit boolean ``false`` disables TLS fingerprinting. Malformed or
+    missing values default to enabled with ``DEFAULT_TLS_PROFILE``, and legacy
+    profiles (``""``, ``chrome131``, ``antigravity-ls-2.22.0``) converge onto
+    ``DEFAULT_TLS_PROFILE``. Unknown explicit profiles are preserved so callers
+    fail closed instead of silently downgrading to ordinary TLS.
+    """
+    if not isinstance(section, dict):
+        return True, DEFAULT_TLS_PROFILE
+    raw_fp = section.get("tlsFingerprint")
+    if not isinstance(raw_fp, dict):
+        return (False if raw_fp is False else True), DEFAULT_TLS_PROFILE
+    enabled = False if raw_fp.get("enabled") is False else True
+    profile = str(raw_fp.get("profile") or "").strip()
+    if profile in {"", "chrome131", "antigravity-ls-2.22.0"}:
+        profile = DEFAULT_TLS_PROFILE
+    return enabled, profile
 
 
 def request_sync(method: str, url: str, *, single_attempt: bool = False, **kwargs):
+    from .. import oauth_manager
+    account_key = str(kwargs.get("proxy_channel") or "").removeprefix("oauth:")
+    base, _, rpc = url.rpartition(f"/{API_VERSION}:")
+    control = rpc in {"loadCodeAssist", "retrieveUserQuotaSummary", "fetchAvailableModels", "claimBankedQuotaReset"}
+    headers = kwargs.get("headers") or {}
+    bearer = str(headers.get("authorization") or headers.get("Authorization") or "").removeprefix("Bearer ")
+    account = oauth_manager.get_account(account_key) if control and account_key and bearer else None
+    state_key = oauth_manager.account_state_key(account) if account else None
+
+    def observe(response):
+        if state_key is None:
+            return response
+        status = getattr(response, "status_code", None)
+        # Observe the original trusted RPC response, before discovery wraps
+        # errors or a partial quota snapshot can be mistaken for recovery.
+        if isinstance(status, int) and (200 <= status < 300 or status >= 400):
+            try:
+                raw = response.json()
+            except (AttributeError, ValueError):
+                return response
+            if not isinstance(raw, dict):
+                return response
+            if not isinstance(raw.get("error"), dict):
+                raw = raw.get("response")
+                if not isinstance(raw, dict) or not isinstance(raw.get("error"), dict):
+                    return response
+            from ..antigravity.quota import freeze_account_validation
+            from ..providers.antigravity_errors import parse_antigravity_error
+            signal = parse_antigravity_error(raw, http_status=status)
+            error = httpx.HTTPStatusError("Antigravity control plane rejected the request",
+                                          request=httpx.Request(method, url), response=response)
+            # Quota RPCs also have an established legacy validationRequired
+            # diagnostic (reason in metadata or exact upstream marker).
+            if (rpc in {"loadCodeAssist", "retrieveUserQuotaSummary"}
+                    and _safe_quota_error(error)["validation_required"]):
+                signal["classification"] = "validation_required"
+            if signal["classification"] == "validation_required":
+                freeze_account_validation(account_key, signal, expected_state_key=state_key,
+                                          base_url=base, access_token=bearer)
+                if 200 <= status < 300:
+                    raise error
+        return response
+
+    def validate():
+        oauth_manager.validate_antigravity_automatic_request(account_key)
+        oauth_manager.validate_antigravity_business_refresh(account_key)
+
+    validate()
+    extensions = dict(kwargs.get("extensions") or {})
     if single_attempt:
         kwargs["single_attempt"] = True
-    fingerprint = _ag_cfg().get("tlsFingerprint") or {}
-    if isinstance(fingerprint, dict) and fingerprint.get("enabled"):
-        profile = str(fingerprint.get("profile") or DEFAULT_TLS_PROFILE).strip()
-        if profile in {"", "chrome131", "antigravity-ls-2.22.0", DEFAULT_TLS_PROFILE}:
-            from ..transports.go_tls import request_sync as go_request_sync
-            return go_request_sync(method, url, **kwargs)
+    fp_enabled, fp_profile = resolve_tls_fingerprint(_ag_cfg())
+    if fp_enabled:
+        from ..transports.fingerprint import validate_profile
+        validate_profile(fp_profile)
+        from ..transports.go_tls import request_sync as go_request_sync
+        previous = extensions.get("parrot_before_native_handoff")
+
+        def native_handoff():
+            validate()
+            if previous is not None:
+                previous()
+            validate()
+
+        extensions["parrot_before_native_handoff"] = native_handoff
+        kwargs["extensions"] = extensions
+        return observe(go_request_sync(method, url, **kwargs))
+    previous_trace = extensions.get("trace")
+
+    def trace(name, info):
+        sending = name in {"http11.send_request_headers.started", "http2.send_request_headers.started"}
+        if sending:
+            validate()
+        if previous_trace is not None:
+            previous_trace(name, info)
+        if sending:
+            validate()
+
+    extensions["trace"] = trace
+    kwargs["extensions"] = extensions
     request = network.get_sync if method.upper() == "GET" else network.post_sync
-    return request(url, **kwargs)
+    return observe(request(url, **kwargs))
 
 
 def _cfg_str(*keys: str, default: str) -> str:
@@ -195,7 +293,7 @@ def image_models() -> list[str]:
 
 
 def request_api_base_url() -> str:
-    """generateContent default: daily first, prod reserved for loadCodeAssist."""
+    """Default Antigravity Cloud Code endpoint (personal/Pro/Ultra use daily)."""
     return daily_api_base_url()
 
 
@@ -206,7 +304,7 @@ def effective_request_base_url(account: dict) -> str:
     stored = str(account.get("request_base_url") or account.get("requestBaseUrl") or "").rstrip("/")
     prod = str(cfg.get("apiBaseUrl") or api_base_url()).rstrip("/")
     legacy = str(account.get("base_url") or account.get("baseUrl") or "").rstrip("/")
-    if not stored and legacy and legacy != prod:
+    if not stored and legacy and legacy not in {API_ENDPOINT, prod}:
         stored = legacy
     return str(stored or cfg.get("dailyApiBaseUrl") or request_api_base_url()).rstrip("/")
 
@@ -218,7 +316,13 @@ def model_at_generation_endpoint(account: dict, model: str) -> bool:
     record = next((r for r in records if isinstance(r, dict) and r.get("id") == model), None) if isinstance(records, list) else None
     if ag_catalog.disabled(model, record or {}):
         return False
-    if not record or "antigravitySources" not in record:
+    if not record:
+        return not (
+            isinstance(catalog, dict)
+            and catalog.get("antigravityCatalogComplete") is True
+            and catalog.get("antigravityGenerationBaseUrl") == effective_request_base_url(account)
+        )
+    if "antigravitySources" not in record:
         return True
     base = effective_request_base_url(account)
     if catalog.get("antigravityGenerationBaseUrl") != base:
@@ -288,8 +392,9 @@ def stream_generate_content_url() -> str:
     return f"{request_api_base_url()}/{API_VERSION}:streamGenerateContent?alt=sse"
 
 
-def load_code_assist_url() -> str:
-    return f"{api_base_url()}/{API_VERSION}:loadCodeAssist"
+def load_code_assist_url(account: dict | None = None, *, base_url: str | None = None) -> str:
+    base = base_url or (effective_request_base_url(account) if isinstance(account, dict) else request_api_base_url())
+    return f"{base}/{API_VERSION}:loadCodeAssist"
 
 
 def _quota_account(account_key: str = "", account: dict | None = None) -> dict | None:
@@ -620,7 +725,7 @@ def load_code_assist_sync(access_token: str, *, account_key: str = "", url: str 
     if not token:
         raise ValueError("antigravity loadCodeAssist: missing access token")
     resp = request_sync("POST",
-        url or load_code_assist_url(),
+        url or load_code_assist_url(_quota_account(account_key)),
         json={"metadata": {"ideType": "ANTIGRAVITY"}},
         headers=_auth_headers(token),
         timeout=_API_HTTP_TIMEOUT,
@@ -1086,6 +1191,8 @@ def _safe_quota_error(exc: Exception) -> dict[str, Any]:
         except Exception:
             payload = None
     error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict) and isinstance(payload, dict) and isinstance(payload.get("response"), dict):
+        error = payload["response"].get("error")
     error = error if isinstance(error, dict) else {}
     status = str(error.get("status") or "").strip() or None
     code = error.get("code")
@@ -1177,8 +1284,19 @@ def claim_banked_quota_reset_sync(access_token: str, *, account_key: str, base_u
     """Send one Claim to the already verified route. Never redirect or retry."""
     if _mock_mode_enabled() or not all((access_token, base_url, project_id, reset_id, request_id)):
         raise ValueError("Antigravity Claim route or credentials unavailable")
+    from ..antigravity.quota import guard_account_validation
+
+    def validate():
+        guard_account_validation(account_key)
+
+    def trace(name, _info):
+        if name in {"http11.send_request_headers.started", "http2.send_request_headers.started"}:
+            validate()
+
+    validate()
     response = request_sync(
         "POST", f"{base_url}/{API_VERSION}:claimBankedQuotaReset", single_attempt=True,
+        extensions={"trace": trace, "parrot_before_native_handoff": validate},
         headers=_auth_headers(access_token),
         json={"project": project_id, "resetId": reset_id, "requestId": request_id},
         timeout=_API_HTTP_TIMEOUT, proxy_purpose="oauth_antigravity", proxy_channel=f"oauth:{account_key}",

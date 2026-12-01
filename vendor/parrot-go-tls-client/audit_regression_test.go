@@ -7,11 +7,13 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -103,6 +105,85 @@ func TestAuditLargeResponseAndRawHeaders(t *testing.T) {
 		t.Fatalf("bytes=%d dupes=%d", len(all), dupes)
 	}
 }
+func TestH1ProvisionalResponsesBeforeFinal(t *testing.T) {
+	url, cfg, _ := auditRawH1(t, []string{"http/1.1"}, func(c net.Conn) {
+		if _, err := http.ReadRequest(bufio.NewReader(c)); err != nil {
+			return
+		}
+		_, _ = io.WriteString(c, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"+
+			"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfinal")
+	})
+	s := requestFor(t, cfg, requestIn{Method: "GET", URL: url, Timeout: 2, ReadTimeout: 1})
+	es, end := auditDrain(t, s)
+	var body []byte
+	headers := 0
+	for _, e := range es {
+		if e.Kind == "headers" {
+			headers++
+			if e.Status != 200 || e.Proto != "HTTP/1.1" || len(e.Headers) != 1 || e.Headers[0][0] != "Content-Length" {
+				t.Fatalf("not the final header block: %+v", e)
+			}
+		}
+		body = append(body, e.Data...)
+	}
+	if headers != 1 || end.Kind != "eof" || string(body) != "final" {
+		t.Fatalf("headers=%d end=%+v body=%q", headers, end, body)
+	}
+}
+
+func TestH1ResponseHeaderBudget(t *testing.T) {
+	for _, tt := range []struct{ name, wire string }{
+		{"single block", "HTTP/1.1 200 OK\r\nX-Big: " + strings.Repeat("a", maxResponseHeaderBytes) + "\r\nContent-Length: 0\r\n\r\n"},
+		{"cumulative", "HTTP/1.1 103 Early Hints\r\nX-Hint: " + strings.Repeat("a", maxResponseHeaderBytes/2) + "\r\n\r\n" +
+			"HTTP/1.1 200 OK\r\nX-Big: " + strings.Repeat("b", maxResponseHeaderBytes/2) + "\r\nContent-Length: 0\r\n\r\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			url, cfg, count := auditRawH1(t, []string{"http/1.1"}, func(c net.Conn) {
+				if _, err := http.ReadRequest(bufio.NewReader(c)); err == nil {
+					_, _ = io.WriteString(c, tt.wire)
+				}
+			})
+			s := requestFor(t, cfg, requestIn{Method: "GET", URL: url, Timeout: 2, ReadTimeout: 1})
+			es, end := auditDrain(t, s)
+			for _, e := range es {
+				if e.Kind == "headers" || e.Kind == "data" {
+					t.Fatalf("oversized headers exposed: kind=%s status=%d", e.Kind, e.Status)
+				}
+			}
+			if end.Kind != "error" || end.Code != "read" || end.Message != errResponseHeaderLimit.Error() || !end.Dispatched || count.Load() != 1 {
+				t.Fatalf("want a dispatched read failure without replay, got %+v (dialed %d)", end, count.Load())
+			}
+		})
+	}
+}
+
+func TestH1FinalHeaderWaitAndUpgrade(t *testing.T) {
+	for _, status := range []int{103, 101} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			url, cfg := localServer(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(status)
+				if status == 103 {
+					<-r.Context().Done()
+				}
+			})
+			s := requestFor(t, cfg, requestIn{Method: "GET", URL: url, Timeout: 2, ReadTimeout: .1})
+			es, end := auditDrain(t, s)
+			for _, e := range es {
+				if e.Kind == "headers" {
+					t.Fatalf("unexpected header event: %+v", e)
+				}
+			}
+			want := "read_timeout"
+			if status == 101 {
+				want = "read"
+			}
+			if end.Kind != "error" || end.Code != want || !end.Dispatched {
+				t.Fatalf("want dispatched %s, got %+v", want, end)
+			}
+		})
+	}
+}
+
 func TestAuditHeaderWaitCancelAndTotal(t *testing.T) {
 	url, cfg := localServer(t, func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
 	for _, mode := range []string{"read", "total", "cancel"} {
@@ -130,6 +211,114 @@ func TestAuditHeaderWaitCancelAndTotal(t *testing.T) {
 		})
 	}
 }
+func TestH1InvalidHostFailsBeforeDialOrDispatch(t *testing.T) {
+	target, cfg, accepted := auditRawH1(t, []string{"http/1.1"}, func(c net.Conn) {
+		// Even a peer which sends no response must not delay a local error.
+		_, _ = io.Copy(io.Discard, c)
+	})
+	s := requestFor(t, cfg, requestIn{Method: "GET", URL: target, Timeout: .5,
+		ReadTimeout: .05, WriteTimeout: .05, Headers: [][2]string{{"Host", "xn--0.café.example"}}})
+	es, end := auditDrain(t, s)
+	if len(es) != 0 || end.Code != "invalid_request" || end.Phase != "setup" || end.Dispatched || accepted.Load() != 0 {
+		t.Fatalf("want pre-send local failure without dial, got %+v (events=%+v, dials=%d)", end, es, accepted.Load())
+	}
+}
+
+var errAuditBodyWrite = errors.New("fixture upload write failed")
+
+type auditFailBodyWriteConn struct {
+	net.Conn
+	wrote  bool // Only the upload goroutine writes.
+	failed chan struct{}
+}
+
+func (c *auditFailBodyWriteConn) Write(p []byte) (int, error) {
+	if c.wrote {
+		close(c.failed)
+		return 0, errAuditBodyWrite
+	}
+	c.wrote = true
+	return c.Conn.Write(p)
+}
+
+func TestH1WriteFailureCoordinatesWithResponseRead(t *testing.T) {
+	for _, mode := range []string{"silent_peer", "response_after_write_error", "response_during_blocked_upload"} {
+		t.Run(mode, func(t *testing.T) {
+			// Use a duplex pipe to independently control the fate of the upload
+			// and the response. A TCP reset would abort both directions at once.
+			wire, peer := net.Pipe()
+			defer peer.Close()
+			_ = peer.SetDeadline(time.Now().Add(3 * time.Second))
+			var conn net.Conn = wire
+			var failed chan struct{}
+			if mode != "response_during_blocked_upload" {
+				failed = make(chan struct{})
+				conn = &auditFailBodyWriteConn{Conn: wire, failed: failed}
+			}
+			target, _ := url.Parse("https://127.0.0.1:1/")
+			cid := newClient(clientConfig{})
+			t.Cleanup(func() { closeClient(cid) })
+			owner := handles.clients[cid]
+			if !owner.putIdle(originPoolKey(target, nil), conn, newH1ResponseReader(conn)) {
+				t.Fatal("could not install fixture connection")
+			}
+			peerDone := make(chan error, 1)
+			go func() {
+				if _, err := http.ReadRequest(bufio.NewReader(peer)); err != nil {
+					peerDone <- err
+					return
+				}
+				if mode == "silent_peer" {
+					// Keep the read side alive until the transport closes it.
+					_, err := io.Copy(io.Discard, peer)
+					peerDone <- err
+					return
+				}
+				if failed != nil {
+					select {
+					case <-failed:
+					case <-time.After(time.Second):
+						peerDone <- errors.New("fixture write did not fail")
+						return
+					}
+				}
+				_, err := io.WriteString(peer, "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 8\r\n\r\n")
+				if err == nil {
+					// Body arrives after both the upload timer and write-error
+					// header grace; neither may kill an accepted final response.
+					time.Sleep(350 * time.Millisecond)
+					_, err = io.WriteString(peer, "too big!")
+				}
+				peerDone <- err
+			}()
+			in := requestIn{Method: "POST", URL: target.String(), Body: make([]byte, 64<<10), Timeout: 2, WriteTimeout: .2}
+			if mode != "silent_peer" {
+				in.ReadTimeout = 1
+			}
+			rid, err := startRequest(cid, in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			es, end := auditDrain(t, getRequest(rid))
+			if mode == "silent_peer" {
+				if end.Code != "protocol" || end.Phase != "write" || end.Message != errAuditBodyWrite.Error() || !end.Dispatched ||
+					len(es) != 1 || es[0].Kind != "dispatch" {
+					t.Fatalf("want promptly reported dispatched write error, got %+v events=%+v", end, es)
+				}
+			} else if end.Kind != "eof" || !end.Dispatched || len(es) != 3 || es[0].Kind != "dispatch" ||
+				es[1].Kind != "headers" || es[1].Status != 413 || es[2].Kind != "data" || string(es[2].Data) != "too big!" {
+				t.Fatalf("lost the valid early response or falsely reported an upload, got %+v events=%+v", end, es)
+			}
+			if err := <-peerDone; err != nil {
+				t.Fatal(err)
+			}
+			if len(owner.idle) != 0 {
+				t.Fatal("connection with unfinished upload was reused")
+			}
+		})
+	}
+}
+
 func TestAuditBlockedUploadCancelAndTimeout(t *testing.T) {
 	url, cfg, _ := auditRawH1(t, []string{"http/1.1"}, func(c net.Conn) {
 		tc := c.(*tls.Conn)
@@ -293,6 +482,34 @@ func TestAuditH1KeepAliveReuseAndStaleRecovery(t *testing.T) {
 		t.Fatalf("expected redial after server closed idle conn, handshakes=%d", handshakes.Load())
 	}
 }
+func TestH1ExplicitConnectionClosePreventsReuse(t *testing.T) {
+	var requestClose atomic.Bool
+	url, cfg, _ := auditRawH1(t, []string{"http/1.1"}, func(c net.Conn) {
+		br := bufio.NewReader(c)
+		req, err := http.ReadRequest(br)
+		if err != nil {
+			return
+		}
+		requestClose.Store(req.Close)
+		// Send an ordinary keep-alive response even when the request says
+		// close. Our client must not depend on the peer to close its socket.
+		time.Sleep(20 * time.Millisecond)
+		_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+		_, _ = br.ReadByte()
+	})
+	s := requestFor(t, cfg, requestIn{Method: "GET", URL: url, Timeout: 2,
+		Headers: [][2]string{{"Connection", "keep-alive, Close"}}})
+	_, end := auditDrain(t, s)
+	if end.Kind != "eof" || !requestClose.Load() {
+		t.Fatalf("want a successful request with explicit close, got %+v", end)
+	}
+	s.owner.mu.Lock()
+	defer s.owner.mu.Unlock()
+	if len(s.owner.idle) != 0 {
+		t.Fatal("connection was pooled despite explicit close")
+	}
+}
+
 func TestAuditSlowConsumerDoesNotReadTimeout(t *testing.T) {
 	url, cfg := localServer(t, func(w http.ResponseWriter, r *http.Request) { w.Write(bytes.Repeat([]byte("A"), 128<<10)) })
 	s := requestFor(t, cfg, requestIn{Method: "GET", URL: url, ReadTimeout: .05, Timeout: 2})

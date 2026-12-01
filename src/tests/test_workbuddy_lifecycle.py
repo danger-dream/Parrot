@@ -178,8 +178,25 @@ def test_enterprise_credit_pause_records_cycle_reset_for_reset_timer(account):
     key = om.get_account_key(entry)
     reset = "2030-01-01T00:00:00Z"
     usage = observation(key, credits={"scope": "enterprise", "reliable": True, "remaining": 0, "cycle_end": reset})
-    assert om.evaluate_and_toggle_by_usage(key, usage, fresh=True)["action"] == "disabled"
+    result = om.evaluate_and_toggle_by_usage(key, usage, fresh=True)
+    assert (result["action"], result["disabled_until"]) == ("disabled", reset)
     assert om.get_account(key)["disabled_until"] == reset
+
+
+def test_fresh_workbuddy_cycle_updates_quota_deadline_and_result(account):
+    old = (datetime.now(timezone.utc) - timedelta(seconds=15)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    new = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    om.set_disabled_by_quota(account, old)
+    usage = observation(account, credits={"scope": "personal", "reliable": True, "remaining": 0, "cycle_end": new})
+    assert om.evaluate_and_toggle_by_usage(account, usage, fresh=False)["disabled_until"] == old
+    result = om.evaluate_and_toggle_by_usage(account, usage, fresh=True)
+    assert (result["action"], result["disabled_until"]) == ("still_over_quota", new)
+    assert om.get_account(account)["disabled_until"] == new
+    usage["workbuddy"]["credits"]["cycle_end"] = old
+    assert om.evaluate_and_toggle_by_usage(account, usage, fresh=True)["disabled_until"] == new
+    assert om.get_account(account)["disabled_until"] == new
+    result = om.evaluate_and_toggle_by_usage(account, observation(account, 1), fresh=True)
+    assert (result["action"], result["disabled_until"]) == ("resumed", None)
 
 
 @pytest.mark.parametrize("values", [

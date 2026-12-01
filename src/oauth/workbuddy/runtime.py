@@ -189,18 +189,31 @@ def _evaluate_credits_locked(account_key: str, account: dict, usage: dict, *, fr
         return result
     if remaining == 0:
         result.update(any_over=True, hit_windows=["积分"])
+        resets_at = credits.get("cycle_end")
+        new_reset = oauth_manager._parse_iso(resets_at)
+        old_reset = oauth_manager._parse_iso(account.get("disabled_until"))
         if reason == "quota":
             result["action"] = "still_over_quota"
+            # A fresh reliable new cycle can extend the quota pause, never
+            # replace a known deadline with an old or missing observation.
+            if (fresh and new_reset is not None and new_reset.timestamp() * 1000 > current
+                    and (old_reset is None or new_reset > old_reset)):
+                decision = oauth_manager.set_disabled_by_quota(account_key, resets_at, renew_reset=True)
+                result["disabled_until"] = decision["disabled_until"]
         else:
-            decision = oauth_manager.set_disabled_by_quota(account_key, credits.get("cycle_end"))
-            result["action"] = "disabled" if (decision or {}).get("state") == "disabled" else "disable_failed"
+            decision = oauth_manager.set_disabled_by_quota(account_key, resets_at)
+            result.update(action="disabled" if decision["state"] == "disabled" else "disable_failed",
+                          disabled_until=decision["disabled_until"])
         return result
     if reason == "quota":
         if not fresh or expected_generation is None:
             return result
         decision = oauth_manager.set_enabled(account_key, True, reason=None,
             expected_disabled_reason="quota", expected_quota_observation_generation=expected_generation)
-        result["action"] = "resumed" if (decision or {}).get("state") == "enabled" else "resume_failed"
+        if (decision or {}).get("state") == "enabled":
+            result.update(action="resumed", disabled_until=None)
+        else:
+            result["action"] = "resume_failed"
     else:
         result["action"] = "kept_enabled"
     return result

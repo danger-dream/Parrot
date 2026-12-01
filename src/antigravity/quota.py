@@ -80,24 +80,65 @@ def is_account_validation_blocked(account_key: str) -> bool:
     return isinstance(until, (int, float)) and int(until) > int(time.time() * 1000)
 
 
+def guard_account_validation(account_key: str) -> None:
+    """Reject a prepared text or image request at the actual dispatch boundary."""
+    if is_account_validation_blocked(account_key):
+        from . import DispatchGuardError
+        raise DispatchGuardError(403, "permission_error", "Antigravity account requires verification",
+                                 code="antigravity_validation_required", scope="candidate")
+
+
+def freeze_account_validation(
+    account_key: str, signal: dict, *, expected_state_key: str | None = None,
+    base_url: str | None = None, access_token: str | None = None,
+) -> None:
+    """Persist trusted validation evidence for the account/route that received it."""
+    if signal.get("classification") != "validation_required":
+        return
+    from .. import channel_state, cooldown, oauth_manager
+    from ..oauth import antigravity as provider
+
+    with oauth_manager.account_generation_guard(expected_state_key) as current:
+        if not current:
+            return
+        if expected_state_key is not None:
+            account_key = channel_state.resolve(expected_state_key).removeprefix("oauth:")
+        account = oauth_manager.get_account(account_key)
+        if not account or oauth_manager.provider_of(account) != "antigravity":
+            return
+        base = provider.effective_request_base_url(account)
+        if ((base_url is not None and base_url != base)
+                or (access_token is not None and str(account.get("access_token") or "").strip() != access_token)):
+            return
+        key = expected_state_key or f"oauth:{account_key}"
+        state = cooldown.get_exact_state(key, cooldown.ACCOUNT_SCOPE) or {}
+        if state.get("cooldown_until") == -1:
+            return  # Preserve an existing operator/rule freeze or recorded challenge.
+        message = json.dumps({"error": {
+            "code": "antigravity_request_rejection", "classification": "validation_required",
+            "baseUrl": base, "diagnostic": signal["diagnostic"],
+        }}, separators=(",", ":"))
+        cooldown.record_error(key, cooldown.ACCOUNT_SCOPE, message, cooldown_until=-1)
+
+
 def clear_quota_pauses_for_credits(account_key: str) -> int:
     """Clear only exact-model quota pauses (never manual freezes or non-quota errors)."""
-    from .. import channel_state, cooldown
+    from .. import channel_state, config, cooldown
 
-    resolved = channel_state.resolve(f"oauth:{account_key}")
     cleared = 0
-    for entry in list(cooldown.snapshot()):
-        if not isinstance(entry, dict) or entry.get("channel_key") != resolved:
-            continue
-        if entry.get("cooldown_until") == -1:
-            continue
-        model = entry.get("model")
-        if isinstance(model, str) and model and is_quota_pause_marker(entry):
-            until = entry.get("cooldown_until")
-            if isinstance(until, (int, float)) and until > int(time.time() * 1000):
-                _record_model_quota_exhausted_until(account_key, model, int(until))
-            cooldown.clear(resolved, model, notify_recovered=False)
-            cleared += 1
+    with config.serialized_updates(), channel_state.mutation_lock:
+        resolved = channel_state.resolve(f"oauth:{account_key}")
+        for entry in cooldown.snapshot():
+            if entry["channel_key"] != resolved or entry["model"] == cooldown.ACCOUNT_SCOPE:
+                continue
+            model = entry["model"]
+            state = cooldown.get_exact_state(resolved, model) or {}
+            if state.get("cooldown_until") != -1 and not state.get("rule_id") and is_quota_pause_marker(state):
+                until = state.get("cooldown_until")
+                if isinstance(until, (int, float)) and until > int(time.time() * 1000):
+                    _record_model_quota_exhausted_until(account_key, model, int(until))
+                cooldown.clear(resolved, model, notify_recovered=False)
+                cleared += 1
     return cleared
 
 
@@ -242,6 +283,9 @@ def apply_request_429(
     signal = parse_antigravity_error(raw, http_status=http_status)
     if signal["stop_failover"]:
         return False  # Request errors must not penalize accounts or spend credits.
+    if signal["classification"] == "validation_required":
+        freeze_account_validation(account_key, signal, expected_state_key=expected_state_key, base_url=base_url)
+        return False
     with oauth_manager.account_generation_guard(expected_state_key) as current:
         if not current:
             return False
@@ -249,8 +293,8 @@ def apply_request_429(
             account_key = channel_state.resolve(expected_state_key).removeprefix("oauth:")
         account = oauth_manager.get_account(account_key)
         base = provider.effective_request_base_url(account) if account else None
-        if base_url is not None and base != base_url:
-            return False  # A result from the old route cannot pause a new route.
+        if (base_url is not None and base != base_url) or is_account_validation_blocked(account_key):
+            return False  # A stale route or response must not change a validation freeze.
         if signal["account_quota_exhausted"]:
             try:
                 oauth_manager.set_disabled_by_quota(account_key, None, observation={
@@ -261,18 +305,6 @@ def apply_request_429(
                 # Preserve failover on a failed account-state write; never log
                 # the upstream body or credentials here.
                 print(f"[antigravity] quota disable failed: {type(exc).__name__}")
-            return False
-        if signal["classification"] == "validation_required":
-            # Account-level risk challenge: freeze the entire account until manual
-            # verification/unfreeze so other models and background polling never
-            # keep hammering a challenged account.
-            message = json.dumps({"error": {
-                "code": "antigravity_request_rejection",
-                "classification": "validation_required",
-                "baseUrl": base,
-                "diagnostic": signal["diagnostic"],
-            }}, separators=(",", ":"))
-            cooldown.record_error(channel_key, cooldown.ACCOUNT_SCOPE, message, cooldown_until=-1)
             return False
         delay = signal.get("retry_after")
         if delay is None:
@@ -342,7 +374,8 @@ def apply_fresh_catalog(account: dict, catalog: dict, *, expected_state_key: str
             return
         key = channel_state.resolve(expected_state_key).removeprefix("oauth:")
         live = oauth_manager.get_account(key) or {}
-        if not live.get("enabled", True) or live.get("disabled_reason"):
+        account_paused = live.get("disabled_reason") == "quota" and not live.get("enabled", True)
+        if not account_paused and (not live.get("enabled", True) or live.get("disabled_reason")):
             return
         credits_usable = allow_credits and oauth_manager.antigravity_credits_usable(key)
         base = provider.effective_request_base_url(live)
@@ -381,7 +414,7 @@ def apply_fresh_catalog(account: dict, catalog: dict, *, expected_state_key: str
             if fraction > 0 or credits_usable:
                 if owned and (valid_window or credits_usable):
                     cooldown.clear(expected_state_key, model, notify_recovered=False)
-                elif (fraction > 0 and valid_window and isinstance(last_error_at, int)
+                elif (not account_paused and fraction > 0 and valid_window and isinstance(last_error_at, int)
                       and marker.get("code") == REQUEST_PAUSE and marker.get("classification") == "quota_exhausted"
                       and cooldown.is_blocked(expected_state_key, model)):
                     # Older markers did not record their route. Require a

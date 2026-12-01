@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+import tarfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +13,8 @@ from types import SimpleNamespace
 import pytest
 
 from src import config, drain, state_db, update_checker, update_supervisor, updater
+
+_SOURCE_RESTART = updater._src_restart
 
 
 @pytest.fixture(autouse=True)
@@ -217,6 +221,64 @@ def test_silent_source_staging_downloads_without_mutating_live_source(monkeypatc
         work.close()
 
 
+@pytest.mark.parametrize("path,install", [
+    ("vendor/parrot-go-tls-client/prebuilt/linux_amd64/libparrot_go_tls_client.so", True),
+    ("requirements.txt", True),
+    ("src/ordinary.py", False),
+])
+def test_source_update_installs_when_dependency_inputs_change(monkeypatch, tmp_path, path, install):
+    app = tmp_path / "app"
+    app.mkdir()
+    tracked = app / path
+    tracked.parent.mkdir(parents=True, exist_ok=True)
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(app), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+    git("init", "-q")
+    tracked.write_text("old dependency input\n")
+    git("add", "--", path)
+    base = git("write-tree")
+    tracked.write_text("new dependency input\n")
+    git("add", "--", path)
+    target = git("write-tree")
+    monkeypatch.setattr(updater, "_app_dir", lambda: str(app))
+    monkeypatch.setattr(updater, "_source_data_excludes", lambda: [])
+    state = {}
+    monkeypatch.setattr(updater, "load_state", lambda: state.copy())
+    monkeypatch.setattr(updater, "save_state", lambda **changes: state.update(changes))
+
+    def staged_git(args, **_):
+        if args[0] != "diff":
+            return 0, ""
+        return 0, git(*(target if arg == "HEAD" else arg for arg in args))
+
+    monkeypatch.setattr(updater, "_git", staged_git)
+
+    # Cover both the legacy immediate install path and the currently shipped
+    # deferred monitor plan. No subprocess capable of starting a service runs.
+    calls = []
+    monkeypatch.setattr(updater, "_prepare_source_dependencies", lambda: {})
+    monkeypatch.setattr(update_supervisor, "seal_dependencies", lambda snapshot: None)
+    monkeypatch.setattr(updater, "_run", lambda args, **kw: calls.append((args, kw)) or (0, ""))
+    assert updater._src_pull("v-next", prev_commit=base)[0]
+    assert [(cmd[3], kw.get("cwd")) for cmd, kw in calls] == (
+        [("install", str(app)), ("check", str(app))] if install else []
+    )
+    calls.clear()
+    (tmp_path / "faked.json").write_text(json.dumps({
+        "tar": str(tmp_path / "faked.tar.gz"), "commit": base, "version": "0.36.5",
+    }))
+    updater.save_state(backup_ref="faked", source_target_commit=target, target_tag="v-next",
+                       mode=updater.MODE_SYSTEMD)
+    plans = []
+    monkeypatch.setattr(update_supervisor, "write_json", lambda _, plan: plans.append(plan["source_update"]))
+    assert _SOURCE_RESTART()[0]
+    assert len(calls) == 1 and calls[0][0][0] == "systemd-run"
+    assert f"--property=WorkingDirectory={app}" in calls[0][0]
+    assert len(plans) == 1 and plans[0]["install"] is install
+
+
 def test_activation_fences_new_work_and_releases_on_dispatch_failure(monkeypatch):
     staged()
     notices = []
@@ -336,6 +398,109 @@ def test_dependency_install_failure_seals_and_retains_recovery_snapshot(monkeypa
     assert sealed == [snapshot]
     assert json.loads(meta.read_text())["dependencies"] == plan["dependencies"]
     assert calls[0] == ["git", "restore"]
+
+
+def test_monitor_installs_relative_vendor_from_outside_app(monkeypatch, tmp_path):
+    app = tmp_path / "checkout"
+    package = app / "vendor" / "parrot-go-tls-client"
+    package.mkdir(parents=True)
+    (app / "requirements.txt").write_text("./vendor/parrot-go-tls-client\n")
+    (package / "pyproject.toml").write_text('''[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "parrot-local-update-fixture"
+version = "1.0"
+[tool.setuptools]
+py-modules = ["parrot_local_update_fixture"]
+''')
+    (package / "parrot_local_update_fixture.py").write_text("MARKER = 'local-source'\n")
+    installed = tmp_path / "installed"
+    installed.mkdir()
+    meta = tmp_path / "backup.json"
+    meta.write_text("{}")
+    monkeypatch.chdir(tmp_path)
+    # Run real pip, but only from local sources and into this test directory.
+    for name in tuple(os.environ):
+        if name.startswith("PIP_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("PIP_CONFIG_FILE", os.devnull)
+    monkeypatch.setenv("PIP_NO_INDEX", "1")
+    monkeypatch.setenv("PIP_NO_BUILD_ISOLATION", "0")
+    monkeypatch.setenv("PIP_NO_CACHE_DIR", "1")
+    monkeypatch.setenv("PIP_TARGET", str(installed))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, (str(installed), os.environ.get("PYTHONPATH")))))
+    run = subprocess.run
+    calls = []
+
+    def observe_pip(args, **kw):
+        calls.append((args[3], kw.get("cwd")))
+        return run(args, **kw)
+
+    monkeypatch.setattr(update_supervisor.subprocess, "run", observe_pip)
+    plan = {"app": str(app), "source_update": {
+        "commands": [], "install": True, "python": sys.executable,
+        "dependency_root": str(tmp_path / "deps"), "dependency_paths": [str(installed)],
+        "meta_path": str(meta),
+    }}
+    update_supervisor.apply_source_update(plan)
+    assert calls == [("install", str(app)), ("check", str(app))]
+    assert (installed / "parrot_local_update_fixture.py").read_text() == "MARKER = 'local-source'\n"
+
+
+def test_monitor_tar_rollback_restores_managed_vendor_if_git_fails(monkeypatch, tmp_path):
+    app = tmp_path / "checkout"
+    package = app / "vendor" / "parrot-go-tls-client"
+    managed = {"transport.go": b"old source", "SOURCE.json": b"old receipt",
+               "prebuilt/linux_amd64/libparrot_go_tls_client.so": b"old native"}
+    junk = ("build/output.so", "dist/output.whl", "test/__pycache__/test.pyc",
+            "python/parrot_go_tls_client.egg-info/PKG-INFO")
+    for name, content in (managed | dict.fromkeys(junk, b"old junk")).items():
+        path = package / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    other_vendor = app / "vendor" / "other-package.txt"
+    other_vendor.write_text("unmanaged old")
+    archive = tmp_path / "source.tar.gz"
+    update_supervisor.backup_code(str(app), str(archive))
+    old_digest = update_supervisor.code_digest(str(app))
+    with tarfile.open(archive) as backup:
+        assert {m.name for m in backup.getmembers() if m.isfile()} == {
+            str((package / path).relative_to(app)) for path in managed
+        }
+
+    for name in junk:
+        (package / name).write_bytes(b"new junk")
+    other_vendor.write_text("unmanaged new")
+    assert update_supervisor.code_digest(str(app)) == old_digest
+    for name in managed:
+        path = package / name
+        path.write_bytes(b"new managed file")
+        assert update_supervisor.code_digest(str(app)) != old_digest, name
+        path.write_bytes(managed[name])
+    (package / "transport.go").unlink()
+    (package / "prebuilt/linux_amd64/libparrot_go_tls_client.so").write_bytes(b"new native")
+    (package / "added.go").write_text("new revision only")
+
+    attempts = []
+
+    def run_command(args, **kw):
+        attempts.append(args[0])
+        return SimpleNamespace(returncode=1 if args[0] == "git" else 0)
+
+    monkeypatch.setattr(update_supervisor.subprocess, "run", run_command)
+    monkeypatch.setattr(update_supervisor, "wait_health", lambda plan, version: version == "1")
+    plan = {"mode": "systemd", "service": "fake.service", "stop_timeout": 1,
+            "app": str(app), "archive": str(archive), "target_version": "2", "from_version": "1",
+            "result_path": str(tmp_path / "result.json"), "update_id": "local-rollback",
+            "rollback_commands": [["git", "restore"]]}
+    assert update_supervisor.run(plan) == "ROLLBACK"
+    assert attempts.count("git") == 1
+    assert update_supervisor.code_digest(str(app)) == old_digest
+    assert {name: (package / name).read_bytes() for name in managed} == managed
+    assert not (package / "added.go").exists()
+    assert all((package / name).read_bytes() == b"new junk" for name in junk)
+    assert other_vendor.read_text() == "unmanaged new"
 
 
 @pytest.mark.parametrize("broken", [False, True])

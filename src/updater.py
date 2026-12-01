@@ -495,11 +495,18 @@ def _src_stage(target_tag: str) -> tuple[bool, str]:
     return True, f"downloaded {target_tag}; source switch deferred until process stop"
 
 
+def _source_dependency_changes(base: str, target: str) -> bool | None:
+    """Check both the dependency manifest and its local Go TLS package."""
+    rc, diff = _git(["diff", "--name-only", "--no-renames", base, target, "--",
+                     "requirements.txt", "vendor/parrot-go-tls-client/"], timeout=30)
+    return None if rc != 0 else bool(diff.strip())
+
+
 def _src_pull(target_tag: str, prev_commit: str = "") -> tuple[bool, str]:
     """git fetch + checkout 到目标 tag。不重启。返回 (ok, detail)。
 
-    prev_commit：更新前的 commit（来自备份 meta），用于稳健地判断 requirements.txt
-    是否变化（替代脆弱的 HEAD@{1} reflog 依赖）。
+    prev_commit：更新前的 commit（来自备份 meta），用于稳健地检测依赖变化
+    （替代脆弱的 HEAD@{1} reflog 依赖）。
     """
     rollback_commit = prev_commit.strip() if prev_commit else _src_current_commit()
     rc, out = _git(["fetch", "--all", "--tags", "--prune"], timeout=180)
@@ -519,17 +526,8 @@ def _src_pull(target_tag: str, prev_commit: str = "") -> tuple[bool, str]:
         return False, f"source revision update failed: {out[:200]}"
     # 依赖变更才装：优先用备份 commit 作 diff 基准；缺失则回退 HEAD@{1}；
     # 再不行就保守地"装一次"（宁可多装也不漏依赖导致启动失败）。
-    need_install = False
-    base = prev_commit.strip() if prev_commit else ""
-    if base:
-        rc, diff = _git(["diff", "--name-only", base, "HEAD"], timeout=30)
-        need_install = (rc == 0 and "requirements.txt" in (diff or ""))
-        if rc != 0:
-            need_install = True   # diff 失败 → 保守安装
-    else:
-        rc, diff = _git(["diff", "--name-only", "HEAD@{1}", "HEAD"], timeout=30)
-        need_install = (rc != 0) or ("requirements.txt" in (diff or ""))
-    if need_install:
+    base = prev_commit.strip() or "HEAD@{1}"
+    if _source_dependency_changes(base, "HEAD") is not False:
         # Install into the interpreter actually running the service, including
         # .venv/custom venv/system installs. Never silently skip missing pip,
         # escalate privileges, or bypass externally-managed-environment guards.
@@ -537,9 +535,9 @@ def _src_pull(target_tag: str, prev_commit: str = "") -> tuple[bool, str]:
         try:
             snapshot = _prepare_source_dependencies()
             rc3, out3 = _run([sys.executable, "-m", "pip", "install", "-r",
-                              os.path.join(_app_dir(), "requirements.txt")], timeout=600)
+                              os.path.join(_app_dir(), "requirements.txt")], cwd=_app_dir(), timeout=600)
             if rc3 == 0:
-                rc3, out3 = _run([sys.executable, "-m", "pip", "check"], timeout=60)
+                rc3, out3 = _run([sys.executable, "-m", "pip", "check"], cwd=_app_dir(), timeout=60)
         except Exception as exc:
             rc3, out3 = 1, f"dependency backup/install failed: {type(exc).__name__}"
         finally:
@@ -602,15 +600,15 @@ def _src_restart() -> tuple[bool, str]:
                 _record_source_integrity_failure(integrity)
                 return False, integrity.summary
             target_commit = st["source_target_commit"]
-            rc, diff = _git(["diff", "--name-only", meta["commit"], target_commit], timeout=30)
-            if rc != 0:
+            install = _source_dependency_changes(meta["commit"], target_commit)
+            if install is None:
                 return False, "cannot verify staged dependency changes"
             paths = sysconfig.get_paths()
             plan["target_code_digest"] = st.get("source_guard_digest")
             plan["source_update"] = {
                 "commands": [["git", "-C", _app_dir(), *_source_restore_args(target_commit, meta.get("excludes", []))],
                              ["git", "-C", _app_dir(), "reset", "--soft", target_commit]],
-                "install": "requirements.txt" in diff.splitlines(),
+                "install": install,
                 "python": sys.executable,
                 "dependency_root": str(root / (ref + ".deps")),
                 "dependency_paths": list(dict.fromkeys(paths[key] for key in ("purelib", "platlib", "scripts"))),
@@ -625,6 +623,7 @@ def _src_restart() -> tuple[bool, str]:
             # A transient one-shot unit survives the target unit's stop/restart.
             rc, detail = _run(["systemd-run", "--quiet", "--collect",
                                f"--unit=parrot-update-{update_id}",
+                               f"--property=WorkingDirectory={plan['app']}",
                                f"--uid={os.getuid()}", f"--gid={os.getgid()}",
                                *command], timeout=15)
             return rc == 0, "source update monitor dispatched" if rc == 0 else detail

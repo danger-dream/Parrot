@@ -15,6 +15,7 @@ from typing import Optional
 
 from .. import cache_hints, config, json_bytes, media_config, oauth_manager
 from ..antigravity import DispatchGuardError, generation_policy, request_context
+from ..antigravity.opaque_replay import ReplayScope
 from ..oauth import antigravity as ag_provider
 from ..oauth_ids import account_key as _account_key
 from ..openai.transform import anthropic_to_responses, chat_to_responses, guard, responses_to_chat
@@ -107,16 +108,8 @@ class AntigravityOAuthChannel(Channel):
             self.max_concurrent = 0
 
         cfg = _provider_cfg()
-        fingerprint = cfg.get("tlsFingerprint") or {}
-        if not isinstance(fingerprint, dict):
-            fingerprint = {}
-        if bool(fingerprint.get("enabled", False)):
-            profile = str(fingerprint.get("profile") or ag_provider.DEFAULT_TLS_PROFILE).strip()
-            if profile in {"", "chrome131", "antigravity-ls-2.22.0"}:
-                profile = ag_provider.DEFAULT_TLS_PROFILE
-            self.tls_fingerprint = profile or None
-        else:
-            self.tls_fingerprint = None
+        fp_enabled, fp_profile = ag_provider.resolve_tls_fingerprint(cfg)
+        self.tls_fingerprint = fp_profile if fp_enabled else None
         self.base_url = ag_provider.effective_request_base_url(account)
 
         selected_models = list(account.get("models") or [])
@@ -150,6 +143,8 @@ class AntigravityOAuthChannel(Channel):
     def validate_dispatch(self, resolved_model: str, requested_models: tuple[str, ...]) -> None:
         """Recheck this prepared route after awaits; never retarget the request."""
         from .. import channel_state, model_state
+        from ..antigravity import quota as ag_quota
+        ag_quota.guard_account_validation(self.account_key)
         if channel_state.is_deleted(self.state_key):
             raise DispatchGuardError(400, "invalid_request_error", "Antigravity account generation was removed", scope="candidate")
         live = oauth_manager.get_account(self.account_key)
@@ -269,6 +264,7 @@ class AntigravityOAuthChannel(Channel):
         stream = _wants_stream(requested_body)
         identity_context = request_context.context_of(requested_body)
         principal = _request_api_key_name(requested_body)
+        opaque_scope = ReplayScope(principal, self.state_key, self.base_url)
         previous_response_id = str(requested_body.get("previous_response_id") or "") if ingress_protocol == "responses" else ""
         # Gemini inlineData cannot consume ordinary remote URLs.  Resolve them at
         # this provider boundary so other bridges retain their existing policy.
@@ -279,7 +275,7 @@ class AntigravityOAuthChannel(Channel):
         local_store_context = None
         if ingress_protocol == "responses":
             prepared, namespace_tool_map = antigravity_codec.prepare_responses_request(
-                requested_body, api_key_name=_request_api_key_name(requested_body),
+                requested_body, api_key_name=principal, opaque_scope=opaque_scope,
             )
             # Locally expanded history may contain images from another route;
             # apply the same provider image conversion as to current input.
@@ -352,7 +348,9 @@ class AntigravityOAuthChannel(Channel):
         payload = provider_registry.filter_request_payload(
             self, payload, protocol="openai-responses",
         )
-        gemini = antigravity_codec.responses_to_gemini(payload)
+        gemini = antigravity_codec.responses_to_gemini(
+            payload, opaque_scope=opaque_scope, namespace_tool_map=namespace_tool_map,
+        )
         if policy is fixed_thinking:
             generation = gemini.setdefault("generationConfig", {})
             generation["thinkingConfig"] = thinking_config
@@ -362,7 +360,9 @@ class AntigravityOAuthChannel(Channel):
         identity = None
         if not antigravity_codec.is_image_model(resolved_model):
             history_rounds, history_steps = request_context.history_progress(payload)
-            chain_query = request_context.history_chain_query(payload)
+            chain_query = request_context.history_chain_query(
+                payload, ingress=ingress_protocol, namespace_tool_map=namespace_tool_map,
+            )
             identity = request_context.next_attempt(
                 identity_context, principal=principal, account=self.state_key,
                 base_url=self.base_url, model=resolved_model,
@@ -391,7 +391,10 @@ class AntigravityOAuthChannel(Channel):
         translator_ctx["antigravity_stream"] = antigravity_codec.GeminiStreamToResponses(
             model=resolved_model,
             request_body=requested_body if ingress_protocol == "responses" else payload,
+            identity_request_body=payload,
+            identity_ingress=ingress_protocol,
             namespace_tool_map=namespace_tool_map,
+            opaque_scope=opaque_scope,
             local_store_context=local_store_context,
             request_identity=identity,
         )

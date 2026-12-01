@@ -262,6 +262,7 @@ class DirectConnector(Connector):
             stream = httpcore.SyncBackend().connect_tcp(host, port, timeout=timeout)
         except httpcore.ConnectTimeout as exc:
             raise TimeoutError(str(exc)) from exc
+        tcp_keepalive.apply(stream.get_extra_info("socket"))
         return SyncRoutedStream(stream, timeout=timeout)
 
     def create_httpx_client(self, *, byte_counter=None, timing=None, **kw) -> httpx.AsyncClient:
@@ -301,6 +302,7 @@ class SOCKS5Connector(Connector):
             )
         except httpcore.ConnectTimeout as exc:
             raise TimeoutError(str(exc)) from exc
+        tcp_keepalive.apply(stream.get_extra_info("socket"))
         routed = SyncRoutedStream(stream, timeout=timeout)
         proto = socksio.SOCKS5Connection()
         methods = [socksio.SOCKS5AuthMethod.NO_AUTH_REQUIRED]

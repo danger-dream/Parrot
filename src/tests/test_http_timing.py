@@ -273,7 +273,7 @@ async def test_ss2022_fingerprint_runtime_acquires_target_locked_bridge(monkeypa
     kwargs.update(
         channel=SimpleNamespace(
             key="oauth:antigravity:image@example.test:project",
-            tls_fingerprint="chrome131",
+            tls_fingerprint="antigravity-ls-2.36.0",
             internal_loopback=False,
         ),
         resolved_model="gemini-3.1-flash-image",
@@ -294,7 +294,7 @@ async def test_ss2022_fingerprint_runtime_acquires_target_locked_bridge(monkeypa
     host, port, timeout, timing = connector.acquire_calls[0]
     assert (host, port, timeout) == ("unit.invalid", 443, 1.5)
     assert timing.target is opened.timing
-    assert captured["profile"] == "chrome131"
+    assert captured["profile"] == "antigravity-ls-2.36.0"
     assert captured["proxy"] == connector.lease.proxy_url
     assert captured["proxy_auth"] == connector.lease.proxy_auth
     assert captured["route_owner"] is connector.lease

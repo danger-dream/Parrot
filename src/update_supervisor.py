@@ -18,9 +18,11 @@ import tarfile
 import time
 import urllib.request
 
+NATIVE_CODE_ROOT = Path("vendor/parrot-go-tls-client")
 CODE_ROOTS = frozenset({"server.py", "src", "scripts", "requirements.txt", "requirements-dev.txt",
                         "pyproject.toml", "Dockerfile", "docker-entrypoint.sh", "deploy.sh",
-                        "docker-compose.yml"})
+                        "docker-compose.yml", str(NATIVE_CODE_ROOT)})
+NATIVE_BUILD_DIRS = frozenset({"build", "dist", ".cache", ".config", ".git"})
 
 
 def write_json(path: str | Path, value: dict) -> None:
@@ -43,17 +45,30 @@ def write_json(path: str | Path, value: dict) -> None:
 def code_member(name: str, excludes=()) -> bool:
     path = Path(name)
     parts = path.parts
+    native = path.is_relative_to(NATIVE_CODE_ROOT)
+    if native and (any(p in NATIVE_BUILD_DIRS or p.endswith(".egg-info") for p in parts[2:])
+                   or parts[2:] in {("smoke", "server.crt"), ("smoke", "server.key")}):
+        return False
     return bool(parts and not path.is_absolute() and ".." not in parts
-                and parts[0] in CODE_ROOTS and "__pycache__" not in parts
+                and (parts[0] in CODE_ROOTS or native) and "__pycache__" not in parts
                 and not name.endswith((".pyc", ".db", ".db-wal", ".db-shm", ".lock"))
                 and not any(name == p or name.startswith(p.rstrip('/') + '/') for p in excludes))
+
+
+def _code_paths(root: Path):
+    for name in sorted(CODE_ROOTS):
+        path = root / name
+        # The native package is the only nested root. Do not follow a link
+        # in either component to source files outside this checkout.
+        if name == str(NATIVE_CODE_ROOT) and (path.parent.is_symlink() or path.is_symlink()):
+            continue
+        yield name, path
 
 
 def code_digest(app: str, excludes=()) -> str:
     entries = []
     root = Path(app)
-    for name in sorted(CODE_ROOTS):
-        path = root / name
+    for _, path in _code_paths(root):
         files = _files(path) if path.is_dir() else [path]
         for item in files:
             relative = str(item.relative_to(root))
@@ -66,8 +81,7 @@ def backup_code(app: str, destination: str, excludes=()) -> None:
     with tarfile.open(destination, "w:gz") as archive:
         def select(member):
             return member if code_member(member.name, excludes) and (member.isfile() or member.isdir()) else None
-        for name in sorted(CODE_ROOTS):
-            path = Path(app) / name
+        for name, path in _code_paths(Path(app)):
             if path.exists() and not path.is_symlink():
                 archive.add(path, arcname=name, filter=select)
     os.chmod(destination, 0o600)
@@ -84,6 +98,14 @@ def restore_code(app: str, archive_path: str, excludes=()) -> None:
             dest = root / member.name
             if not dest.resolve().is_relative_to(root) or any(p.is_symlink() for p in (dest, *dest.parents) if p != root.parent):
                 raise ValueError("unsafe source restore path")
+        if any(m.isdir() and Path(m.name) == NATIVE_CODE_ROOT for m in members):
+            # Remove managed files added by the failed revision too. An older
+            # archive without this directory entry does not own the subtree.
+            saved_files = {str(Path(m.name)) for m in members if m.isfile()}
+            for item in _files(root / NATIVE_CODE_ROOT):
+                name = str(item.relative_to(root))
+                if code_member(name, excludes) and name not in saved_files:
+                    item.unlink()
         for member in members:
             dest = root / member.name
             if member.isdir():
@@ -228,8 +250,8 @@ def apply_source_update(plan: dict) -> None:
     write_json(meta_path, meta)
     try:
         subprocess.run([update["python"], "-m", "pip", "install", "-r",
-                        str(Path(plan["app"]) / "requirements.txt")], timeout=600, check=True)
-        subprocess.run([update["python"], "-m", "pip", "check"], timeout=60, check=True)
+                        str(Path(plan["app"]) / "requirements.txt")], cwd=plan["app"], timeout=600, check=True)
+        subprocess.run([update["python"], "-m", "pip", "check"], cwd=plan["app"], timeout=60, check=True)
     finally:
         seal_dependencies(snapshot)
 
