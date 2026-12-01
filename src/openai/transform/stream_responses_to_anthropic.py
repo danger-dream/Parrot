@@ -118,7 +118,7 @@ class _ReasoningState:
 @dataclass
 class _ToolState:
     key: str
-    block_index: int
+    block_index: int = -1
     id: str = ""
     name: str = ""
     args: str = ""
@@ -502,7 +502,9 @@ class StreamTranslator:
         st = self._tool_state(key)
         self._update_tool_metadata(st, data, item, key)
         self._pending_tool = (key, data.get("output_index"))
-        if st.id and st.name:
+        # A bridged call's thought signature may arrive only with output_item.done,
+        # and its redacted_thinking block must precede the tool_use block.
+        if st.id and st.name and not self.allow_reasoning_bridge:
             yield from self._start_tool_if_needed(st)
 
     def _on_output_item_done(self, data: dict, item: dict) -> Iterator[bytes]:
@@ -767,7 +769,7 @@ class StreamTranslator:
     def _tool_state(self, key: str) -> _ToolState:
         st = self.state.tools.get(key)
         if st is None:
-            st = _ToolState(key=key, block_index=self.state.alloc_index())
+            st = _ToolState(key=key)
             self.state.tools[key] = st
         self.state.last_tool_key = key
         return st
@@ -782,6 +784,7 @@ class StreamTranslator:
         st.id = st.id or _gen_id("call_")
         name = st.name or "tool"
         st.started = True
+        st.block_index = self.state.alloc_index()
         yield _emit("content_block_start", {
             "type": "content_block_start",
             "index": st.block_index,
@@ -859,7 +862,8 @@ class StreamTranslator:
         yield _emit("content_block_stop", {"type": "content_block_stop", "index": st.block_index})
 
     def _stop_all_tools(self) -> Iterator[bytes]:
-        for st in sorted(self.state.tools.values(), key=lambda value: value.block_index):
+        # An open block must close before an unstarted call opens its own.
+        for st in sorted(self.state.tools.values(), key=lambda value: (not value.started, value.block_index)):
             yield from self._finish_tool(st)
             if self.state.terminal_emitted:
                 return

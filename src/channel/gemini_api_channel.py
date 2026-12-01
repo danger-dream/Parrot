@@ -13,6 +13,7 @@ from typing import Optional
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from .. import json_bytes
+from ..antigravity.opaque_replay import ReplayScope
 from ..openai.transform import anthropic_to_responses, chat_to_responses, guard, responses_to_chat
 from ..providers import gemini_codec, remote_image, registry as provider_registry
 from .base import Channel, ChannelDisplay, UpstreamRequest, build_dispatch_metadata
@@ -167,6 +168,9 @@ class GeminiApiChannel(Channel):
         translator_ctx: dict
         local_store_context = None
         api_key_name = _request_api_key_name(requested_body)
+        # Tool-call thought signatures are echoed by Anthropic clients as
+        # separate redacted_thinking blocks; restore them onto this route's calls.
+        opaque_scope = ReplayScope(api_key_name, getattr(self, "state_key", None) or self.key, self.base_url)
 
         if ingress_protocol == "responses":
             payload = requested_body
@@ -223,6 +227,8 @@ class GeminiApiChannel(Channel):
             model=resolved_model,
             omit_temperature=self.omit_temperature,
             omit_thinking=self.omit_thinking,
+            opaque_scope=opaque_scope,
+            namespace_tool_map=namespace_tool_map,
         )
 
         translator_ctx["gemini_auth_mode"] = auth_mode
@@ -231,6 +237,7 @@ class GeminiApiChannel(Channel):
             request_body=requested_body if ingress_protocol == "responses" else payload,
             namespace_tool_map=namespace_tool_map,
             local_store_context=local_store_context,
+            opaque_scope=opaque_scope,
         )
         translator_ctx["gemini_stream_requested"] = stream
 

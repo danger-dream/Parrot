@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..antigravity.opaque_replay import ReplayScope
 from . import antigravity_codec as _base
 from .antigravity_codec import (
     REQUEST_FAILURE_CODES,
@@ -58,10 +59,14 @@ def responses_to_gemini(
     model: str | None = None,
     omit_temperature: bool = False,
     omit_thinking: bool = False,
+    opaque_scope: ReplayScope | None = None,
+    namespace_tool_map: Any = None,
 ) -> dict[str, Any]:
     """Convert an internal Responses payload into a bare Gemini generateContent body."""
     effective_model = str(model or payload.get("model") or "")
-    gemini = _base.responses_to_gemini(payload, antigravity_policy=False)
+    gemini = _base.responses_to_gemini(
+        payload, antigravity_policy=False, opaque_scope=opaque_scope, namespace_tool_map=namespace_tool_map,
+    )
     if isinstance(gemini.get("contents"), list):
         gemini["contents"] = _merge_adjacent_contents(gemini["contents"])
 
