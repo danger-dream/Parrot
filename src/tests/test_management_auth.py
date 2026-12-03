@@ -118,7 +118,7 @@ def test_management_config_backfill_persists_private_key_without_printing_it(cap
             json.dump(old, stream)
         config._cache = None
         config._mtime = 0
-        loaded = config.reload()
+        loaded = config.bootstrap_and_migrate()
         key = loaded["management"]["managementKey"]
         assert key.startswith("pmk_") and len(key) == 68
         with open(config.path(), "r", encoding="utf-8") as stream:

@@ -242,14 +242,14 @@ def test_existing_disk_profile_migration_preserves_credentials_and_custom_settin
     path = tmp_path / "existing.json"
     path.write_text(json.dumps(raw), encoding="utf-8")
     monkeypatch.setattr(config, "CONFIG_PATH", str(path))
-    loaded = config._load_from_disk()
+    loaded = config._load_from_disk(persist=True)
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert loaded["antigravityOAuth"]["tlsFingerprint"] == expected
     assert loaded["oauthAccounts"] == saved["oauthAccounts"] == [account]
     assert all(loaded["antigravityOAuth"][key] == value for key, value in custom.items())
     assert saved == loaded
     serialized = path.read_bytes()
-    assert config._load_from_disk() == loaded
+    assert config._load_from_disk(persist=True) == loaded
     assert path.read_bytes() == serialized
 
 
@@ -271,9 +271,12 @@ def test_minimal_enabled_legacy_file_get_converges_control_plane_to_go(tmp_path,
     monkeypatch.setitem(sys.modules, "src.transports.go_tls", SimpleNamespace(
         request_sync=lambda *a, **kw: calls.append("go"),
     ))
+    original_bytes = path.read_bytes()
     assert config.get()["antigravityOAuth"]["tlsFingerprint"] == {"enabled": True, "profile": ag.DEFAULT_TLS_PROFILE}
     ag.request_sync("POST", "https://example.invalid/control")
     assert calls == ["go"]
+    assert path.read_bytes() == original_bytes
+    config.bootstrap_and_migrate()
     assert json.loads(path.read_text(encoding="utf-8"))["antigravityOAuth"]["tlsFingerprint"] == {
         "enabled": True, "profile": ag.DEFAULT_TLS_PROFILE,
     }
@@ -289,12 +292,12 @@ def test_new_and_upgraded_files_converge_to_current_ls_profile(tmp_path, monkeyp
     if initial is not None:
         path.write_text(json.dumps(initial), encoding="utf-8")
     monkeypatch.setattr(config, "CONFIG_PATH", str(path))
-    loaded = config._load_from_disk()
+    loaded = config._load_from_disk(persist=True)
     assert loaded["antigravityOAuth"]["tlsFingerprint"] == {
         "enabled": True, "profile": ag.DEFAULT_TLS_PROFILE,
     }
     assert json.loads(path.read_text(encoding="utf-8")) == loaded
-    assert config._load_from_disk() == loaded
+    assert config._load_from_disk(persist=True) == loaded
     assert config.DEFAULT_CONFIG["antigravityOAuth"]["tlsFingerprint"] == {
         "enabled": True, "profile": ag.DEFAULT_TLS_PROFILE,
     }
@@ -328,7 +331,7 @@ def test_stock_identity_migration_preserves_accounts_and_operator_overrides(tmp_
     monkeypatch.setattr(config, "CONFIG_PATH", str(path))
     # Start with a fully initialized file so that UA-only migrations must
     # trigger their own write, independent of the default backfill.
-    saved = config._load_from_disk()
+    saved = config._load_from_disk(persist=True)
     saved["oauth"]["mockMode"] = True
     saved["oauthAccounts"] = [account]
     saved["antigravityOAuth"].update(
@@ -341,7 +344,7 @@ def test_stock_identity_migration_preserves_accounts_and_operator_overrides(tmp_
     monkeypatch.setattr(config, "_rejected_rewrite_version", None)
     expected_ua = HUB_236_USER_AGENT if stock else saved_ua
     assert ag.request_user_agent() == expected_ua
-    loaded = config.get()
+    loaded = config.bootstrap_and_migrate()
     section = loaded["antigravityOAuth"]
     assert section["userAgent"] == expected_ua
     assert section["scope"] == (ag.SCOPES if migrate_scope else "custom-scope")
@@ -391,11 +394,14 @@ def test_malformed_antigravity_and_tls_fingerprint_config_never_silently_downgra
     monkeypatch.setattr(config, "_reload_callbacks", [])
     monkeypatch.setattr(config, "_rejected_rewrite_version", None)
 
+    original_bytes = path.read_bytes()
     loaded = config.get()
     assert loaded["antigravityOAuth"]["tlsFingerprint"] == {
         "enabled": expected_enabled,
         "profile": ag.DEFAULT_TLS_PROFILE,
     }
+    assert path.read_bytes() == original_bytes
+    loaded = config.bootstrap_and_migrate()
     assert json.loads(path.read_text(encoding="utf-8"))["antigravityOAuth"]["tlsFingerprint"] == {
         "enabled": expected_enabled,
         "profile": ag.DEFAULT_TLS_PROFILE,
@@ -480,3 +486,69 @@ def test_toggle_switch_rejects_unknown_profile_and_converges_legacy_profile(tmp_
         "enabled": True,
         "profile": ag.DEFAULT_TLS_PROFILE,
     }
+
+
+def test_newer_official_profile_rollback_uses_current_go_ls_and_keeps_disk_value(
+    tmp_path, monkeypatch, capsys,
+):
+    import json
+    from src import config
+    from src.channel import antigravity_oauth_channel as ag_channel
+    from src.management_control.oauth.backend import OAuthBackend
+    from src.transports import fingerprint, go_tls
+
+    monkeypatch.setattr(fingerprint, "_warned_newer_profiles", set())
+    newer = "antigravity-ls-2.40.0"
+    path = tmp_path / "rollback.json"
+    path.write_text(
+        json.dumps({
+            "antigravityOAuth": {
+                "enabled": True,
+                "tlsFingerprint": {"enabled": True, "profile": newer},
+            }
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(config, "CONFIG_PATH", str(path))
+    monkeypatch.setattr(config, "_cache", None)
+    monkeypatch.setattr(config, "_mtime", 0.0)
+    monkeypatch.setattr(config, "_reload_callbacks", [])
+    monkeypatch.setattr(config, "_rejected_rewrite_version", None)
+
+    # Read and startup migration both preserve the newer official profile on disk.
+    loaded = config.get()
+    assert loaded["antigravityOAuth"]["tlsFingerprint"] == {"enabled": True, "profile": newer}
+    migrated = config.bootstrap_and_migrate()
+    assert migrated["antigravityOAuth"]["tlsFingerprint"] == {"enabled": True, "profile": newer}
+    assert json.loads(path.read_text(encoding="utf-8"))["antigravityOAuth"]["tlsFingerprint"] == {
+        "enabled": True,
+        "profile": newer,
+    }
+
+    # Control plane, generation channel, and management backend all converge to Go LS.
+    monkeypatch.setattr(ag_channel.oauth_manager, "account_state_key", lambda _acc: "state-key")
+    ch = ag_channel.AntigravityOAuthChannel({"email": "u@example.invalid", "project_id": "p"})
+    assert ch.tls_fingerprint == ag.DEFAULT_TLS_PROFILE
+
+    calls = []
+    monkeypatch.setattr(go_tls, "request_sync", lambda *a, **kw: calls.append("go") or "ok")
+    monkeypatch.setattr(ag.network, "post_sync", lambda *a, **kw: calls.append("ordinary") or "ok")
+    assert ag.request_sync("POST", "https://example.invalid/control") == "ok"
+    assert calls == ["go"]
+
+    out = capsys.readouterr().out
+    assert newer in out and f"falling back to {ag.DEFAULT_TLS_PROFILE}" in out
+
+    # Disabling a newer official profile emits no extra warning and re-enabling is accepted.
+    assert ag.resolve_tls_fingerprint({"tlsFingerprint": {"enabled": False, "profile": "antigravity-ls-2.41.0"}}) == (
+        False,
+        ag.DEFAULT_TLS_PROFILE,
+    )
+    assert capsys.readouterr().out == ""
+
+    backend = OAuthBackend()
+    outcome = backend.update_settings_conditional(backend.get_settings(), antigravity_tls_fingerprint_enabled=False)
+    assert outcome["status"] == "updated"
+    outcome2 = backend.update_settings_conditional(backend.get_settings(), antigravity_tls_fingerprint_enabled=True)
+    assert outcome2["status"] == "updated"
+    assert config.get()["antigravityOAuth"]["tlsFingerprint"] == {"enabled": True, "profile": newer}

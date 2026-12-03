@@ -1,4 +1,4 @@
-"""Tests for the global Antigravity OAuth channel switch (default off + risk confirmation)."""
+"""Tests for the global Antigravity OAuth channel switch (default on + risk confirmation)."""
 from __future__ import annotations
 
 import copy
@@ -58,30 +58,43 @@ def _api_channel_entry() -> dict:
     }
 
 
-def test_default_and_migrated_configs_keep_antigravity_oauth_disabled(tmp_path, monkeypatch):
-    assert config.DEFAULT_CONFIG["antigravityOAuth"]["enabled"] is False
-    assert ag_provider.is_oauth_enabled(config.DEFAULT_CONFIG) is False
+@pytest.mark.parametrize("raw, expected", [
+    (None, True),
+    ({}, True),
+    ({"antigravityOAuth": {}}, True),
+    ({"antigravityOAuth": None}, True),
+    ({"antigravityOAuth": {"tlsFingerprint": {"enabled": True, "profile": "antigravity-ls-2.36.0"}}}, True),
+    ({"antigravityOAuth": {"enabled": "yes"}}, True),
+    ({"antigravityOAuth": {"enabled": None}}, True),
+    ({"antigravityOAuth": {"enabled": True}}, True),
+    ({"antigravityOAuth": {"enabled": False}}, False),
+])
+def test_default_and_migrated_configs_preserve_antigravity_oauth_choice(tmp_path, monkeypatch, raw, expected):
+    assert config.DEFAULT_CONFIG["antigravityOAuth"]["enabled"] is True
+    assert ag_provider.is_oauth_enabled(config.DEFAULT_CONFIG) is True
+    assert ag_provider.is_oauth_enabled(raw or {}) is expected
 
-    # Existing config with logged-in Antigravity account but missing/malformed enabled stays OFF.
-    for raw_section in (
-        {"tlsFingerprint": {"enabled": True, "profile": "antigravity-ls-2.36.0"}},
-        {"enabled": "yes"},
-        {"enabled": None},
-    ):
-        path = tmp_path / f"cfg-{abs(hash(str(raw_section)))}.json"
-        path.write_text(
-            json.dumps({
-                "oauthAccounts": [_ag_account()],
-                "antigravityOAuth": raw_section,
-            }),
-            encoding="utf-8",
-        )
-        monkeypatch.setattr(config, "CONFIG_PATH", str(path))
-        monkeypatch.setattr(config, "_cache", None)
-        monkeypatch.setattr(config, "_mtime", 0.0)
-        loaded = config.get()
-        assert loaded["antigravityOAuth"]["enabled"] is False
-        assert ag_provider.is_oauth_enabled(loaded) is False
+    path = tmp_path / "config.json"
+    if raw is not None:
+        path.write_text(json.dumps({"oauthAccounts": [_ag_account()], **raw}), encoding="utf-8")
+    original = path.read_bytes() if path.exists() else None
+    monkeypatch.setattr(config, "CONFIG_PATH", str(path))
+    monkeypatch.setattr(config, "_cache", None)
+    monkeypatch.setattr(config, "_mtime", 0.0)
+    monkeypatch.setattr(config, "_reload_callbacks", [])
+    monkeypatch.setattr(config, "_rejected_rewrite_version", None)
+
+    loaded = config.get()
+    assert loaded["antigravityOAuth"]["enabled"] is expected
+    assert ag_provider.is_oauth_enabled() is expected
+    assert DEFAULT_SETTINGS_CONTROL.get(_admin_ctx(), "channel-switches").antigravityOAuthEnabled is expected
+    assert (path.read_bytes() if path.exists() else None) == original
+
+    config.bootstrap_and_migrate()
+    assert json.loads(path.read_text(encoding="utf-8"))["antigravityOAuth"]["enabled"] is expected
+    assert config.reload()["antigravityOAuth"]["enabled"] is expected
+    if raw is not None:
+        assert config.get()["oauthAccounts"] == [_ag_account()]
 
 
 @pytest.mark.asyncio

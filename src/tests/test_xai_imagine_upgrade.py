@@ -99,7 +99,7 @@ table = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name
 assert table is None
 conn.close()
 
-loaded = config.get()
+loaded = config.bootstrap_and_migrate()
 legacy_key = loaded["apiKeys"]["legacy-client"]
 assert legacy_key["allowImages"] is True
 assert legacy_key["allowVideos"] is False

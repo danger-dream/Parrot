@@ -65,7 +65,11 @@ class OAuthBackend:
         return oauth_manager.find_exact_identity(entry)
 
     def add_account_if_absent(self, entry: dict) -> dict:
-        return oauth_manager.add_account_if_identity_absent(entry)
+        try:
+            return oauth_manager.add_account_if_identity_absent(entry)
+        except antigravity_provider.AntigravityOAuthDisabledError:
+            raise ManagementError(ManagementErrorCode.INVALID_OPERATION_STATE,
+                                  antigravity_provider.ANTIGRAVITY_DISABLED_MESSAGE) from None
 
     def commit_import_conditional(
         self,
@@ -74,19 +78,31 @@ class OAuthBackend:
         choices: dict[str, str],
     ) -> dict:
         """Delegate one-candidate import CAS/publication to the OAuth domain."""
-        return oauth_manager.commit_import_batch_if_unchanged(
-            expected_accounts, candidates, choices,
-        )
+        try:
+            return oauth_manager.commit_import_batch_if_unchanged(
+                expected_accounts, candidates, choices,
+            )
+        except antigravity_provider.AntigravityOAuthDisabledError:
+            raise ManagementError(ManagementErrorCode.INVALID_OPERATION_STATE,
+                                  antigravity_provider.ANTIGRAVITY_DISABLED_MESSAGE) from None
 
     def replace_exact_identity(self, account_id: str, entry: dict) -> dict:
-        return oauth_manager.replace_exact_identity(account_id, entry)
+        try:
+            return oauth_manager.replace_exact_identity(account_id, entry)
+        except antigravity_provider.AntigravityOAuthDisabledError:
+            raise ManagementError(ManagementErrorCode.INVALID_OPERATION_STATE,
+                                  antigravity_provider.ANTIGRAVITY_DISABLED_MESSAGE) from None
 
     def replace_exact_identity_conditional(
-        self, account_id: str, entry: dict, expected_account: dict, *, authenticated_login: bool = False,
+        self, account_id: str, entry: dict, expected_account: dict | None, *, authenticated_login: bool = False,
     ) -> dict:
-        return oauth_manager.replace_exact_identity(
-            account_id, entry, expected_account=expected_account, authenticated_login=authenticated_login,
-        )
+        try:
+            return oauth_manager.replace_exact_identity(
+                account_id, entry, expected_account=expected_account, authenticated_login=authenticated_login,
+            )
+        except antigravity_provider.AntigravityOAuthDisabledError:
+            raise ManagementError(ManagementErrorCode.INVALID_OPERATION_STATE,
+                                  antigravity_provider.ANTIGRAVITY_DISABLED_MESSAGE) from None
 
     def delete_account(self, account_id: str) -> None:
         oauth_manager.delete_account(account_id)
@@ -114,6 +130,11 @@ class OAuthBackend:
         allow_credits: bool | None = None,
     ) -> dict:
         def mutate(account: dict) -> None:
+            # This callback runs inside the domain config.update transaction.
+            if enabled is True and self.provider_of(account) == "antigravity":
+                if not antigravity_provider.is_oauth_enabled():
+                    raise ManagementError(ManagementErrorCode.INVALID_OPERATION_STATE,
+                                          antigravity_provider.ANTIGRAVITY_DISABLED_MESSAGE)
             if display_name is not None:
                 if display_name:
                     account["label"] = display_name
@@ -182,7 +203,11 @@ class OAuthBackend:
         *,
         reason: str | None = None,
     ) -> None:
-        oauth_manager.set_enabled(account_id, enabled, reason=reason)
+        try:
+            oauth_manager.set_enabled(account_id, enabled, reason=reason)
+        except antigravity_provider.AntigravityOAuthDisabledError:
+            raise ManagementError(ManagementErrorCode.INVALID_OPERATION_STATE,
+                                  antigravity_provider.ANTIGRAVITY_DISABLED_MESSAGE) from None
 
     def update_max_concurrent(self, account_id: str, value: int) -> None:
         oauth_manager.update_max_concurrent(account_id, value)
@@ -303,15 +328,27 @@ class OAuthBackend:
 
     def antigravity_reset_refresh(self, account: dict) -> dict:
         from src.oauth import antigravity_reset
-        return antigravity_reset.refresh_status(account)
+        try:
+            return antigravity_reset.refresh_status(account)
+        except antigravity_provider.AntigravityOAuthDisabledError:
+            raise ManagementError(ManagementErrorCode.INVALID_OPERATION_STATE,
+                                  antigravity_provider.ANTIGRAVITY_DISABLED_MESSAGE) from None
 
     def antigravity_reset_prepare(self, account: dict, reset_id: str, *, clock):
         from src.oauth import antigravity_reset
-        return antigravity_reset.prepare(account, reset_id, clock=clock)
+        try:
+            return antigravity_reset.prepare(account, reset_id, clock=clock)
+        except antigravity_provider.AntigravityOAuthDisabledError:
+            raise ManagementError(ManagementErrorCode.INVALID_OPERATION_STATE,
+                                  antigravity_provider.ANTIGRAVITY_DISABLED_MESSAGE) from None
 
     def antigravity_reset_execute(self, plan: dict, *, expires_at, clock) -> dict:
         from src.oauth import antigravity_reset
-        return antigravity_reset.execute(plan, expires_at=expires_at, clock=clock)
+        try:
+            return antigravity_reset.execute(plan, expires_at=expires_at, clock=clock)
+        except antigravity_provider.AntigravityOAuthDisabledError:
+            raise ManagementError(ManagementErrorCode.INVALID_OPERATION_STATE,
+                                  antigravity_provider.ANTIGRAVITY_DISABLED_MESSAGE) from None
 
     async def claude_reset_status(self, account_id: str, program: str) -> dict:
         from src.oauth import claude_reset

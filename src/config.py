@@ -657,7 +657,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Antigravity / Google Code Assist OAuth。
     # 出图模型配置与账户普通对话目录独立。
     "antigravityOAuth": {
-        "enabled": False,
+        "enabled": True,
         "clientId": "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
         "clientSecret": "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",
         "redirectUri": "http://localhost:51121/oauth-callback",
@@ -841,7 +841,7 @@ def _migrate_antigravity_client_defaults(cfg: dict, raw: dict | None = None) -> 
         cfg["antigravityOAuth"] = copy.deepcopy(defaults)
         return True
     if not isinstance(section.get("enabled"), bool):
-        section["enabled"] = False
+        section["enabled"] = defaults["enabled"]
         changed = True
     raw_fp = section.get("tlsFingerprint")
     if not isinstance(raw_fp, dict):
@@ -1171,7 +1171,7 @@ def web_ui_public_url(cfg: dict | None = None) -> str:
     return value.strip() if isinstance(value, str) and valid_web_ui_url(value) else ""
 
 
-def _load_from_disk() -> dict:
+def _load_from_disk(*, persist: bool = False) -> dict:
     if not os.path.exists(CONFIG_PATH):
         initial = copy.deepcopy(DEFAULT_CONFIG)
         from .media_config import IMAGE_DEFAULT_MODELS, VIDEO_DEFAULT_MODELS
@@ -1181,49 +1181,67 @@ def _load_from_disk() -> dict:
         # keep inheriting their persisted AnySearch deadline until explicitly set.
         from .search_service import DEFAULTS as SEARCH_DEFAULTS
         initial['search']['timeoutSeconds'] = SEARCH_DEFAULTS['timeoutSeconds']
-        _normalize_management_config(initial, {})
+        if persist:
+            _normalize_management_config(initial, {})
+        else:
+            # Keep a missing managementKey absent until persisted so an interim
+            # save()/update() never turns "missing" into an explicit empty key.
+            initial["management"].pop("managementKey", None)
         _normalize_openai_oauth_config(initial)
-        _write_atomic(initial)
+        if persist:
+            _write_atomic(initial)
         return initial
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         raw = json.load(f)
     merged = _deep_merge_defaults(DEFAULT_CONFIG, raw)
     # Reject invalid rewrite rules before any migration/backfill writes.
     _workbuddy_rewrite_settings(merged)
-    # 自动升级旧式配置结构并持久化；同时把新增默认配置项写回磁盘。
-    # 这样从旧版本升级的用户不仅运行时能拿到默认值，config.json 里也会
-    # 自动出现 compactRescue / protocolBridge / openaiOAuth / anysearch 新字段，
-    # 方便后续自行编辑。
+    # Read paths only normalize in memory so external scripts or inspections
+    # never mutate a live config.json. Persistence happens explicitly via
+    # bootstrap_and_migrate() on service startup (or update()/save()).
     changed = merged != raw
-    if changed:
+    if changed and persist:
         print("[config] backfilled missing config defaults")
-    management_changed = _normalize_management_config(merged, raw)
-    if management_changed:
-        changed = True
-        print("[config] generated missing management credential")
+    management_changed = False
+    if persist:
+        if _normalize_management_config(merged, raw):
+            management_changed = True
+            changed = True
+            print("[config] generated missing management credential")
+    else:
+        raw_management = raw.get("management") if isinstance(raw, dict) else None
+        raw_management = raw_management if isinstance(raw_management, dict) else {}
+        if "managementKey" not in raw_management and isinstance(merged.get("management"), dict):
+            merged["management"].pop("managementKey", None)
     if _normalize_api_keys(merged):
         changed = True
-        print("[config] upgraded legacy apiKeys to new structure")
+        if persist:
+            print("[config] upgraded legacy apiKeys to new structure")
     if _normalize_openai_oauth_config(merged, raw):
         changed = True
-        print("[config] backfilled openaiOAuth from defaults/legacy oauth.providers.openai")
+        if persist:
+            print("[config] backfilled openaiOAuth from defaults/legacy oauth.providers.openai")
     if _retire_oauth_default_models(merged):
         changed = True
     if _migrate_antigravity_client_defaults(merged, raw):
         changed = True
     if _migrate_antigravity_image_models(merged):
         changed = True
-        print("[config] migrated Antigravity image models into unified image_models")
+        if persist:
+            print("[config] migrated Antigravity image models into unified image_models")
     if _normalize_pricing_sources(merged):
         changed = True
-        print("[config] migrated built-in pricing source from LiteLLM to models.dev")
+        if persist:
+            print("[config] migrated built-in pricing source from LiteLLM to models.dev")
     if _normalize_legacy_codex_catalogs(merged):
         changed = True
-        print("[config] preserved legacy Codex catalog wire policies")
+        if persist:
+            print("[config] preserved legacy Codex catalog wire policies")
     if _normalize_codex_device_accounts(merged):
         changed = True
-        print("[config] migrated versioned per-workspace Codex identities")
-    if changed:
+        if persist:
+            print("[config] migrated versioned per-workspace Codex identities")
+    if changed and persist:
         if not management_changed:
             _write_atomic(merged)
             return merged
@@ -1312,14 +1330,14 @@ def _current_mtime() -> float:
         return 0.0
 
 
-def _ensure_loaded(force: bool = False) -> tuple[dict, bool]:
+def _ensure_loaded(force: bool = False, *, persist: bool = False) -> tuple[dict, bool]:
     """返回 (cfg, need_fire_callbacks)。callback 由调用方在锁外触发。"""
     global _cache, _mtime, _rejected_rewrite_version
     mt = _current_mtime()
     need_reload = force or _cache is None or mt != _mtime
     if need_reload:
         try:
-            new_cache = _load_from_disk()
+            new_cache = _load_from_disk(persist=persist)
         except RewriteConfigError as exc:
             _rejected_rewrite_version = (os.path.abspath(CONFIG_PATH), mt)
             if force or _cache is None:
@@ -1359,7 +1377,7 @@ def _fire_reload_callbacks(cfg: dict) -> None:
 
 
 def get() -> dict:
-    """返回当前生效配置（dict）。每次调用检查 mtime，自动热加载。"""
+    """返回当前生效配置（dict）。每次调用检查 mtime，自动热加载；绝不写盘。"""
     with _lock:
         cfg, need_fire = _ensure_loaded()
     if need_fire:
@@ -1368,9 +1386,18 @@ def get() -> dict:
 
 
 def reload() -> dict:
-    """强制重载。"""
+    """强制重载（只读，不写盘）。"""
     with _lock:
         cfg, _ = _ensure_loaded(force=True)
+    _fire_reload_callbacks(cfg)
+    return cfg
+
+
+def bootstrap_and_migrate() -> dict:
+    """服务启动专用入口：初始化缺失配置并将默认回填与结构迁移落盘。"""
+    with _update_lifecycle_lock:
+        with _lock:
+            cfg, _ = _ensure_loaded(force=True, persist=True)
     _fire_reload_callbacks(cfg)
     return cfg
 

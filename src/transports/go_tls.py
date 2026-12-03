@@ -29,7 +29,10 @@ NATIVE_VERSION = "0.3.2"
 
 def is_go_ls_profile(profile: str | None) -> bool:
     value = str(profile or "").strip()
-    return value == PROFILE or value in LEGACY_PROFILES
+    if value == PROFILE or value in LEGACY_PROFILES:
+        return True
+    from .fingerprint import is_newer_official_profile
+    return is_newer_official_profile(value)
 
 
 def _configure_ls_httpx_headers(client: httpx.AsyncClient) -> httpx.AsyncClient:
@@ -595,6 +598,10 @@ def _return_pooled_entry(entry: _PooledClientEntry) -> bool:
 def can_use_client_pool(profile: str) -> bool:
     if not is_go_ls_profile(profile) or create_client is not _DEFAULT_CREATE_CLIENT:
         return False
+    from .fingerprint import _warn_newer_profile_once, is_newer_official_profile
+    value = str(profile or "").strip()
+    if is_newer_official_profile(value):
+        _warn_newer_profile_once(value)
     try:
         return native_client_type() is _default_native_client_type()
     except Exception:

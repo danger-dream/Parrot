@@ -416,7 +416,7 @@ def test_legacy_config_without_web_ui_loads_and_backfills_enabled(tmp_path, monk
     }
     path.write_text(json.dumps(legacy), encoding="utf-8")
     monkeypatch.setattr(config, "CONFIG_PATH", str(path))
-    loaded = config._load_from_disk()
+    loaded = config._load_from_disk(persist=True)
     assert loaded["management"]["webUi"] == {"enabled": True, "publicUrl": ""}
     assert loaded["management"]["managementKey"] == FAKE_KEY
     settings = config.management_settings(loaded)

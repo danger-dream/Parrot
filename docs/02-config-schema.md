@@ -397,6 +397,10 @@ OAuth 备用模型已退役。普通对话只使用账户 `models` 的成功同�
 
 ## 2.2 字段语义详解
 
+### Antigravity OAuth 渠道开关
+
+`antigravityOAuth.enabled` 默认 `true`。新配置及缺少该字段的旧配置默认开启，已明确设置的 `false` 会保留。用户可在「系统设置 → 渠道开关」中关闭；关闭后停止接入和使用 Antigravity OAuth（包括已登录账号），不影响 API 渠道。手动重新开启时仍需确认账号验证、限流或封禁风险。
+
 ### WorkBuddy 模板适配 `workbuddy.requestRewrite`
 
 仅作用于 **WorkBuddy OAuth 中国区 CLI**。Chat / Responses / Anthropic 的请求统一转换成 Chat payload 后、JSON 序列化前应用规则。国际区（CLI/IDE）及其他渠道均不应用；配置无需按模型重复填写。已有 CodeBuddy 身份、角色顺序、分支实际值和其他字段保持不变。

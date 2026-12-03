@@ -114,12 +114,12 @@ class AntigravityOAuthDisabledError(RuntimeError):
 
 
 def is_oauth_enabled(cfg: dict[str, Any] | None = None) -> bool:
-    """Return True only when the global Antigravity OAuth channel switch is explicitly enabled."""
+    """Default to enabled unless the global Antigravity OAuth switch is explicitly false."""
     if cfg is None:
         section = _ag_cfg()
     else:
         section = cfg.get("antigravityOAuth") if isinstance(cfg, dict) else None
-    return isinstance(section, dict) and section.get("enabled") is True
+    return not isinstance(section, dict) or section.get("enabled") is not False
 
 
 def require_oauth_enabled(cfg: dict[str, Any] | None = None) -> None:
@@ -133,8 +133,11 @@ def resolve_tls_fingerprint(section: Any) -> tuple[bool, str]:
     Only an explicit boolean ``false`` disables TLS fingerprinting. Malformed or
     missing values default to enabled with ``DEFAULT_TLS_PROFILE``, and legacy
     profiles (``""``, ``chrome131``, ``antigravity-ls-2.22.0``) converge onto
-    ``DEFAULT_TLS_PROFILE``. Unknown explicit profiles are preserved so callers
-    fail closed instead of silently downgrading to ordinary TLS.
+    ``DEFAULT_TLS_PROFILE``. Newer official ``antigravity-ls-X.Y.Z`` profiles
+    (for example after rolling back from a newer release) fall back to
+    ``DEFAULT_TLS_PROFILE`` with a warning while still using Go LS impersonation.
+    Other unknown explicit profiles are preserved so callers fail closed instead
+    of silently downgrading to ordinary TLS.
     """
     if not isinstance(section, dict):
         return True, DEFAULT_TLS_PROFILE
@@ -145,6 +148,12 @@ def resolve_tls_fingerprint(section: Any) -> tuple[bool, str]:
     profile = str(raw_fp.get("profile") or "").strip()
     if profile in {"", "chrome131", "antigravity-ls-2.22.0"}:
         profile = DEFAULT_TLS_PROFILE
+    else:
+        from ..transports.fingerprint import _warn_newer_profile_once, is_newer_official_profile
+        if is_newer_official_profile(profile):
+            if enabled:
+                _warn_newer_profile_once(profile)
+            profile = DEFAULT_TLS_PROFILE
     return enabled, profile
 
 
@@ -1417,6 +1426,9 @@ def fetch_usage_sync(access_token: str, *, account_key: str = "", base_url: str 
         if isinstance(groups, QuotaSummaryGroups):
             usage["_ag_quota_summary"] = groups.summary
         apply_quota_groups(usage, groups)
+    except AntigravityOAuthDisabledError:
+        # A local cancellation is not an upstream quota observation.
+        raise
     except Exception as exc:
         usage["antigravity"]["quota_error"] = _safe_quota_error(exc)
     return usage

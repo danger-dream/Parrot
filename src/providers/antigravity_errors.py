@@ -131,8 +131,8 @@ class GoogleErrorObservation:
     def capture(cls, error: Any) -> GoogleErrorObservation:
         return cls(copy.deepcopy(error))
 
-    def signal(self) -> dict[str, Any]:
-        return parse_antigravity_error({"error": self.error}, http_status=200)
+    def signal(self, *, retry_after: Any = None) -> dict[str, Any]:
+        return parse_antigravity_error({"error": self.error}, http_status=200, retry_after=retry_after)
 
 
 # Presentation only: these identities must never drive account/quota actions.

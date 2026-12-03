@@ -65,7 +65,7 @@ def load(provider=None, accounts=None, *, legacy=False):
             raw["openaiOAuth"] = provider
     Path(config.CONFIG_PATH).write_text(json.dumps(raw))
     config._cache = None
-    return config.get()
+    return config.bootstrap_and_migrate()
 
 
 @pytest.mark.parametrize("auto", [None, True, False])

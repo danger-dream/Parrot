@@ -259,6 +259,9 @@ def test_defaults_backfill_but_explicit_rule_lists_replace_not_merge(private_con
     path.write_text(json.dumps(old))
     loaded = config.reload()
     assert loaded["workbuddy"]["requestRewrite"] == DEFAULT_REQUEST_REWRITE
+    assert "workbuddy" not in json.loads(path.read_text())
+    migrated = config.bootstrap_and_migrate()
+    assert migrated["workbuddy"]["requestRewrite"] == DEFAULT_REQUEST_REWRITE
     assert json.loads(path.read_text())["workbuddy"]["requestRewrite"] == DEFAULT_REQUEST_REWRITE
     custom = {"enabled": True, "rules": [{"id": "only", "scope": "system_prefix_line", "match": "Old", "replace": "New"}]}
     loaded["workbuddy"]["requestRewrite"] = custom

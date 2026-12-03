@@ -48,6 +48,8 @@ from .openai import compaction_owner, deepseek_reasoning, reasoning_replay
 from .openai.recovery import capture_error_advice, remaining_retry_delay, rebuild_full_request, WS_RESET_CODES
 from .openai.transform.guard import GuardError
 from .openai.codex_identity import (
+    ACCOUNT_CONTEXTS_KEY,
+    TURN_LEASES_KEY,
     capture_turn_state_event,
     release_request_turn_serialization,
 )
@@ -1352,7 +1354,9 @@ def _antigravity_error_evidence(result: AttemptResult):
     decoder = (result.translator_ctx or {}).get("antigravity_stream")
     observation = decoder.google_error if isinstance(decoder, GeminiStreamToResponses) else None
     if isinstance(observation, GoogleErrorObservation):
-        return {"error": observation.error}, present_error(observation.signal())
+        return {"error": observation.error}, present_error(observation.signal(
+            retry_after=getattr(result, "retry_after_seconds", None),
+        ))
     raw = (getattr(result, "full_response_text", None) or getattr(result, "response_text", None)
            or result.error_detail)
     # The decoder exists before connection setup; its presence is not evidence
@@ -2664,6 +2668,9 @@ async def run_failover(
     if any(getattr(channel, "provider", "") == "workbuddy" for channel, _model in all_initial_candidates):
         from .providers.workbuddy_context import ensure_context
         body = ensure_context(body, request_id=request_id, api_key_name=api_key_name or "")
+    codex_contexts = None
+    if any(isinstance(channel, OpenAIOAuthChannel) for channel, _model in all_initial_candidates):
+        codex_contexts = body.setdefault(ACCOUNT_CONTEXTS_KEY, {})
     client_visible_model = str(
         body.get("_client_visible_model") or body.get("model") or ""
     ).strip()
@@ -2899,6 +2906,11 @@ async def run_failover(
             if ch.key in gemini_auth_override:
                 attempt_body = {**attempt_body, "_parrot_gemini_auth_mode": gemini_auth_override[ch.key]}
             attempt_body["_codex_turn_serialization_required"] = True
+            if isinstance(ch, OpenAIOAuthChannel):
+                # Replay recovery can deep-copy the body; identity still belongs to the request.
+                attempt_body[ACCOUNT_CONTEXTS_KEY] = codex_contexts
+                # Share leases with the shallow copies made by prompt rules and budget clamping.
+                attempt_body[TURN_LEASES_KEY] = {}
             attempt_handed_off = True
             with quota_recovery.bound(trial):
                 if paused_result is not None:

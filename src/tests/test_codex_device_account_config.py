@@ -473,7 +473,7 @@ def test_legacy_config_migration_is_atomic_idempotent_persistent_and_skips_unkno
         real_write(candidate)
 
     monkeypatch.setattr(config, "_write_atomic", observed)
-    first = config.reload()
+    first = config.bootstrap_and_migrate()
     accounts = {a["email"]: a for a in first["oauthAccounts"]}
     generated = accounts["legacy-default@example.test"]["codexDeviceInstallationId"]
     _assert_uuid4(generated)

@@ -25,11 +25,14 @@ def _import_modules():
 
 def _install_private_config(config, tmp_path, monkeypatch):
     path = tmp_path / "config.json"
-    old = copy.deepcopy(config.DEFAULT_CONFIG)
+    monkeypatch.setattr(config, "CONFIG_PATH", str(path))
+    monkeypatch.setattr(config, "_cache", None)
+    monkeypatch.setattr(config, "_mtime", 0.0)
+    monkeypatch.setattr(config, "_reload_callbacks", [])
+    old = copy.deepcopy(config.bootstrap_and_migrate())
     old["atomicUpdateProbe"] = {"value": "old"}
     path.write_text(json.dumps(old, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    monkeypatch.setattr(config, "CONFIG_PATH", str(path))
     monkeypatch.setattr(config, "_cache", copy.deepcopy(old))
     monkeypatch.setattr(config, "_mtime", os.path.getmtime(path))
     monkeypatch.setattr(config, "_reload_callbacks", [])

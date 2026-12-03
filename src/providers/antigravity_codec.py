@@ -744,8 +744,17 @@ def _normalize_model_parts(raw_parts: list[dict[str, Any]], *, claude: bool) -> 
                 out.append({"text": text, "thought": True})
             continue
         cloned = dict(part)
-        if pending_sig and not _part_thought_signature(cloned):
-            cloned["thoughtSignature"] = pending_sig
+        if pending_sig:
+            own_sig = _part_thought_signature(cloned)
+            if not own_sig:
+                cloned["thoughtSignature"] = pending_sig
+            elif own_sig != pending_sig:
+                # The following part already owns a different signature. Keep
+                # the thought signature separate, never on a parallel sibling.
+                if claude and out and out[-1].get("thought") is True:
+                    out[-1]["thoughtSignature"] = pending_sig
+                else:
+                    out.append({"text": "", "thoughtSignature": pending_sig})
             pending_sig = ""
         out.append(cloned)
     if pending_sig:
@@ -928,7 +937,7 @@ def responses_to_gemini(payload: dict, *, antigravity_policy: bool = True,
                 response, image_parts = _tool_output_parts(item.get("output"), antigravity_policy=antigravity_policy)
                 text_val = (
                     response["output"]
-                    if isinstance(response, dict) and set(response.keys()) == {"output"} and isinstance(response["output"], str)
+                    if antigravity_policy and isinstance(response, dict) and set(response.keys()) == {"output"} and isinstance(response["output"], str)
                     else response if isinstance(response, str) else str(response)
                 )
                 label = f"[{raw_name}]\n{text_val}" if raw_name else text_val
@@ -1377,7 +1386,8 @@ def gemini_parts_to_output_items(parts: list[Any], *, opaque_scope: ReplayScope 
 
 
 def gemini_to_responses(payload: dict, *, model: str, namespace_tool_map: Any = None,
-                        opaque_scope: ReplayScope | None = None) -> dict[str, Any]:
+                        opaque_scope: ReplayScope | None = None,
+                        antigravity_policy: bool = True) -> dict[str, Any]:
     data = unwrap_cloud_code(payload)
     candidate = {}
     candidates = data.get("candidates")
@@ -1385,7 +1395,7 @@ def gemini_to_responses(payload: dict, *, model: str, namespace_tool_map: Any = 
         candidate = candidates[0]
     content = candidate.get("content") if isinstance(candidate.get("content"), dict) else {}
     reason = candidate.get("finishReason") or candidate.get("finish_reason")
-    canned_notice = _canned_roleless_notice_error(content, reason)
+    canned_notice = _canned_roleless_notice_error(content, reason) if antigravity_policy else None
     parts = [] if canned_notice else (content.get("parts") if isinstance(content.get("parts"), list) else [])
     items = [_restore_tool_identity(item, namespace_tool_map) for item in gemini_parts_to_output_items(
         parts, opaque_scope=opaque_scope, namespace_tool_map=namespace_tool_map,
@@ -1438,7 +1448,8 @@ class GeminiStreamToResponses:
                  namespace_tool_map: Any = None, local_store_context: dict | None = None,
                  request_identity: RequestIdentity | None = None, defer_completion: bool = False,
                  identity_request_body: dict | None = None, identity_ingress: str = "responses",
-                 opaque_scope: ReplayScope | None = None):
+                 opaque_scope: ReplayScope | None = None, antigravity_policy: bool = True):
+        self.antigravity_policy = antigravity_policy
         self.opaque_scope = opaque_scope
         self.defer_completion = defer_completion
         self.request_identity = request_identity
@@ -1527,7 +1538,9 @@ class GeminiStreamToResponses:
         error = {"code": code, "message": message, "raw": self.buffer}
         if self.wire_format == "json":
             self.finished = True
-            return _json_dumps(gemini_to_responses({"error": error}, model=self.model)).encode("utf-8")
+            return _json_dumps(gemini_to_responses(
+                {"error": error}, model=self.model, antigravity_policy=self.antigravity_policy,
+            )).encode("utf-8")
         return b"".join(self._finalize(error=error))
 
     def feed(self, chunk: bytes) -> bytes:
@@ -1557,7 +1570,7 @@ class GeminiStreamToResponses:
                 from .antigravity_errors import GoogleErrorObservation
                 self.google_error = GoogleErrorObservation.capture(error)
             response = gemini_to_responses(payload, model=self.model, namespace_tool_map=self.namespace_tool_map,
-                                           opaque_scope=self.opaque_scope)
+                                           opaque_scope=self.opaque_scope, antigravity_policy=self.antigravity_policy)
             if isinstance(response.get("error"), dict) and response["error"].get("code") == "antigravity_account_restricted":
                 self.account_restricted = True
             self.request_failure = request_failure_info(response)
@@ -1653,7 +1666,7 @@ class GeminiStreamToResponses:
         if candidate.get("finishMessage"):
             self.finish_message = str(candidate["finishMessage"])
         content = candidate.get("content") if isinstance(candidate.get("content"), dict) else {}
-        canned_notice = _canned_roleless_notice_error(content, reason)
+        canned_notice = _canned_roleless_notice_error(content, reason) if self.antigravity_policy else None
         if canned_notice is not None:
             code, msg = canned_notice
             self.local_error_code = code
@@ -2116,6 +2129,7 @@ def restore_antigravity_bytes(
     *,
     converter: GeminiStreamToResponses | None,
     flush: bool = False,
+    antigravity_policy: bool = True,
 ) -> bytes:
     if converter is None:
         text = (chunk or b"").lstrip()
@@ -2126,7 +2140,7 @@ def restore_antigravity_bytes(
                 return chunk
             if isinstance(payload, dict):
                 return json.dumps(
-                    gemini_to_responses(payload, model="antigravity"),
+                    gemini_to_responses(payload, model="antigravity", antigravity_policy=antigravity_policy),
                     ensure_ascii=False,
                 ).encode("utf-8")
         return chunk

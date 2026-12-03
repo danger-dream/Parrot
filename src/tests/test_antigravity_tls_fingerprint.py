@@ -24,9 +24,43 @@ def test_default_is_enabled_and_route_boundary_is_explicit():
 def test_profile_validation_only_accepts_official_go_ls_profiles():
     assert fingerprint.validate_profile("antigravity-ls-2.36.0") == "antigravity-ls-2.36.0"
     assert fingerprint.validate_profile(" antigravity-ls-2.22.0 ") == "antigravity-ls-2.22.0"
-    for rejected in ("chrome131", "", "   ", "bad profile", "firefox120"):
+    for rejected in (
+        "chrome131", "", "   ", "bad profile", "firefox120",
+        "antigravity-ls-2.35.0", "antigravity-ls-2.99", "antigravity-ls-2.99.0-custom",
+        "operator-custom",
+    ):
         with pytest.raises(ValueError, match="unsupported TLS fingerprint profile"):
             fingerprint.validate_profile(rejected)
+
+
+def test_newer_official_go_ls_profile_falls_back_to_current_profile_with_single_warning(
+    monkeypatch, capsys,
+):
+    monkeypatch.setattr(fingerprint, "_warned_newer_profiles", set())
+    assert fingerprint.is_newer_official_profile("antigravity-ls-2.37.0") is True
+    assert fingerprint.is_newer_official_profile("antigravity-ls-3.0.0") is True
+    assert fingerprint.is_newer_official_profile("antigravity-ls-2.36.0") is False
+    assert fingerprint.is_newer_official_profile("antigravity-ls-2.35.9") is False
+    assert fingerprint.is_newer_official_profile("antigravity-ls-2.37.0-custom") is False
+    assert go_tls.is_go_ls_profile("antigravity-ls-2.37.0") is True
+    assert go_tls.is_go_ls_profile("antigravity-ls-2.35.0") is False
+
+    assert fingerprint.validate_profile(" antigravity-ls-2.37.0 ") == go_tls.PROFILE
+    out1 = capsys.readouterr().out
+    assert "antigravity-ls-2.37.0" in out1
+    assert f"falling back to {go_tls.PROFILE}" in out1
+
+    assert fingerprint.validate_profile("antigravity-ls-2.37.0") == go_tls.PROFILE
+    assert capsys.readouterr().out == ""
+
+    captured = {}
+    monkeypatch.setattr(go_tls, "create_client", lambda **kw: (captured.update(kw), "go-client")[1])
+    result = fingerprint.create_impersonated_client(
+        "antigravity-ls-2.99.0",
+        timeout=httpx.Timeout(1.0),
+    )
+    assert result == "go-client"
+    assert "antigravity-ls-2.99.0" in capsys.readouterr().out
 
 
 def test_create_impersonated_client_rejects_retired_browser_profile():

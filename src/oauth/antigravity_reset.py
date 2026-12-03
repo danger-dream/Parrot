@@ -309,7 +309,8 @@ def execute(plan: dict, *, expires_at: datetime, clock: Callable[[], datetime]) 
         prior_actions = (previous or {}).get("actions", [])
         journal = {**(previous or {}), "owner": plan["owner"], "actions": [*prior_actions, record][-_HISTORY_LIMIT:]}
         # Durable CAS under the existing account-generation guard is the
-        # dispatch boundary. A crash/cancellation after it is never 'unsent'.
+        # dispatch boundary. A crash after it is uncertain unless a local
+        # last-send guard explicitly proves that dispatch did not happen.
         _save(plan["key"], journal, previous)
     try:
         summary = provider.claim_banked_quota_reset_sync(
@@ -317,7 +318,13 @@ def execute(plan: dict, *, expires_at: datetime, clock: Callable[[], datetime]) 
             project_id=plan["project"], reset_id=reset_id, request_id=record["requestId"],
         )
     except Exception as exc:
-        if isinstance(exc, DispatchGuardError) and exc.code == "antigravity_validation_required":
+        if isinstance(exc, provider.AntigravityOAuthDisabledError):
+            # The local switch guard runs before sending Claim. Close the
+            # journal without consuming/locking the card or inventing an
+            # upstream error; the existing rejected response is retryable
+            # through a fresh plan after the channel is enabled again.
+            status, reason = "rejected", None
+        elif isinstance(exc, DispatchGuardError) and exc.code == "antigravity_validation_required":
             # This is the local last-send guard, so no Claim reached Google.
             status, reason = "rejected", "validationRequired"
         else:

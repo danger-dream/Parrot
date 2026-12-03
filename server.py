@@ -403,6 +403,8 @@ async def lifespan(app: FastAPI):
     # transition before mutable/network lifecycle setup begins.
     with startup_timing.phase("lifespan.state-db-init"):
         state_db.init()
+    with startup_timing.phase("lifespan.config-migrate"):
+        config.bootstrap_and_migrate()
     # Config migration establishes versioned identities; mirror each one into the
     # minimal durable tombstone registry before any outbound OAuth traffic.
     from src.openai.codex_identity import sync_configured_identity_tombstones

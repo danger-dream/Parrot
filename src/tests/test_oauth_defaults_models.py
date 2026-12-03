@@ -159,7 +159,10 @@ def test_load_save_migrates_only_retired_fields(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "_cache", None)
     monkeypatch.setattr(config, "_mtime", 0)
     monkeypatch.setattr(config, "_reload_callbacks", [])
-    loaded = config.get()
+    before_bytes = path.read_bytes()
+    assert_retired(config.get())
+    assert path.read_bytes() == before_bytes
+    loaded = config.bootstrap_and_migrate()
     assert_retired(loaded)
     assert_retired(json.loads(path.read_text()))
     for key, value in keep.items():

@@ -9,6 +9,7 @@ from typing import Any, Iterable
 
 from .. import state_db
 from .codex_identity import (
+    ACCOUNT_CONTEXTS_KEY,
     LogicalSession,
     RequestIdentityContext,
     owner_digest_for_workspace,
@@ -127,7 +128,7 @@ def _request_scope(identity: str, values: tuple[Any, ...]) -> tuple[str, str]:
         if not isinstance(value, dict):
             continue
         model = model or str(value.get("model") or "").strip()
-        contexts = value.get("_codex_identity_contexts")
+        contexts = value.get(ACCOUNT_CONTEXTS_KEY)
         context = contexts.get(identity) if isinstance(contexts, dict) else None
         if isinstance(context, RequestIdentityContext):
             logical_session_id = context.logical_session.session_id
@@ -140,7 +141,7 @@ def _request_context(
     for index, value in enumerate(values):
         if not isinstance(value, dict):
             continue
-        contexts = value.get("_codex_identity_contexts")
+        contexts = value.get(ACCOUNT_CONTEXTS_KEY)
         context = contexts.get(identity) if isinstance(contexts, dict) else None
         if isinstance(context, RequestIdentityContext):
             return index, value, context

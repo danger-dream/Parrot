@@ -15,7 +15,6 @@ from .antigravity_codec import (
     REQUEST_FAILURE_CODES,
     RETRYABLE_REQUEST_FAILURE_CODES,
     SKIP_THOUGHT_SIGNATURE,
-    gemini_to_responses,
     request_failure_info,
 )
 
@@ -24,7 +23,18 @@ class GeminiStreamToResponses(_base.GeminiStreamToResponses):
     """Native gateways can publish final usage after the generation finishReason."""
 
     def __init__(self, **kwargs):
-        super().__init__(defer_completion=True, **kwargs)
+        super().__init__(defer_completion=True, antigravity_policy=False, **kwargs)
+
+
+def gemini_to_responses(
+    payload: dict, *, model: str, namespace_tool_map: Any = None,
+    opaque_scope: ReplayScope | None = None,
+) -> dict[str, Any]:
+    """Native model prose is not an Antigravity control-plane notice."""
+    return _base.gemini_to_responses(
+        payload, model=model, namespace_tool_map=namespace_tool_map,
+        opaque_scope=opaque_scope, antigravity_policy=False,
+    )
 
 
 def prepare_responses_request(payload: dict, *, api_key_name: str = "") -> tuple[dict, Any]:
@@ -91,7 +101,9 @@ def restore_gemini_bytes(
     converter: GeminiStreamToResponses | None,
     flush: bool = False,
 ) -> bytes:
-    return _base.restore_antigravity_bytes(chunk, converter=converter, flush=flush)
+    return _base.restore_antigravity_bytes(
+        chunk, converter=converter, flush=flush, antigravity_policy=False,
+    )
 
 
 __all__ = [

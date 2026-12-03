@@ -51,6 +51,8 @@ from ..channel.base import Channel, UpstreamRequest, build_dispatch_metadata
 from ..channel.openai_oauth_channel import OpenAIOAuthChannel
 from . import compaction_owner
 from .codex_identity import (
+    ACCOUNT_CONTEXTS_KEY,
+    TURN_LEASES_KEY,
     RequestIdentityContext,
     acquire_request_turn_serialization,
     capture_turn_state,
@@ -2767,7 +2769,7 @@ async def _run_codex_sse_fallback_session(
         body["_codex_turn_serialization_required"] = True
         if isinstance(previous_context, RequestIdentityContext):
             context = next_request_identity_context(previous_context, body)
-            body.setdefault("_codex_identity_contexts", {})[context.account_identity.owner_digest] = context
+            body.setdefault(ACCOUNT_CONTEXTS_KEY, {})[context.account_identity.owner_digest] = context
         start_time, start_monotonic = time.time(), time.monotonic()
         deadline_ts = start_time + total
         retry_count_so_far, affinity_hit = 0, 0
@@ -2871,7 +2873,7 @@ async def _try_sse_channel(
         # The caller releases leases through body even when budget preparation
         # creates a shallow request copy. Share the actual lease map explicitly.
         if isinstance(ch, OpenAIOAuthChannel) and body.get("_codex_turn_serialization_required"):
-            body.setdefault("_codex_turn_serialization_leases", {})
+            body.setdefault(TURN_LEASES_KEY, {})
         http_body = dict(body)
         http_body["stream"] = True
         http_body = failover_runtime._apply_candidate_prompt_rules(
@@ -3817,7 +3819,7 @@ async def _relay_ws_session(
         # Success persistence reads the attempt body, including on sequential
         # creates that don't rebuild the channel request. Share its actual turn
         # context so confirmed compaction advances this session's next window.
-        body.setdefault("_codex_identity_contexts", {})[
+        body.setdefault(ACCOUNT_CONTEXTS_KEY, {})[
             current_context.account_identity.owner_digest
         ] = current_context
         identity_snapshot = current_context.snapshot()

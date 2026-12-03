@@ -1,61 +1,48 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { TriangleAlert } from '@lucide/vue'
-import { api, type Schemas } from '@/api/client'
+import type { Schemas } from '@/api/client'
 import { useResource } from '@/composables/useResource'
 import { confirmAction } from '@/stores/dialogs'
-import { toast } from '@/stores/ui'
 import { errorTitle } from '@/utils/errors'
 import SettingsSection from '@/components/ui/SettingsSection.vue'
 import Field from '@/components/ui/Field.vue'
 import Switch from '@/components/ui/Switch.vue'
+import Btn from '@/components/ui/Btn.vue'
 
 type ChannelSwitches = Schemas['ChannelSwitchSettingsData']
 const res = useResource<ChannelSwitches>('/settings/channel-switches')
 const { draft, data, dirty, loading, error } = res
 const submitting = ref(false)
-const saveError = ref('')
 
 const enablingAntigravity = computed(
   () => Boolean(draft.value && !data.value?.antigravityOAuthEnabled && draft.value.antigravityOAuthEnabled),
 )
 
 async function save(): Promise<void> {
-  if (!draft.value || !data.value || submitting.value) return
-  saveError.value = ''
+  if (!draft.value || !data.value || submitting.value || error.value) return
   const target = Boolean(draft.value.antigravityOAuthEnabled)
   const needsConfirm = !data.value.antigravityOAuthEnabled && target
-  if (needsConfirm) {
-    const ok = await confirmAction({
-      title: '确认开启 Antigravity OAuth？',
-      detail:
-        '该功能疑似会被 Google 上游检测到，开启后可能触发账号验证挑战、限流或封禁风险。\n\n' +
-        '开启后将恢复已登录 Antigravity OAuth 账号的接入，并允许新登录（API 渠道始终不受此开关影响）。请确认已知晓上述风险。',
-      confirmText: '确认开启',
-      danger: true,
-    })
-    if (!ok) return
-  }
   submitting.value = true
   try {
+    if (needsConfirm) {
+      const ok = await confirmAction({
+        title: '确认开启 Antigravity OAuth？',
+        detail:
+          '该功能疑似会被 Google 上游检测到，开启后可能触发账号验证挑战、限流或封禁风险。\n\n' +
+          '开启后将恢复已登录 Antigravity OAuth 账号的接入，并允许新登录（API 渠道始终不受此开关影响）。请确认已知晓上述风险。',
+        confirmText: '确认开启',
+        danger: true,
+      })
+      if (!ok) return
+    }
     const body: Schemas['ChannelSwitchSettingsPatch'] = needsConfirm
       ? { antigravityOAuthEnabled: true, confirmAntigravityRisk: true }
       : { antigravityOAuthEnabled: target }
-    await api.patch<ChannelSwitches>('/settings/channel-switches', body, {
-      ifMatch: data.value.revision,
-    })
-    await res.load()
-    toast(target ? 'Antigravity OAuth 已开启' : 'Antigravity OAuth 已关闭', 'success')
-  } catch (err) {
-    saveError.value = errorTitle(err)
+    await res.save(body)
   } finally {
     submitting.value = false
   }
-}
-
-function reset(): void {
-  saveError.value = ''
-  res.reset()
 }
 </script>
 
@@ -66,14 +53,17 @@ function reset(): void {
     :dirty="dirty"
     :saving="submitting"
     :loading="loading && !draft"
-    :error="saveError || (error ? errorTitle(error) : '')"
+    :error="error ? errorTitle(error) : ''"
     @save="save"
-    @reset="reset"
+    @reset="res.reset()"
   >
+    <template v-if="error" #actions>
+      <Btn size="sm" variant="ghost" :loading="loading" @click="res.load()">重试</Btn>
+    </template>
     <template v-if="draft">
       <Field
         label="Antigravity OAuth"
-        hint="默认关闭。关闭时不允许接入和使用 Antigravity OAuth（包括已登录的账号），不影响任何 API 渠道。"
+        hint="默认开启，可自行关闭。关闭时不允许接入和使用 Antigravity OAuth（包括已登录的账号），不影响任何 API 渠道。"
         inline
       >
         <Switch v-model="draft.antigravityOAuthEnabled" label="Antigravity OAuth" />

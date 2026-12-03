@@ -8,6 +8,8 @@ downgrading to ordinary TLS.
 
 from __future__ import annotations
 
+import re
+import threading
 from typing import Any, Callable
 
 import httpx
@@ -16,10 +18,40 @@ from ..antigravity.client_profile import HUB_VERSION
 
 GO_LS_PROFILE = f"antigravity-ls-{HUB_VERSION}"
 _SUPPORTED_GO_LS_PROFILES = frozenset({GO_LS_PROFILE, "antigravity-ls-2.22.0"})
+_SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
+_OFFICIAL_LS_PROFILE_RE = re.compile(
+    r"^antigravity-ls-(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$"
+)
+_hub_match = _SEMVER_RE.match(HUB_VERSION)
+if not _hub_match:
+    raise ValueError(f"invalid Antigravity HUB_VERSION: {HUB_VERSION!r}")
+_CURRENT_HUB_VERSION = tuple(int(part) for part in _hub_match.groups())
+_warned_newer_profiles: set[str] = set()
+_warn_lock = threading.Lock()
 
 
 class FingerprintBackendUnavailable(RuntimeError):
     """The configured impersonation backend cannot be constructed."""
+
+
+def is_newer_official_profile(profile: str | None) -> bool:
+    """Return True when profile is a newer official ``antigravity-ls-X.Y.Z`` tag."""
+    value = str(profile or "").strip()
+    match = _OFFICIAL_LS_PROFILE_RE.fullmatch(value)
+    if not match:
+        return False
+    return tuple(int(part) for part in match.groups()) > _CURRENT_HUB_VERSION
+
+
+def _warn_newer_profile_once(value: str) -> None:
+    with _warn_lock:
+        if value in _warned_newer_profiles:
+            return
+        _warned_newer_profiles.add(value)
+    print(
+        f"[antigravity] TLS fingerprint profile {value!r} is newer than "
+        f"supported {GO_LS_PROFILE}; falling back to {GO_LS_PROFILE}"
+    )
 
 
 def backend_available() -> bool:
@@ -40,6 +72,9 @@ def validate_profile(profile: str) -> str:
     value = str(profile or "").strip()
     if value in _SUPPORTED_GO_LS_PROFILES:
         return value
+    if is_newer_official_profile(value):
+        _warn_newer_profile_once(value)
+        return GO_LS_PROFILE
     raise ValueError(
         f"unsupported TLS fingerprint profile {value!r}; "
         f"only official Antigravity Go LS profile ({GO_LS_PROFILE}) is supported"

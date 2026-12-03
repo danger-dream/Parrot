@@ -1400,7 +1400,7 @@ def _format_antigravity_quota_groups(account_key: str, *, detail: bool) -> list[
     for group in groups:
         if not isinstance(group, dict):
             continue
-        buckets = [b for b in (group.get("buckets") or []) if isinstance(b, dict)]
+        buckets = antigravity_provider.active_quota_buckets(group)
         if not buckets:
             continue
         name = ui.escape_html(str(group.get("display_name") or "").strip() or "?")

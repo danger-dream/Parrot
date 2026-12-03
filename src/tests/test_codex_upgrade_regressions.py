@@ -56,7 +56,7 @@ def load_legacy(accounts):
         json.dump({"oauthAccounts": accounts, "channels": [],
                    "oauth": {"mockMode": True}}, f)
     config._cache = None
-    return config.get()
+    return config.bootstrap_and_migrate()
 
 
 def test_legacy_duplicate_workspace_converges_once_without_merging():
@@ -197,7 +197,7 @@ def test_old_sync_failure_bypasses_backoff_once_then_current_failure_waits():
 
 
 def test_first_install_persists_selected_profile_immediately():
-    first = config.get()
+    first = config.bootstrap_and_migrate()
     profile = codex_protocol_profile(first["openaiOAuth"])
     saved = json.loads(open(config.CONFIG_PATH, encoding="utf-8").read())
     assert saved["openaiOAuth"]["codexCliVersion"] == profile.client_version

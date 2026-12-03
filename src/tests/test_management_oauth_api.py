@@ -734,6 +734,7 @@ def test_owned_telegram_menus_have_no_direct_oauth_business_reads_or_writes():
     presentation_allowlist = {
         ("antigravity_provider", "format_credits_usage_text"),
         ("antigravity_provider", "credits_tier_label"),
+        ("antigravity_provider", "active_quota_buckets"),
     }
     violations = []
     for relative in (

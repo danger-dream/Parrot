@@ -174,7 +174,10 @@ def upgraded(released_config, tmp_path, monkeypatch):
     monkeypatch.setattr(config, "_reload_callbacks", [])
     monkeypatch.setattr(registry, "_channels", {})
     monkeypatch.setattr(registry, "_sync_state_db_with_channels", lambda: None)
-    loaded = config.reload()
+    before_bytes = path.read_bytes()
+    assert config.reload()["antigravityOAuth"]["tlsFingerprint"]["profile"] == "antigravity-ls-2.36.0"
+    assert path.read_bytes() == before_bytes
+    loaded = config.bootstrap_and_migrate()
     return raw, loaded, path
 
 
@@ -229,9 +232,11 @@ def test_release_routes_aliases_and_retirements_are_explicit(upgraded, released_
     register_factories()
     registry.rebuild_from_config()
     expected_available = (set(released_config['available']) - {'custom-claude-fallback', 'composer-2.5'}) | {'cursor-composer-2.5'}
-    # Upgraded configs default antigravityOAuth.enabled=False so AG models stay hidden until enabled.
+    assert set(registry.available_models()) == expected_available
+    config.update(lambda cfg: cfg.setdefault('antigravityOAuth', {}).update({'enabled': False}))
+    registry.rebuild_from_config()
     assert set(registry.available_models()) == expected_available - {'gemini-3-flash'}
-    config.update(lambda cfg: cfg.setdefault('antigravityOAuth', {}).update({'enabled': True}))
+    config.update(lambda cfg: cfg['antigravityOAuth'].update({'enabled': True}))
     registry.rebuild_from_config()
     assert set(registry.available_models()) == expected_available
     channel = registry.get_channel('api:release-api')

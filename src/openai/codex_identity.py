@@ -33,9 +33,9 @@ from . import codex_identity_projection as _projection
 OWNER_KIND = "chatgpt-account-id"
 SCHEMA_VERSION = 1
 ID_GENERATION_VERSION = 1
-_ACCOUNT_CONTEXTS_KEY = "_codex_identity_contexts"
+ACCOUNT_CONTEXTS_KEY = "_codex_identity_contexts"
 _NATIVE_IDENTITY_KEY = "_codex_native_identity"
-_TURN_LEASES_KEY = "_codex_turn_serialization_leases"
+TURN_LEASES_KEY = "_codex_turn_serialization_leases"
 TURN_MAPPING_TTL_SECONDS = 30 * 60
 TURN_MAPPING_MAX_ENTRIES = 4096
 
@@ -331,7 +331,7 @@ async def acquire_request_turn_serialization(
     The refresh happens after queue admission so a request that was waiting behind
     a successful compaction cannot send the stale pre-compaction window snapshot.
     """
-    leases = requested_body.setdefault(_TURN_LEASES_KEY, {})
+    leases = requested_body.setdefault(TURN_LEASES_KEY, {})
     if not isinstance(leases, dict):
         raise CodexIdentityError("invalid internal Codex turn lease map")
     key = (context.account_identity.owner_digest, context.logical_session.root_thread_id)
@@ -361,7 +361,7 @@ def release_request_turn_serialization(requested_body: Any) -> int:
     """Release every live turn lease owned by one attempt body; idempotent."""
     if not isinstance(requested_body, MutableMapping):
         return 0
-    leases = requested_body.pop(_TURN_LEASES_KEY, None)
+    leases = requested_body.pop(TURN_LEASES_KEY, None)
     if not isinstance(leases, dict):
         return 0
     released = 0
@@ -871,7 +871,7 @@ def resolve_request_identity_context(
 ) -> RequestIdentityContext:
     identity = account_identity_from_account(account)
     assert identity is not None
-    contexts = requested_body.setdefault(_ACCOUNT_CONTEXTS_KEY, {})
+    contexts = requested_body.setdefault(ACCOUNT_CONTEXTS_KEY, {})
     if not isinstance(contexts, dict):
         raise CodexIdentityError("invalid internal Codex identity context map")
     existing = contexts.get(identity.owner_digest)

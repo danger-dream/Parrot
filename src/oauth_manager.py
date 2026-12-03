@@ -1678,7 +1678,7 @@ async def fetch_usage(account_key: str, *, fresh: bool = False) -> dict:
             ag_started = time.time_ns()
     try:
         access_token = await ensure_valid_token(account_key)
-    except _AutomaticAccountUnavailable:
+    except (_AutomaticAccountUnavailable, antigravity_provider.AntigravityOAuthDisabledError):
         raise
     except Exception as exc:
         if ag_target:
@@ -1718,7 +1718,7 @@ async def fetch_usage(account_key: str, *, fresh: bool = False) -> dict:
                 access_token, account_key=account_key,
                 **_compatible_kwargs(antigravity_provider.fetch_usage, **target.wire_route()),
             )
-        except _AutomaticAccountUnavailable:
+        except (_AutomaticAccountUnavailable, antigravity_provider.AntigravityOAuthDisabledError):
             raise
         except Exception as exc:
             ag_summary.record_failure(target, started, ag_summary.safe_error(antigravity_provider._safe_quota_error(exc)),
@@ -4303,6 +4303,8 @@ def _replace_exact_identity_in_config(
 ) -> dict:
     """Apply the established exact-identity replacement to one config candidate."""
     provider = _normalize_provider(entry.get("provider"))
+    if provider == "antigravity":
+        antigravity_provider.require_oauth_enabled(cfg)
     incoming = copy.deepcopy(entry)
     incoming["provider"] = provider
     if provider == "openai":
@@ -4606,6 +4608,10 @@ def _add_account_serialized(
     """
     active_config = candidate_config if candidate_config is not None else config.get()
     provider = _normalize_provider(entry.get("provider") or entry.get("type"))
+    # The caller owns the publication lock (or an unpublished config candidate).
+    # Admission before waiting for that lock is not a commit-time authorization.
+    if provider == "antigravity":
+        antigravity_provider.require_oauth_enabled(active_config)
     if provider == "workbuddy":
         entry = dict(entry, **workbuddy_provider.normalize_credential(
             entry, source=str(entry.get("workbuddy_identity_source") or "import"),
@@ -5472,6 +5478,8 @@ def set_enabled(account_key: str, enabled: bool, reason: str | None = None,
                     decision["state"] = "quota_observation_conflict"
                     return
                 decision["state"] = "enabled"
+            if enabled and _acc_provider(acc) == "antigravity":
+                antigravity_provider.require_oauth_enabled(cfg)
             acc["enabled"] = enabled
             if enabled:
                 acc["disabled_reason"] = None

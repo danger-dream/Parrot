@@ -45,7 +45,7 @@ def test_p01_missing_management_key_is_generated_once_and_persisted(tmp_path, mo
         return "G" * 64
 
     monkeypatch.setattr(config.secrets, "token_urlsafe", token_urlsafe)
-    loaded = config._load_from_disk()
+    loaded = config._load_from_disk(persist=True)
 
     assert generated == [48]
     assert loaded["management"]["managementKey"] == "pmk_" + "G" * 64
@@ -69,7 +69,7 @@ def test_p01_existing_management_key_is_unchanged_without_write(tmp_path, monkey
         lambda _value: pytest.fail("an unchanged config must not be rewritten"),
     )
 
-    loaded = config._load_from_disk()
+    loaded = config._load_from_disk(persist=True)
 
     assert loaded["management"]["managementKey"] == FAKE_MANAGEMENT_KEY
 
@@ -89,7 +89,7 @@ def test_p01_management_write_failure_keeps_inference_readable_and_management_cl
         raise PermissionError("read-only config directory")
 
     monkeypatch.setattr(config, "_write_atomic", deny_write)
-    loaded = config._load_from_disk()
+    loaded = config._load_from_disk(persist=True)
 
     assert len(writes) == 1
     assert loaded["listen"] == legacy["listen"]

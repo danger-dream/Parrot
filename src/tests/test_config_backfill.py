@@ -26,7 +26,7 @@ def test_log_store_bodies_defaults_off_and_preserves_explicit_settings(tmp_path,
     monkeypatch.setattr(config, "CONFIG_PATH", str(path))
     if raw is not None:
         path.write_text(json.dumps(raw), encoding="utf-8")
-    assert config._load_from_disk()["logStoreBodies"] is expected
+    assert config._load_from_disk(persist=True)["logStoreBodies"] is expected
     assert json.loads(path.read_text(encoding="utf-8"))["logStoreBodies"] is expected
     example = Path(__file__).resolve().parents[2] / "config.example.json"
     assert json.loads(example.read_text(encoding="utf-8"))["logStoreBodies"] is False
@@ -90,7 +90,7 @@ def test_old_config_file_is_backfilled_with_new_defaults():
         config._cache = None
         config._mtime = 0
 
-        loaded = config.reload()
+        loaded = config.bootstrap_and_migrate()
         with open(config.path(), "r", encoding="utf-8") as f:
             saved = json.load(f)
 
@@ -229,3 +229,78 @@ def test_pricing_source_migration_only_rewrites_the_former_builtin_default():
     custom = {"pricing": {"sourceUrl": "https://example.test/models-dev-api.json"}}
     assert config._normalize_pricing_sources(custom) is False
     assert custom["pricing"]["sourceUrl"] == "https://example.test/models-dev-api.json"
+
+
+def test_read_paths_never_write_or_create_config_file(tmp_path, monkeypatch):
+    missing = tmp_path / "missing-config.json"
+    monkeypatch.setattr(config, "CONFIG_PATH", str(missing))
+    monkeypatch.setattr(config, "_cache", None)
+    monkeypatch.setattr(config, "_mtime", 0.0)
+    monkeypatch.setattr(config, "_reload_callbacks", [])
+    monkeypatch.setattr(config, "_rejected_rewrite_version", None)
+
+    loaded_missing = config.get()
+    assert loaded_missing["listen"]["port"] == 22122
+    assert not missing.exists()
+    assert config.reload()["listen"]["port"] == 22122
+    assert not missing.exists()
+
+    legacy = tmp_path / "legacy-config.json"
+    raw = {
+        "listen": {"host": "127.0.0.1", "port": 22122},
+        "apiKeys": {"legacy": "ccp-legacy"},
+        "antigravityOAuth": {
+            "enabled": True,
+            "tlsFingerprint": {"enabled": True, "profile": "antigravity-ls-2.22.0"},
+        },
+    }
+    raw_bytes = json.dumps(raw, indent=2).encode("utf-8")
+    legacy.write_bytes(raw_bytes)
+    before_mtime = legacy.stat().st_mtime_ns
+
+    monkeypatch.setattr(config, "CONFIG_PATH", str(legacy))
+    monkeypatch.setattr(config, "_cache", None)
+    monkeypatch.setattr(config, "_mtime", 0.0)
+
+    loaded = config.get()
+    assert loaded["antigravityOAuth"]["tlsFingerprint"]["profile"] == "antigravity-ls-2.36.0"
+    assert loaded["apiKeys"]["legacy"]["key"] == "ccp-legacy"
+    assert legacy.read_bytes() == raw_bytes
+    assert legacy.stat().st_mtime_ns == before_mtime
+    assert not (tmp_path / "legacy-config.json.bak.1").exists()
+
+    reloaded = config.reload()
+    assert reloaded == loaded
+    assert legacy.read_bytes() == raw_bytes
+    assert legacy.stat().st_mtime_ns == before_mtime
+    assert not (tmp_path / "legacy-config.json.bak.1").exists()
+
+    migrated = config.bootstrap_and_migrate()
+    persisted = json.loads(legacy.read_text(encoding="utf-8"))
+    assert persisted == migrated
+    assert persisted["antigravityOAuth"]["tlsFingerprint"]["profile"] == "antigravity-ls-2.36.0"
+    assert persisted["apiKeys"]["legacy"]["key"] == "ccp-legacy"
+    assert (tmp_path / "legacy-config.json.bak.1").exists()
+
+
+def test_update_before_startup_migration_does_not_poison_missing_management_key(
+    tmp_path, monkeypatch,
+):
+    path = tmp_path / "legacy-no-mgmt.json"
+    path.write_text(json.dumps({"listen": {"host": "127.0.0.1", "port": 22122}}), encoding="utf-8")
+    monkeypatch.setattr(config, "CONFIG_PATH", str(path))
+    monkeypatch.setattr(config, "_cache", None)
+    monkeypatch.setattr(config, "_mtime", 0.0)
+    monkeypatch.setattr(config, "_reload_callbacks", [])
+    monkeypatch.setattr(config, "_rejected_rewrite_version", None)
+
+    assert "managementKey" not in config.get()["management"]
+    config.update(lambda cfg: cfg["listen"].update({"port": 22123}))
+    after_update = json.loads(path.read_text(encoding="utf-8"))
+    assert after_update["listen"]["port"] == 22123
+    assert "managementKey" not in after_update["management"]
+
+    migrated = config.bootstrap_and_migrate()
+    key = migrated["management"]["managementKey"]
+    assert key.startswith("pmk_") and len(key) == 68
+    assert json.loads(path.read_text(encoding="utf-8"))["management"]["managementKey"] == key

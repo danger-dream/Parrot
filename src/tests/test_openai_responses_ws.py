@@ -2407,6 +2407,78 @@ async def test_http_responses_uses_oauth_ws_when_enabled_non_stream(monkeypatch,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["http", "ws"])
+@pytest.mark.parametrize("transform", ["rewrite", "clamp"])
+@pytest.mark.parametrize("early_close", [False, True], ids=["complete", "close"])
+async def test_oauth_failover_releases_turn_after_request_copy(monkeypatch, m, transport, transform, early_close):
+    import httpx
+
+    from src.openai import codex_identity
+    from src.tests.test_m4_failover import responses_sse_ok
+
+    cfg = _setup(m)
+    cfg.setdefault("openai", {})["responsesUpstreamWsForOAuth"] = transport == "ws"
+    ch = _make_oauth_channel_for_failover(m)
+    monkeypatch.setattr(codex_identity, "_THREAD_LOCKS", {})
+    if transform == "rewrite":
+        cfg["promptRules"] = {"enabled": True, "rules": [{
+            "id": "test-turn-lock-rewrite", "name": "turn lock rewrite", "enabled": True,
+            "targets": ["system"],
+            "action": {"type": "replace", "mode": "literal", "pattern": "ORIGINAL", "replacement": "REWRITTEN"},
+        }]}
+    else:
+        monkeypatch.setattr(m["failover"].model_metadata, "max_output_tokens", lambda *a, **kw: 64)
+
+    async def fake_token(account_key):
+        return "tok"
+
+    monkeypatch.setattr(m["failover"].oauth_manager, "ensure_valid_token", fake_token)
+    wires, sockets = [], []
+
+    def handle_http(request):
+        wires.append(json.loads(request.content))
+        return responses_sse_ok()
+
+    async def connect_ws(*args, **kwargs):
+        ws = FakeOAuthHttpWs([
+            {"type": "response.created", "response": {"id": "resp_turn_lock"}},
+            {"type": "response.completed", "response": {"id": "resp_turn_lock", "output": []}},
+        ])
+        sockets.append(ws)
+        return ws
+
+    monkeypatch.setattr(m["failover"], "_connect_oauth_responses_ws", connect_ws)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle_http)) as http:
+        monkeypatch.setattr(m["upstream"], "acquire_client", lambda: SimpleNamespace(client=http, release=lambda: None))
+        for _ in range(2):
+            body = {"model": "test-model", "input": "hello", "stream": True,
+                    "prompt_cache_key": "request-copy-turn-lock", "instructions": "ORIGINAL"}
+            if transform == "clamp":
+                body["max_output_tokens"] = 128
+            response, _ = await asyncio.wait_for(_call_failover_responses(m, ch, body), timeout=2)
+            assert response.status_code == 200
+            assert codex_identity.active_thread_turn_queue_count() == 1
+            if early_close:
+                await anext(response.body_iterator)
+                await response.body_iterator.aclose()
+            else:
+                chunks = [chunk async for chunk in response.body_iterator]
+                assert any(b"response.completed" in chunk for chunk in chunks)
+            assert codex_identity.active_thread_turn_queue_count() == 0
+            assert body["instructions"] == "ORIGINAL"
+            if transform == "clamp":
+                assert body["max_output_tokens"] == 128
+
+    if transport == "ws":
+        wires = [json.loads(ws.sent[0]) for ws in sockets]
+    assert len(wires) == 2
+    assert wires[0]["prompt_cache_key"] == wires[1]["prompt_cache_key"]
+    for wire in wires:
+        assert not any(key.startswith("_codex_turn_serialization") for key in wire)
+        assert ("REWRITTEN" if transform == "rewrite" else "ORIGINAL") in json.dumps(wire)
+
+
+@pytest.mark.asyncio
 async def test_http_responses_oauth_ws_stream_converts_frames_to_sse(monkeypatch, caplog, m):
     cfg = _setup(m)
     cfg.setdefault("openai", {})["responsesUpstreamWsForOAuth"] = True
