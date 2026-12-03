@@ -71,6 +71,12 @@ class OAuthAccountMutationControlMixin:
                 if stages is None or "模型目录" in requested:
                     result = asyncio.run(self.backend.refresh_account_models(account_id))
                     status = result.get("action")
+                    if status == "skipped:channel_disabled":
+                        from src.oauth import antigravity as ag_provider
+                        raise ManagementError(
+                            ManagementErrorCode.INVALID_OPERATION_STATE,
+                            ag_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+                        )
                     outcomes.append({"name": "模型目录", "status": "succeeded" if status in {"updated", "not_modified"} else "unknown" if status == "timeout" else "failed"})
                 if "元数据" in requested:
                     from src import model_pricing

@@ -1004,7 +1004,7 @@ def _do_refresh_mock(refresh_token: str) -> dict:
     }
 
 
-@diagnose(operation="refresh", stage="token_refresh")
+@diagnose(operation="refresh", stage="token_refresh", expected=(antigravity_provider.AntigravityOAuthDisabledError,))
 def _refresh_sync_locked(account_key: str, force: bool, *, expected_state_key: str | None = None,
                          observation: dict | None = None, allow_quota_disabled: bool = False) -> str:
     """同步刷新（持 threading.Lock，跨线程跨 loop 串行）。
@@ -6277,6 +6277,8 @@ async def _discover_account_models_once(
             await ensure_valid_token(canonical, **_compatible_kwargs(
                 ensure_valid_token, expected_state_key=expected_state_key))
         validate_antigravity_automatic_request(canonical)
+    except antigravity_provider.AntigravityOAuthDisabledError:
+        return {"action": "skipped:channel_disabled", "account_key": canonical}
     except _AutomaticAccountUnavailable as exc:
         return {"action": f"skipped:{exc}", "account_key": canonical}
     except asyncio.TimeoutError:
@@ -6348,6 +6350,8 @@ async def _discover_account_models_once(
         if time.monotonic() >= deadline:
             _persist_model_discovery_failure(canonical, generation, "timeout")
             return {"action": "timeout", "account_key": canonical}
+    except antigravity_provider.AntigravityOAuthDisabledError:
+        return {"action": "skipped:channel_disabled", "account_key": canonical}
     except _AutomaticAccountUnavailable as exc:
         return {"action": f"skipped:{exc}", "account_key": canonical}
     except (asyncio.TimeoutError, TimeoutError):
@@ -7569,6 +7573,8 @@ async def proactive_refresh_once(refresh_threshold_seconds: int = 600) -> dict:
                     safe_diagnostics.report(exc, operation="proactive_refresh_once")
 
             reporting.refreshed(ak, observation=notification_observation)
+        except antigravity_provider.AntigravityOAuthDisabledError:
+            out[email] = "skipped:channel_disabled"
         except _AutomaticAccountUnavailable as exc:
             out[email] = f"skipped:{exc}"
         except Exception as exc:
@@ -7691,6 +7697,9 @@ async def quota_monitor_once(*, scheduled: bool = False) -> dict:
                 )
             else:
                 usage, result = await probe()
+        except antigravity_provider.AntigravityOAuthDisabledError:
+            out[email] = "skipped:channel_disabled"
+            continue
         except Exception as exc:
             from .oauth import claude_usage_queries
             if not isinstance(exc, claude_usage_queries.CoolingDown):
@@ -7891,6 +7900,9 @@ async def _run_automatic_quota_check(ak: str, account: dict, probe, *, minimum: 
                 retry = _quota_reset_check_target(live, ak, row, threshold=threshold,
                                                   now_s=wall_now, followup=False) is not None
         return usage, result
+    except antigravity_provider.AntigravityOAuthDisabledError:
+        cancelled = True
+        return skip("skipped:channel_disabled")
     except _AutomaticAccountUnavailable as exc:
         cancelled = True
         return skip(f"skipped:{exc}")
@@ -7928,7 +7940,7 @@ async def _probe_quota(ak: str, acc: dict, *, threshold: float, fresh_claude: bo
     if read_usage:
         try:
             usage, result = await _monitor_quota_usage(ak, acc, threshold=threshold, fresh_claude=fresh_claude)
-        except _AutomaticAccountUnavailable:
+        except (_AutomaticAccountUnavailable, antigravity_provider.AntigravityOAuthDisabledError):
             raise
         except Exception as exc:
             usage_error = exc

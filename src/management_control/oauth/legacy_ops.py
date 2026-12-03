@@ -57,6 +57,8 @@ class OAuthLegacyOperationsControlMixin:
 
     async def force_refresh_raw(self, account_id: str) -> str:
         from src import oauth_errors, oauth_manager, oauth_refresh_failure
+        from src.oauth import antigravity as ag_provider
+        from src.management_control.errors import ManagementError, ManagementErrorCode
         if os.environ.get("PARROT_NO_REFRESH") == "1":
             raise oauth_errors.OAuthRefreshStateError("refresh_disabled")
         account = self._legacy_account(account_id)
@@ -67,6 +69,9 @@ class OAuthLegacyOperationsControlMixin:
         try:
             with oauth_manager.exact_operation_target(account_id, expected):
                 return await self.backend.force_refresh(account_id)
+        except ag_provider.AntigravityOAuthDisabledError:
+            raise ManagementError(ManagementErrorCode.INVALID_OPERATION_STATE,
+                                  ag_provider.ANTIGRAVITY_DISABLED_MESSAGE) from None
         except Exception as exc:
             error, effect = oauth_refresh_failure.apply(
                 account_id, exc, expected_state_key=expected,

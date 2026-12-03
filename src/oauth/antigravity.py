@@ -623,7 +623,7 @@ async def exchange_code(
     )
 
 
-@diagnose('antigravity', 'refresh', 'token_refresh')
+@diagnose('antigravity', 'refresh', 'token_refresh', expected=(AntigravityOAuthDisabledError,))
 def refresh_sync(
     refresh_token: str,
     *,

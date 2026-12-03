@@ -174,7 +174,7 @@ def execute(event, action, actor, *, token=None, payload=None, on_result=None):
                 del _active[old]
     def run():
         from .. import oauth_manager
-        from ..management_control.errors import ManagementErrorCode
+        from ..management_control.errors import ManagementError, ManagementErrorCode
         output = {}
         try:
             current = _check(event, action, actor)
@@ -241,7 +241,10 @@ def execute(event, action, actor, *, token=None, payload=None, on_result=None):
                 _operations.fail(operation.id, code=ManagementErrorCode.UPSTREAM_ERROR, message="结果未确认成功，请核对记录", retryable=False)
         except Exception as exc:
             receipt["status"] = "unknown" if isinstance(exc, (TimeoutError, ConnectionError)) else "failed"
-            _operations.fail(operation.id, code=ManagementErrorCode.UPSTREAM_ERROR, message="操作未确认完成", retryable=False)
+            if isinstance(exc, ManagementError) and exc.code is ManagementErrorCode.INVALID_OPERATION_STATE:
+                _operations.fail(operation.id, code=exc.code, message=exc.message, retryable=exc.retryable)
+            else:
+                _operations.fail(operation.id, code=ManagementErrorCode.UPSTREAM_ERROR, message="操作未确认完成", retryable=False)
         finally:
             try:
                 _record_operation(event, action, actor, receipt)

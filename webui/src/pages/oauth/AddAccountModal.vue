@@ -61,6 +61,7 @@ const manual = ref({ email: '', accessToken: '', refreshToken: '', displayName: 
 
 let pollTimer: number | undefined
 let tick: number | undefined
+let epoch = 0
 
 function methodsFor(p: Provider): { value: Method; label: string }[] {
   if (p === 'workbuddy' || p === 'qoder') return [{ value: 'login', label: '网页登录' }]
@@ -86,7 +87,9 @@ function reset(): void {
   pat.value = ''
   platform.value = ''
   flowError.value = ''
+  busy.value = false
   result.value = null
+  antigravityOAuthEnabled.value = null
   json.value = ''
   refreshToken.value = ''
   emailHint.value = ''
@@ -96,6 +99,7 @@ function reset(): void {
 watch(
   () => props.open,
   (o) => {
+    const current = ++epoch
     if (!o) {
       stopPolling()
       window.clearInterval(tick)
@@ -105,8 +109,15 @@ watch(
     tick = window.setInterval(() => (now.value = Date.now()), 1000)
     const switchReq = api
       .get<Schemas['ChannelSwitchSettingsData']>('/settings/channel-switches')
-      .then((r) => (antigravityOAuthEnabled.value = Boolean(r.data.antigravityOAuthEnabled)))
-      .catch(() => (antigravityOAuthEnabled.value = null))
+      .then((r) => {
+        const enabled = Boolean(r.data.antigravityOAuthEnabled)
+        if (current === epoch && props.open) antigravityOAuthEnabled.value = enabled
+        return enabled
+      })
+      .catch(() => {
+        if (current === epoch && props.open) antigravityOAuthEnabled.value = null
+        return null
+      })
     if (props.relogin) {
       const reloginTarget = props.relogin
       provider.value = reloginTarget.provider
@@ -114,11 +125,11 @@ watch(
       site.value = reloginTarget.site === 'zai' ? 'zai' : 'bigmodel'
       if (reloginTarget.provider === 'antigravity') {
         void switchReq.then((enabled) => {
-          if (!props.open) return
+          if (current !== epoch || !props.open) return
           if (enabled === false) {
             toast('Antigravity OAuth 渠道开关已关闭，请先在「系统设置 → 渠道开关」中开启', 'error')
             close()
-            goPage('/settings?section=channel-switches')
+            goPage('/settings', { section: 'channel-switches' })
             return
           }
           startFlow()
@@ -131,6 +142,7 @@ watch(
   { immediate: true },
 )
 onBeforeUnmount(() => {
+  epoch++
   stopPolling()
   window.clearInterval(tick)
 })
@@ -139,7 +151,7 @@ function choose(p: Provider): void {
   if (p === 'antigravity' && antigravityOAuthEnabled.value === false) {
     toast('Antigravity OAuth 渠道开关已关闭，请先在「系统设置 → 渠道开关」中开启', 'error')
     close()
-    goPage('/settings?section=channel-switches')
+    goPage('/settings', { section: 'channel-switches' })
     return
   }
   provider.value = p
@@ -239,13 +251,16 @@ const BROWSER_END: Record<string, string> = {
 }
 
 async function startFlow(): Promise<void> {
-  // Regenerating: retire the previous one-shot flow on the server first.
-  if (flow.value && !result.value) await cancelFlow()
+  if (busy.value || !props.open) return
+  const current = epoch
   busy.value = true
   flowError.value = ''
   poll.value = null
   pasted.value = ''
   try {
+    // Regenerating: retire the previous one-shot flow on the server first.
+    if (flow.value && !result.value) await cancelFlow()
+    if (current !== epoch || !props.open) return
     const p = provider.value
     const body: Record<string, unknown> = { provider: p }
     if (p === 'workbuddy') body.realm = realm.value
@@ -258,18 +273,23 @@ async function startFlow(): Promise<void> {
     if (props.relogin) body.reloginAccountId = props.relogin.accountId
     else if (proxyTarget.value) body.proxyTarget = proxyTarget.value
     const res = await api.post<LoginFlow>('/oauth/login-flows', body)
+    if (current !== epoch || !props.open) {
+      await cancelLoginFlow(res.data)
+      return
+    }
     flow.value = res.data
     platform.value = String(pick(res.data.devicePreview, 'platformId') || '')
     step.value = 'flow'
     if (isDeviceFlow.value && !qoderPreparing.value) schedulePoll(1500)
     else if (isBrowserFlow.value) schedulePoll(3000)
   } catch (err) {
+    if (current !== epoch || !props.open) return
     if (props.relogin) {
       step.value = 'flow'
       flowError.value = errorLine(err)
     } else errorToast(err)
   } finally {
-    busy.value = false
+    if (current === epoch) busy.value = false
   }
 }
 
@@ -377,16 +397,20 @@ function submitPasted(): void {
   complete(/^https?:\/\//i.test(v) ? { callbackUrl: v } : { code: v })
 }
 
+async function cancelLoginFlow(f: LoginFlow): Promise<void> {
+  try {
+    await api.post(`/oauth/login-flows/${enc(f.flowId)}/cancel`, { flowSecret: f.flowSecret })
+  } catch {
+    /* completed meanwhile (400) — nothing to undo */
+  }
+}
+
 async function cancelFlow(): Promise<void> {
   const f = flow.value
   stopPolling()
   const s = poll.value?.flowId === f?.flowId ? poll.value?.status || '' : ''
   if (f && !result.value && !['completed', 'cancelled', 'expired', 'failed'].includes(s)) {
-    try {
-      await api.post(`/oauth/login-flows/${enc(f.flowId)}/cancel`, { flowSecret: f.flowSecret })
-    } catch {
-      /* completed meanwhile (400) — nothing to undo */
-    }
+    await cancelLoginFlow(f)
   }
 }
 
@@ -399,7 +423,9 @@ async function back(): Promise<void> {
 }
 
 async function close(): Promise<void> {
+  const current = ++epoch
   await cancelFlow()
+  if (current !== epoch) return
   if (result.value) emit('created', result.value.accountId)
   emit('close')
 }

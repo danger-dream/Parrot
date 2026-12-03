@@ -258,6 +258,7 @@ class UpstreamSync:
                 "stale": ManagementErrorCode.REVISION_CONFLICT,
                 "timeout": ManagementErrorCode.UPSTREAM_TIMEOUT,
                 "network_disabled": ManagementErrorCode.DEPENDENCY_UNAVAILABLE,
+                "skipped:channel_disabled": ManagementErrorCode.INVALID_OPERATION_STATE,
             }.get(action, ManagementErrorCode.UPSTREAM_ERROR)
             raise ManagementError(code)
         if failures:

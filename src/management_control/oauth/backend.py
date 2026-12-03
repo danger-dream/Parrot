@@ -216,14 +216,22 @@ class OAuthBackend:
         return await oauth_manager.force_refresh(account_id)
 
     async def fetch_usage(self, account_id: str) -> dict:
-        if oauth_manager.provider_of(account_id) == "claude":
-            return await oauth_manager.fetch_usage(account_id, fresh=True)
-        return await oauth_manager.fetch_usage(account_id)
+        try:
+            if oauth_manager.provider_of(account_id) == "claude":
+                return await oauth_manager.fetch_usage(account_id, fresh=True)
+            return await oauth_manager.fetch_usage(account_id)
+        except antigravity_provider.AntigravityOAuthDisabledError:
+            raise ManagementError(ManagementErrorCode.INVALID_OPERATION_STATE,
+                                  antigravity_provider.ANTIGRAVITY_DISABLED_MESSAGE) from None
 
     async def fetch_usage_snapshot(self, account_id: str) -> dict:
-        if oauth_manager.provider_of(account_id) == "claude":
-            return await oauth_manager.fetch_usage_snapshot(account_id, fresh=True)
-        return await oauth_manager.fetch_usage_snapshot(account_id)
+        try:
+            if oauth_manager.provider_of(account_id) == "claude":
+                return await oauth_manager.fetch_usage_snapshot(account_id, fresh=True)
+            return await oauth_manager.fetch_usage_snapshot(account_id)
+        except antigravity_provider.AntigravityOAuthDisabledError:
+            raise ManagementError(ManagementErrorCode.INVALID_OPERATION_STATE,
+                                  antigravity_provider.ANTIGRAVITY_DISABLED_MESSAGE) from None
 
     def flatten_usage(self, usage: dict) -> dict:
         return oauth_manager.flatten_usage(usage)

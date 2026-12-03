@@ -26,6 +26,7 @@ class _Origin:
     kind: str
     native: bool = False
     signature: str = ""
+    signature_conflict: bool = False
 
 
 _AMBIGUOUS = _Origin("", "", native=True)
@@ -45,10 +46,19 @@ def _prune(now: float) -> None:
         _recent.popitem(last=False)
 
 
-def _set(key: str, origin: _Origin, now: float) -> None:
+def _set(key: str, origin: _Origin, now: float, *, shape: bool = False) -> None:
     previous = _recent.get(key)
     if previous and previous[0].route != origin.route:
         origin = _AMBIGUOUS
+    elif previous and shape and (
+        previous[0].signature_conflict
+        or previous[0].signature != origin.signature
+    ):
+        # Same route is not the same response. Keep a tombstone until expiry;
+        # never pick the newest signature for an ID/shape reused by a peer turn.
+        # Retain route/native facts so a collision alone does not remap IDs.
+        origin = _Origin(origin.route, origin.kind, native=origin.native or previous[0].native,
+                         signature_conflict=True)
     elif previous and previous[0].signature and not origin.signature:
         origin = previous[0]
     _recent[key] = (origin, now)
@@ -112,7 +122,7 @@ class ReplayScope:
                 exact, shape, alias = self._call_keys(item)
                 _set(exact, origin, now)
                 if not partial:
-                    _set(shape, origin, now)
+                    _set(shape, origin, now, shape=True)
                 if native:
                     # Alias-only evidence may determine a route, but never
                     # supply a signature for a different function or args.

@@ -732,16 +732,28 @@ def _normalize_model_parts(raw_parts: list[dict[str, Any]], *, claude: bool) -> 
     prose while preserving its signature on the following call/text part."""
     out: list[dict[str, Any]] = []
     pending_sig = ""
+    pending_thought: dict[str, Any] | None = None
     for part in raw_parts:
         if not isinstance(part, dict):
             continue
         if part.get("thought") is True:
+            if pending_sig:
+                # A new thought block cannot own the previous block's signature.
+                # Keep it separate instead of overwriting it or signing a later
+                # parallel tool with it.
+                if pending_thought is not None:
+                    pending_thought["thoughtSignature"] = pending_sig
+                else:
+                    out.append({"text": "", "thoughtSignature": pending_sig})
+                pending_sig = ""
             sig = _part_thought_signature(part)
             if sig:
                 pending_sig = sig
             text = str(part.get("text") or "")
+            pending_thought = None
             if claude and text:
-                out.append({"text": text, "thought": True})
+                pending_thought = {"text": text, "thought": True}
+                out.append(pending_thought)
             continue
         cloned = dict(part)
         if pending_sig:
@@ -751,11 +763,12 @@ def _normalize_model_parts(raw_parts: list[dict[str, Any]], *, claude: bool) -> 
             elif own_sig != pending_sig:
                 # The following part already owns a different signature. Keep
                 # the thought signature separate, never on a parallel sibling.
-                if claude and out and out[-1].get("thought") is True:
-                    out[-1]["thoughtSignature"] = pending_sig
+                if pending_thought is not None:
+                    pending_thought["thoughtSignature"] = pending_sig
                 else:
                     out.append({"text": "", "thoughtSignature": pending_sig})
             pending_sig = ""
+            pending_thought = None
         out.append(cloned)
     if pending_sig:
         attached = False
@@ -765,8 +778,8 @@ def _normalize_model_parts(raw_parts: list[dict[str, Any]], *, claude: bool) -> 
                 attached = True
                 break
         if not attached:
-            if claude and out and out[-1].get("thought") is True:
-                out[-1]["thoughtSignature"] = pending_sig
+            if pending_thought is not None:
+                pending_thought["thoughtSignature"] = pending_sig
             else:
                 out.append({"text": "", "thoughtSignature": pending_sig})
     return out
@@ -1312,7 +1325,6 @@ def gemini_parts_to_output_items(parts: list[Any], *, opaque_scope: ReplayScope 
                                  namespace_tool_map: Any = None) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     text_buf: list[str] = []
-    call_index = 0
 
     def flush_text() -> None:
         if not text_buf:
@@ -1333,14 +1345,13 @@ def gemini_parts_to_output_items(parts: list[Any], *, opaque_scope: ReplayScope 
         if part.get("functionCall") or part.get("function_call"):
             flush_text()
             call = part.get("functionCall") or part.get("function_call") or {}
-            call_index += 1
             name = str(call.get("name") or "")
             args = call.get("args") if "args" in call else call.get("arguments")
             native_id = str(call.get("id") or "").strip()
             item = {
                 "type": "function_call",
                 "id": _gen_id("fc_"),
-                "call_id": native_id or f"call_{call_index}",
+                "call_id": native_id or _gen_id("call_"),
                 "name": name,
                 "arguments": _as_json_str(args if args is not None else {}),
                 "status": "completed",

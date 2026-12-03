@@ -492,7 +492,7 @@ function onPanelChanged(): void {
         <p v-if="agChannelDisabled" class="banner red">
           <TriangleAlert />
           <span>Antigravity OAuth 渠道开关已关闭，该账号暂不接入或调度，相关刷新与重登操作已禁用（API 渠道不受影响）。</span>
-          <Btn size="sm" variant="primary" @click="goPage('/settings?section=channel-switches')">前往系统设置</Btn>
+          <Btn size="sm" variant="primary" @click="goPage('/settings', { section: 'channel-switches' })">前往系统设置</Btn>
         </p>
         <section v-for="(fact, i) in accountGates" :key="i" class="banner restriction" :class="pauseTone(fact)">
           <TriangleAlert />

@@ -12,7 +12,7 @@ from typing import Callable, Iterable
 from src import model_names, model_state
 from src.cooldown import ACCOUNT_SCOPE, is_account_restriction
 from src.model_pricing import TICKS_PER_USD
-from src.oauth import pause_display
+from src.oauth import antigravity as antigravity_provider, pause_display
 from src.management_auth.policy import CapabilityDenied, authorize
 from src.management_auth.principal import AuthMethod, Capability
 from src.management_control.context import AuditSink, ManagementContext, audit_record
@@ -568,6 +568,11 @@ class OAuthControl(
             return self.initialize_zhipu_account(context, account_id)
         try:
             asyncio.run(self.backend.force_refresh(account_id))
+        except antigravity_provider.AntigravityOAuthDisabledError:
+            raise ManagementError(
+                ManagementErrorCode.INVALID_OPERATION_STATE,
+                antigravity_provider.ANTIGRAVITY_DISABLED_MESSAGE,
+            ) from None
         except Exception as exc:
             raise ManagementError(ManagementErrorCode.UPSTREAM_ERROR, retryable=True) from exc
         self._audit(context, "oauth.token.refresh", account_id)

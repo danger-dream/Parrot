@@ -269,13 +269,21 @@ async def _read_response_bytes(
     if partial_state is not None:
         partial_state["parts"] = parts
     aiter = response.aiter_bytes()
-    while True:
-        try:
-            parts.append(await _next_nonempty_http_chunk(aiter, timing, round_timeouts))
-        except StopAsyncIteration:
-            if timing is not None:
-                timing.mark_io_complete()
-            return b"".join(parts)
+    try:
+        while True:
+            try:
+                parts.append(await _next_nonempty_http_chunk(aiter, timing, round_timeouts))
+            except StopAsyncIteration:
+                if timing is not None:
+                    timing.mark_io_complete()
+                return b"".join(parts)
+    finally:
+        # Provider continuation may buffer whole JSON hops while exposing only
+        # idle-clock activity. Preserve its complete-hop witness on every exit,
+        # including cancellation, separately from raw/truncated network bytes.
+        completed = getattr(response, "continuation_partial_body", None)
+        if partial_state is not None and isinstance(completed, bytes) and completed:
+            partial_state["continuation_partial_body"] = completed
 
 
 def _qoder_error_result(result):

@@ -5640,6 +5640,9 @@ async def _try_channel(
         proxy_name: str | None = None,
         proxy_bytes: dict | None = None,
     ) -> None:
+        await _preserve_antigravity_partial_response(
+            result, ch, cancel_state, upstream_req.translator_ctx,
+        )
         raw_buf = cancel_state.get("raw_buf")
         parts = cancel_state.get("parts")
         partial = (
@@ -5950,6 +5953,47 @@ async def _close_proxy_client(client) -> None:
 
 # ─── 非流式 ──────────────────────────────────────────────────────
 
+async def _preserve_antigravity_partial_response(
+    result: AttemptResult, ch: Channel, partial_state: dict | None,
+    translator_ctx: dict | None,
+) -> None:
+    """Carry complete JSON-hop evidence through failure/cancel settlement.
+
+    Only the transport-owned continuation witness is eligible; never parse a
+    truncated active hop or trust a client-supplied usage/provenance marker.
+    The original failure outcome remains authoritative.
+    """
+    raw = (partial_state or {}).get("continuation_partial_body")
+    if getattr(ch, "provider", "") != "antigravity" or not isinstance(raw, bytes) or not raw:
+        return
+    from .providers.antigravity_codec import GeminiStreamToResponses
+    source = (translator_ctx or {}).get("antigravity_stream")
+    # The live decoder may already be finished when cancellation interrupts a
+    # later finalize await. Decode the witness independently, without saving a
+    # Store record or advancing request identity from a failed partial response.
+    partial_ctx = {
+        "antigravity_stream": GeminiStreamToResponses(
+            model=getattr(source, "model", "antigravity"),
+            namespace_tool_map=getattr(source, "namespace_tool_map", None),
+            opaque_scope=getattr(source, "opaque_scope", None),
+        ),
+    }
+    prepared = await prepare_non_stream_response(
+        ch, raw, dynamic_map=None, connect_ms=result.connect_ms,
+        total_ms=result.total_ms or 0, translator_ctx=partial_ctx,
+    )
+    result.full_response_text = prepared.restored_text
+    result.translator_ctx = translator_ctx
+    normalized = model_pricing.normalize_response_billing(prepared.restored_text)
+    result.usage = {
+        "input_tokens": normalized.input_tokens,
+        "output_tokens": normalized.output_tokens,
+        "cache_creation": normalized.cache_creation_tokens,
+        "cache_read": normalized.cache_read_tokens,
+    }
+    result.usage_observed = normalized.usage_observed
+
+
 async def _consume_non_stream(
     ctx, upstream_resp: httpx.Response, ch: Channel, resolved_model: str,
     dynamic_map: Optional[dict],
@@ -6001,6 +6045,9 @@ async def _consume_non_stream(
         partial_state=cancel_state,
     )
     if body_read.error is not None:
+        await _preserve_antigravity_partial_response(
+            body_read.error, ch, cancel_state, translator_ctx,
+        )
         return body_read.error
     raw = body_read.raw or b""
     resp_headers = body_read.response_headers

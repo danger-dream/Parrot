@@ -461,9 +461,15 @@ class OAuthAccountOrchestrationControlMixin:
                 continue
             try:
                 self._refresh_usage_account(account_id)
-            except Exception:
+            except Exception as exc:
                 if not continue_on_error:
                     raise
+                if (isinstance(exc, ManagementError)
+                        and exc.code is ManagementErrorCode.INVALID_OPERATION_STATE
+                        and exc.message == ag_provider.ANTIGRAVITY_DISABLED_MESSAGE):
+                    skipped += 1
+                    results.append({"accountId": account_id, "status": "skipped", "reason": "channel_disabled"})
+                    continue
                 failed += 1
                 results.append({"accountId": account_id, "status": "failed"})
                 continue

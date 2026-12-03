@@ -413,6 +413,12 @@ def on_oauth_overwrite_confirm(chat_id: int, message_id: int, cb_id: str, nonce:
 
 def _oauth_error_html(exc, *, provider: str, operation: str, indent: str = "") -> str:
     """OAuth 错误的用户友好 HTML 文案；禁止把 raw httpx 异常直出到 TG。"""
+    from ...management_control.errors import ManagementError, ManagementErrorCode
+    if (isinstance(exc, antigravity_provider.AntigravityOAuthDisabledError)
+            or (isinstance(exc, ManagementError)
+                and exc.code is ManagementErrorCode.INVALID_OPERATION_STATE
+                and exc.message == antigravity_provider.ANTIGRAVITY_DISABLED_MESSAGE)):
+        return indent + "🔌 " + ui.escape_html(antigravity_provider.ANTIGRAVITY_DISABLED_MESSAGE)
     return oauth_errors.format_oauth_error_html(
         exc, provider=provider, operation=operation, indent=indent,
     )
@@ -943,6 +949,8 @@ def _status_icon(acc: dict) -> str:
         return "⛔"
     if _account_pause(acc):
         return "⏸"
+    if acc.get("provider") == "antigravity" and not _antigravity_oauth_channel_enabled():
+        return "🔌"
     if acc.get("provider") == "zhipu" and not zhipu_menu.model_route_available(acc):
         return "❔"
     return "✅"
@@ -1976,6 +1984,8 @@ def _format_account_block(acc: dict, *, month_snapshot: dict | None = None,
         tag = " [供应商限制]"
     elif _account_pause(acc):
         tag = " [暂停中]"
+    if prov == "antigravity" and not _antigravity_oauth_channel_enabled():
+        tag += " [渠道开关已关闭]"
 
     # 第一行：icon + email + provider
     prov_tag = " " + _provider_tag(prov) if prov else ""
@@ -2777,9 +2787,12 @@ def _list_text_and_kb(page: int = 1, filter_key: str = _FILTER_ALL, *,
     if account_keys:
         accounts_all = oauth_control.account_entries_snapshot()
     total_all = len(accounts_all)
+    channel_closed = sum(1 for a in accounts_all
+                         if a.get("provider") == "antigravity" and not _antigravity_oauth_channel_enabled())
     normal = sum(1 for a in accounts_all
                  if a.get("enabled", True) and not a.get("disabled_reason")
-                 and not _account_restriction(a) and not _account_pause(a))
+                 and not _account_restriction(a) and not _account_pause(a)
+                 and not (a.get("provider") == "antigravity" and not _antigravity_oauth_channel_enabled()))
     quota_disabled = sum(1 for a in accounts_all if a.get("disabled_reason") == "quota")
     user_disabled = sum(1 for a in accounts_all if a.get("disabled_reason") == "user")
     auth_err = sum(1 for a in accounts_all if a.get("disabled_reason") == "auth_error")
@@ -2822,6 +2835,7 @@ def _list_text_and_kb(page: int = 1, filter_key: str = _FILTER_ALL, *,
     summary = (
         f"🔐 <b>OAuth 账户管理</b>\n"
         f"共 {total_all} 个账户 | 正常 {normal}"
+        + (f" | 🔌 渠道关闭 {channel_closed}" if channel_closed else "")
         + (f" | 配额 {quota_disabled}" if quota_disabled else "")
         + (f" | 用户禁用 {user_disabled}" if user_disabled else "")
         + (f" | 认证失败 {auth_err}" if auth_err else "")

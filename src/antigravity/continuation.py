@@ -94,20 +94,26 @@ def _add_usage_dicts(acc: dict[str, int], incoming: Any) -> None:
             acc[key] = acc.get(key, 0) + int(val)
 
 
-def _synthetic_sse_error_bytes(status_code: int, raw_body: bytes) -> bytes:
+def _hop_error(status_code: int, raw_body: bytes) -> dict[str, Any]:
     try:
         parsed = json.loads(raw_body.decode("utf-8", errors="replace"))
     except Exception:
         parsed = None
-    if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
-        error = dict(parsed["error"])
+    data = _unwrap(parsed)
+    raw_error = data.get("error", parsed.get("error")) if isinstance(parsed, dict) else None
+    if isinstance(raw_error, dict):
+        error = dict(raw_error)
         error.setdefault("code", status_code)
     else:
         error = {
             "code": status_code,
             "message": f"Antigravity continuation hop returned HTTP {status_code}",
         }
-    return b"data: " + json_bytes.dumps_utf8({"error": error}, separators=(",", ":")) + b"\n\n"
+    return error
+
+
+def _synthetic_sse_error_bytes(status_code: int, raw_body: bytes) -> bytes:
+    return b"data: " + json_bytes.dumps_utf8({"error": _hop_error(status_code, raw_body)}, separators=(",", ":")) + b"\n\n"
 
 
 class _HopObserver:
@@ -235,6 +241,9 @@ class _ContinuationResponse:
         self._factory = factory
         self._validate = validate
         self._cached_content: bytes | None = None
+        # Trusted complete-hop evidence, separate from placeholder activity and
+        # any truncated bytes of the currently active HTTP response.
+        self.continuation_partial_body: bytes | None = None
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._resp, name)
@@ -415,8 +424,29 @@ class _ContinuationResponse:
         usage_acc: dict[str, int] = {}
         _add_usage_dicts(usage_acc, data.get("usageMetadata") or data.get("usage_metadata"))
         final_payload = payload
-        final_data = data
-        final_cand = cand
+
+        def snapshot(*, partial: bool = False, error: Any = None) -> bytes:
+            out_data = dict(_unwrap(final_payload))
+            out_cand = dict(_extract_candidate(out_data))
+            out_content = dict(out_cand.get("content") or {"role": "model"})
+            out_content["parts"] = merged_parts
+            out_cand["content"] = out_content
+            if partial:
+                # A received hop is not proof that the logical generation ended.
+                for key in ("finishReason", "finish_reason", "continuationToken", "continuation_token"):
+                    out_cand.pop(key, None)
+            out_data["candidates"] = [out_cand]
+            if usage_acc:
+                out_data["usageMetadata"] = usage_acc
+            if error is not None:
+                out_data["error"] = error
+            if isinstance(final_payload, dict) and isinstance(final_payload.get("response"), dict):
+                out_payload = {**final_payload, "response": out_data}
+            else:
+                out_payload = out_data
+            return json_bytes.dumps_utf8(out_payload, separators=(",", ":"))
+
+        self.continuation_partial_body = snapshot(partial=True)
         hops = 0
         while reason == "CONTINUATION" and token and hops < MAX_CONTINUATION_HOPS:
             hops += 1
@@ -432,12 +462,12 @@ class _ContinuationResponse:
                     yield b" "
             next_raw = bytes(next_body)
             if next_resp.status_code != 200:
-                yield next_raw
+                yield snapshot(error=_hop_error(next_resp.status_code, next_raw))
                 return
             try:
                 next_payload = json.loads(next_raw.decode("utf-8"))
             except Exception:
-                yield next_raw
+                yield snapshot(error={"code": "invalid_upstream_json", "message": "Invalid continuation hop JSON"})
                 return
             next_data = _unwrap(next_payload)
             next_cand = _extract_candidate(next_data)
@@ -446,25 +476,11 @@ class _ContinuationResponse:
                 merged_parts.extend(next_parts)
             _add_usage_dicts(usage_acc, next_data.get("usageMetadata") or next_data.get("usage_metadata"))
             final_payload = next_payload
-            final_data = next_data
-            final_cand = next_cand
+            self.continuation_partial_body = snapshot(partial=True)
             reason = next_cand.get("finishReason") or next_cand.get("finish_reason") or ""
             token = _candidate_token(next_cand)
 
-        out_cand = dict(final_cand)
-        out_content = dict(out_cand.get("content") or {"role": "model"})
-        out_content["parts"] = merged_parts
-        out_cand["content"] = out_content
-        out_data = dict(final_data)
-        out_data["candidates"] = [out_cand]
-        if usage_acc:
-            out_data["usageMetadata"] = usage_acc
-        if isinstance(final_payload, dict) and isinstance(final_payload.get("response"), dict):
-            out_payload = dict(final_payload)
-            out_payload["response"] = out_data
-        else:
-            out_payload = out_data
-        yield json_bytes.dumps_utf8(out_payload, separators=(",", ":"))
+        yield snapshot()
 
     async def aclose(self) -> None:
         await self._close_active()
