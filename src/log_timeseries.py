@@ -74,7 +74,8 @@ def _group_exprs(group: str | tuple[str, ...] | None) -> tuple[str, str, str, st
 
 def new_point() -> dict[str, int]:
     return {
-        "total": 0, "success_count": 0, "error_count": 0, "cancelled_count": 0, "hit_requests": 0, "affinity_hits": 0,
+        "total": 0, "success_count": 0, "error_count": 0, "cancelled_count": 0,
+        "cache_eligible_requests": 0, "hit_requests": 0, "affinity_hits": 0,
         "tps_num_tokens": 0, "tps_denom_ms": 0,
         "input_tokens": 0, "output_tokens": 0,
         "cache_read_tokens": 0, "cache_creation_tokens": 0,
@@ -101,13 +102,15 @@ def _target(
 
 
 def _accumulate_counts(conn, out, *, start, end, bucket_seconds, count, key_expr) -> None:
+    cache_eligible = log_db._cache_eligible_sql(conn)
     rows = conn.execute(
         f"""SELECT {_bucket_expr()} AS b, {key_expr} AS k,
                    COUNT(*) AS total,
                    SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) AS success_count,
                    SUM(CASE WHEN status='error' THEN 1 ELSE 0 END) AS error_count,
                    SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END) AS cancelled_count,
-                   SUM(CASE WHEN status='success' AND cache_read_tokens > 0 THEN 1 ELSE 0 END) AS hit_requests,
+                   SUM(CASE WHEN {cache_eligible} THEN 1 ELSE 0 END) AS cache_eligible_requests,
+                   SUM(CASE WHEN {cache_eligible} AND cache_read_tokens > 0 THEN 1 ELSE 0 END) AS hit_requests,
                    SUM(CASE WHEN affinity_hit=1 THEN 1 ELSE 0 END) AS affinity_hits,
                    SUM(CASE WHEN {log_db._TPS_COND} THEN output_tokens ELSE 0 END) AS tps_num_tokens,
                    SUM(CASE WHEN {log_db._TPS_COND} THEN {log_db._TPS_DENOM_MS_EXPR} ELSE 0 END) AS tps_denom_ms,
@@ -133,7 +136,7 @@ def _accumulate_counts(conn, out, *, start, end, bucket_seconds, count, key_expr
         if target is None:
             continue
         for name in (
-            "total", "success_count", "error_count", "cancelled_count", "hit_requests", "affinity_hits",
+            "total", "success_count", "error_count", "cancelled_count", "cache_eligible_requests", "hit_requests", "affinity_hits",
             "tps_num_tokens", "tps_denom_ms", "input_tokens", "output_tokens",
             "cache_read_tokens", "cache_creation_tokens", "sum_first_token_ms",
             "cnt_first_token", "sum_total_ms", "cnt_total",

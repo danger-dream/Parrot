@@ -68,6 +68,14 @@ def _fmt_cost(metrics: dict, *, decimal_places: int = 2) -> str:
     return ui.fmt_cost(metrics, decimal_places=decimal_places)
 
 
+def _cache_hit_text(metrics: dict) -> str:
+    count = int(metrics.get("cache_eligible_requests", metrics.get("success_count")) or 0)
+    if not count:
+        return "命中请求 —"
+    hits = int(metrics.get("hit_requests", metrics.get("success_with_cache_hit")) or 0)
+    return f"命中请求 {hits}/{count} ({ui.fmt_rate(hits, count)})"
+
+
 def _section_overall(overall: dict) -> str:
     """cc-proxy 同款 6 段总览：Tokens / 请求 / 缓存 / 耗时 / 重试 / 亲和。"""
     total = int(overall.get("total") or 0)
@@ -83,7 +91,6 @@ def _section_overall(overall: dict) -> str:
     total_retries = int(overall.get("total_retries") or 0)
     retried = int(overall.get("retried_requests") or 0)
     affinity_hits = int(overall.get("affinity_hits") or 0)
-    succ_hit = int(overall.get("success_with_cache_hit") or 0)
     succ_write = int(overall.get("success_with_cache_write") or 0)
 
     avg_conn = overall.get("avg_connect_ms")
@@ -106,7 +113,7 @@ def _section_overall(overall: dict) -> str:
         f"成功率 {ui.fmt_rate(succ, total)}",
         "",
         "<b>缓存:</b>",
-        f"命中请求 {succ_hit}/{succ} ({ui.fmt_rate(succ_hit, succ)})"
+        _cache_hit_text(overall)
         + (f" · {ui.fmt_cache_phrase(raw_cr, total_inp)}" if raw_cr > 0 else ""),
         "",
         "<b>耗时（平均）:</b>",
@@ -180,13 +187,12 @@ def _summary_dim_block(title: str, groups: list[dict], render_key,
         key = render_key(g["key"])
         total = int(m.get("total") or 0)
         succ = int(m.get("success_count") or 0)
-        hit = int(m.get("hit_requests") or 0)
         prompt = int(m.get("total_prompt_tokens") or 0)
         cr = int(m.get("total_cache_read") or 0)
         out.append(f"\n{key}")
         line = (
             f"  {total} 次 ({ui.fmt_rate(succ, total)}) · "
-            f"命中请求 {hit}/{succ} ({ui.fmt_rate(hit, succ)}) · "
+            f"{_cache_hit_text(m)} · "
             f"↑ {ui.fmt_tokens(prompt)}"
         )
         if cr > 0:
@@ -215,7 +221,6 @@ def _expanded_dim_block(title: str, groups: list[dict], render_key,
         total = int(m.get("total") or 0)
         succ = int(m.get("success_count") or 0)
         err = int(m.get("error_count") or 0)
-        hit = int(m.get("hit_requests") or 0)
         write = int(m.get("write_requests") or 0)
         prompt = int(m.get("total_prompt_tokens") or 0)
         output = int(m.get("total_output_tokens") or 0)
@@ -237,7 +242,7 @@ def _expanded_dim_block(title: str, groups: list[dict], render_key,
         if cr > 0:
             token_line += f" · {ui.fmt_cache_phrase(cr, prompt)}"
         out.append(token_line)
-        out.append(f"  命中请求 {hit}/{succ} ({ui.fmt_rate(hit, succ)})")
+        out.append(f"  {_cache_hit_text(m)}")
         if avg_conn is not None or avg_first is not None:
             out.append(f"  连接 {ui.fmt_ms(avg_conn)} | 首字 {ui.fmt_ms(avg_first)}")
         if avg_tps is not None or max_tps is not None:
@@ -315,7 +320,6 @@ def _section_overall_compact(overall: dict) -> str:
     total_retries = int(overall.get("total_retries") or 0)
     retried = int(overall.get("retried_requests") or 0)
     affinity_hits = int(overall.get("affinity_hits") or 0)
-    succ_hit = int(overall.get("success_with_cache_hit") or 0)
 
     avg_first = overall.get("avg_first_token_ms")
     avg_total = overall.get("avg_total_ms")
@@ -344,7 +348,7 @@ def _section_overall_compact(overall: dict) -> str:
         lines.append(" · ".join(timing_bits))
     # 缓存命中 + 重试 + 亲和（两家族对称；值为 0 也展示，保持对照）
     if total > 0:
-        extras = [f"命中请求 {succ_hit}/{succ} ({ui.fmt_rate(succ_hit, succ)})"]
+        extras = [_cache_hit_text(overall)]
         if total_retries > 0:
             extras.append(f"重试 {total_retries} 次 ({retried}/{total})")
         else:

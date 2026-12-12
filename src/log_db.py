@@ -9114,6 +9114,15 @@ def _new_summary_month_agg(collect_families: bool) -> tuple:
     )
 
 
+def _cache_eligible_sql(conn: sqlite3.Connection) -> str:
+    """A positive prompt proves input on legacy rows, never override an explicit unknown."""
+    observed = _request_pricing_exprs(conn)["usage_observed"]
+    return (
+        f"status='success' AND COALESCE({observed}, 1)=1 "
+        "AND (input_tokens>0 OR cache_creation_tokens>0 OR cache_read_tokens>0)"
+    )
+
+
 def _aggregate_summary_month(
     conn: sqlite3.Connection, since_ts: float, family: str | None,
     include_cost: bool, need_groups: bool, collect_families: bool,
@@ -9127,6 +9136,8 @@ def _aggregate_summary_month(
     raw = _new_summary_month_agg(collect_families)
     (overall_agg, by_channel, by_model, by_apikey, recent_errors, recent_calls, recent_cache_misses, family_aggs, object_cost_maps, model_channel_attempt_rows, model_channel_missing_rows) = raw
 
+    cache_eligible = _cache_eligible_sql(conn)
+
     def _agg_group(target: dict, conn, col_expr: str) -> None:
         connect_expr = _request_connect_sql(conn)
         rows = conn.execute(
@@ -9138,9 +9149,10 @@ def _aggregate_summary_month(
                  SUM(retry_count) AS total_retries,
                  SUM(CASE WHEN retry_count > 0 THEN 1 ELSE 0 END) AS retried_requests,
                  SUM(CASE WHEN affinity_hit=1 THEN 1 ELSE 0 END) AS affinity_hits,
-                 SUM(CASE WHEN status='success' AND cache_read_tokens > 0 THEN 1 ELSE 0 END) AS hit_requests,
+                 SUM(CASE WHEN {cache_eligible} THEN 1 ELSE 0 END) AS cache_eligible_requests,
+                 SUM(CASE WHEN {cache_eligible} AND cache_read_tokens > 0 THEN 1 ELSE 0 END) AS hit_requests,
                  SUM(CASE WHEN status='success' AND cache_creation_tokens > 0 THEN 1 ELSE 0 END) AS write_requests,
-                 SUM(CASE WHEN status='success' AND cache_read_tokens > 0 THEN 1 ELSE 0 END) AS success_with_cache_hit,
+                 SUM(CASE WHEN {cache_eligible} AND cache_read_tokens > 0 THEN 1 ELSE 0 END) AS success_with_cache_hit,
                  SUM(CASE WHEN status='success' AND cache_creation_tokens > 0 THEN 1 ELSE 0 END) AS success_with_cache_write,
                  SUM(input_tokens) AS total_input_tokens,
                  SUM(input_tokens + cache_creation_tokens + cache_read_tokens) AS total_prompt_tokens,
@@ -9173,7 +9185,8 @@ def _aggregate_summary_month(
                          SUM(retry_count) AS total_retries,
                          SUM(CASE WHEN retry_count > 0 THEN 1 ELSE 0 END) AS retried_requests,
                          SUM(CASE WHEN affinity_hit=1 THEN 1 ELSE 0 END) AS affinity_hits,
-                         SUM(CASE WHEN status='success' AND cache_read_tokens > 0 THEN 1 ELSE 0 END) AS success_with_cache_hit,
+                         SUM(CASE WHEN {cache_eligible} THEN 1 ELSE 0 END) AS cache_eligible_requests,
+                         SUM(CASE WHEN {cache_eligible} AND cache_read_tokens > 0 THEN 1 ELSE 0 END) AS success_with_cache_hit,
                          SUM(CASE WHEN status='success' AND cache_creation_tokens > 0 THEN 1 ELSE 0 END) AS success_with_cache_write,
                          SUM(input_tokens) AS total_input_tokens,
                          SUM(output_tokens) AS total_output_tokens,
@@ -9211,7 +9224,8 @@ def _aggregate_summary_month(
                          SUM(retry_count) AS total_retries,
                          SUM(CASE WHEN retry_count > 0 THEN 1 ELSE 0 END) AS retried_requests,
                          SUM(CASE WHEN affinity_hit=1 THEN 1 ELSE 0 END) AS affinity_hits,
-                         SUM(CASE WHEN status='success' AND cache_read_tokens > 0 THEN 1 ELSE 0 END) AS success_with_cache_hit,
+                         SUM(CASE WHEN {cache_eligible} THEN 1 ELSE 0 END) AS cache_eligible_requests,
+                         SUM(CASE WHEN {cache_eligible} AND cache_read_tokens > 0 THEN 1 ELSE 0 END) AS success_with_cache_hit,
                          SUM(CASE WHEN status='success' AND cache_creation_tokens > 0 THEN 1 ELSE 0 END) AS success_with_cache_write,
                          SUM(input_tokens) AS total_input_tokens,
                          SUM(output_tokens) AS total_output_tokens,
@@ -9305,7 +9319,7 @@ def _collect_summary_recent(
         _sanitize_request_timing(row) for row in recent_rows
     )
 
-    # 最近未命中样本（cc-proxy 同款）：成功但 cache_read_tokens=0。
+    # 先排除无法判断缓存命中的记录，再取最近 3 条。
     # pricing 关闭时不能为了菜单读取任何响应正文。
     recent_pricing_exprs = _request_pricing_exprs(conn)
     has_request_detail = "request_detail" in _existing_tables(conn)
@@ -9334,7 +9348,7 @@ def _collect_summary_recent(
                           {cache_miss_response_expr}
                    FROM request_log
                    WHERE created_at >= ?{_family_where(family)}
-                     AND status='success' AND cache_read_tokens=0
+                     AND {_cache_eligible_sql(conn)} AND cache_read_tokens=0
                    ORDER BY created_at DESC LIMIT 3""",
         (since_ts, *_family_params(family)),
     ).fetchall():
@@ -9391,7 +9405,7 @@ def _merge_summary_month(target: tuple, source: tuple) -> None:
 
 _SUMMARY_GROUP_SUMS = (
     "total", "success_count", "error_count", "pending_count",
-    "total_retries", "retried_requests", "affinity_hits",
+    "total_retries", "retried_requests", "affinity_hits", "cache_eligible_requests",
     "hit_requests", "write_requests",
     "success_with_cache_hit", "success_with_cache_write",
     "total_input_tokens", "total_prompt_tokens", "total_output_tokens",
@@ -9488,6 +9502,7 @@ def _summary_group_rows(
     """Request totals per (protocol, channel, model, API key, priced model) in one scan."""
     until_sql, until_args = _until_sql(until_ts)
     connect_expr = _request_connect_sql(conn)
+    cache_eligible = _cache_eligible_sql(conn)
     rows = conn.execute(
         f"""SELECT upstream_protocol AS family_protocol,
              {_GROUP_BY_COLS['channel']} AS grp_channel,
@@ -9501,9 +9516,10 @@ def _summary_group_rows(
              SUM(retry_count) AS total_retries,
              SUM(CASE WHEN retry_count > 0 THEN 1 ELSE 0 END) AS retried_requests,
              SUM(CASE WHEN affinity_hit=1 THEN 1 ELSE 0 END) AS affinity_hits,
-             SUM(CASE WHEN status='success' AND cache_read_tokens > 0 THEN 1 ELSE 0 END) AS hit_requests,
+             SUM(CASE WHEN {cache_eligible} THEN 1 ELSE 0 END) AS cache_eligible_requests,
+             SUM(CASE WHEN {cache_eligible} AND cache_read_tokens > 0 THEN 1 ELSE 0 END) AS hit_requests,
              SUM(CASE WHEN status='success' AND cache_creation_tokens > 0 THEN 1 ELSE 0 END) AS write_requests,
-             SUM(CASE WHEN status='success' AND cache_read_tokens > 0 THEN 1 ELSE 0 END) AS success_with_cache_hit,
+             SUM(CASE WHEN {cache_eligible} AND cache_read_tokens > 0 THEN 1 ELSE 0 END) AS success_with_cache_hit,
              SUM(CASE WHEN status='success' AND cache_creation_tokens > 0 THEN 1 ELSE 0 END) AS success_with_cache_write,
              SUM(input_tokens) AS total_input_tokens,
              SUM(input_tokens + cache_creation_tokens + cache_read_tokens) AS total_prompt_tokens,
@@ -10009,7 +10025,7 @@ def stats_summary(
         "by_apikey":  [...],
         "recent_errors":       [...],   # 5 条
         "recent_calls":        [...],   # 3 条
-        "recent_cache_misses": [...],   # 3 条（status=success 且 cache_read_tokens=0）
+        "recent_cache_misses": [...],   # 3 条有输入量且未读缓存的成功请求
       }
 
     group_by 决定哪个维度展开到 group_limit；其它两个维度保持 summary_top_limit。
@@ -10203,7 +10219,7 @@ def request_totals_by_apikey() -> dict[str, int]:
 
 _OVERALL_FIELDS = [
     "total", "success_count", "error_count", "pending_count",
-    "total_retries", "retried_requests", "affinity_hits",
+    "total_retries", "retried_requests", "affinity_hits", "cache_eligible_requests",
     "success_with_cache_hit", "success_with_cache_write",
     "total_input_tokens", "total_output_tokens",
     "total_cache_creation", "total_cache_read",
@@ -10235,6 +10251,7 @@ def _finalize_overall(agg: dict) -> dict:
         "total_retries": agg["total_retries"],
         "retried_requests": agg["retried_requests"],
         "affinity_hits": agg["affinity_hits"],
+        "cache_eligible_requests": agg["cache_eligible_requests"],
         "success_with_cache_hit": agg["success_with_cache_hit"],
         "success_with_cache_write": agg["success_with_cache_write"],
         "total_input_tokens": agg["total_input_tokens"],
@@ -10258,7 +10275,7 @@ def _finalize_overall(agg: dict) -> dict:
 
 _GROUP_FIELDS = [
     "total", "success_count", "error_count", "pending_count",
-    "total_retries", "retried_requests", "affinity_hits",
+    "total_retries", "retried_requests", "affinity_hits", "cache_eligible_requests",
     "hit_requests", "write_requests",
     "total_prompt_tokens", "total_output_tokens",
     "total_cache_creation", "total_cache_read",

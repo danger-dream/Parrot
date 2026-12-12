@@ -99,6 +99,55 @@ def test_current_previous_and_combined_filters(store):
     assert none["current"]["total"] == 0
 
 
+def test_cache_population_and_misses_use_the_same_requests(store):
+    from src.telegram.menus import stats_menu
+
+    conn = log_db._get_conn()
+    now = time.time()
+    for offset, (rid, observed, inp, read, write) in enumerate([
+        ("legacy-hit", None, 0, 40, 0), ("hit", 1, 0, 30, 0),
+        ("miss", 1, 10, 0, 0), ("legacy-miss", None, 20, 0, 0),
+        ("write", 1, 0, 0, 10), ("unknown", None, 0, 0, 0),
+        ("missing", 0, 0, 0, 0), ("no-input", 1, 0, 0, 0),
+        ("unconfirmed", 0, 2, 3, 0),
+    ]):
+        insert_request(conn, request_id=rid, created_at=now - 60 + offset, usage_observed=observed,
+                       input_tokens=inp, cache_read_tokens=read, cache_creation_tokens=write)
+    conn.execute("UPDATE request_log SET upstream_protocol='anthropic'")
+    conn.commit()
+    raw = log_db.stats_period_snapshot(now - 120, include_cost=False)
+    summary = raw["summary"]
+    assert [r["request_id"] for r in summary["recent_cache_misses"]] == ["write", "legacy-miss", "miss"]
+    for result in (summary, log_db.stats_summary(now - 120), raw["families"]["anthropic"]):
+        for bucket in (result["overall"], *(result[k][0]["metrics"] for k in ("by_channel", "by_model", "by_apikey"))):
+            metrics = StatsControl._normalize_metrics(bucket)
+            assert metrics["total"] == metrics["successCount"] == 9
+            assert metrics["successRate"] == 1
+            assert metrics["cacheEligibleRequests"] == 5
+            assert metrics["cacheHitRequests"] == 2 and metrics["cacheHitRate"] == 0.4
+        assert "命中请求 2/5 (40.0%)" in stats_menu._section_overall(result["overall"])
+        assert "命中请求 2/5 (40.0%)" in stats_menu._section_overall_compact(result["overall"])
+        for render in (stats_menu._summary_dim_block, stats_menu._expanded_dim_block):
+            assert "命中请求 2/5 (40.0%)" in render("模型", result["by_model"], str)
+    data = StatsControl(now=lambda: now).compare(CTX, start=now - 120, end=now)
+    assert data["current"]["successCount"] == 9
+    assert data["current"]["cacheEligibleRequests"] == 5
+    assert sum(p["cacheEligibleRequests"] for p in data["points"]) == 5
+    assert sum(p["cacheHitRequests"] for p in data["points"]) == 2
+
+
+def test_no_observed_cache_usage_is_not_a_zero_hit_rate(store):
+    now = time.time()
+    conn = log_db._get_conn()
+    insert_request(conn, request_id="missing", created_at=now - 5, usage_observed=0)
+    conn.commit()
+    data = log_db.stats_summary(now - 60)
+    metrics = StatsControl._normalize_metrics(data["overall"])
+    assert metrics["successCount"] == 1 and metrics["cacheHitRate"] is None
+    assert metrics["cacheEligibleRequests"] == 0
+    assert data["recent_cache_misses"] == []
+
+
 def test_previous_window_before_the_oldest_log_is_not_complete(store):
     now = time.time()
     conn = log_db._get_conn()

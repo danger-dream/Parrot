@@ -60,6 +60,21 @@ def test_each_openai_usage_envelope_is_supported(index: int):
     assert (billed.input_tokens, billed.output_tokens, billed.cache_read_tokens) == (10, 7, 3)
 
 
+@pytest.mark.parametrize("make, field", [(_chat, "prompt_tokens_details"), (_responses, "input_tokens_details")])
+def test_raw_billing_uses_one_openai_cache_snapshot(make, field):
+    usage = make(100, 5, 60)
+    usage[field].update(cache_write_tokens=20, cache_write_tokens_details={
+        "ttl_30m_tokens": 12, "ttl_12h_tokens": 8,
+    })
+    usage.update(cache_read_input_tokens=0, cache_creation_input_tokens=0)
+    billed = model_pricing.normalize_response_billing({"usage": usage})
+    assert billed.usage_observed
+    assert (billed.input_tokens, billed.cache_read_tokens, billed.cache_creation_tokens) == (20, 60, 20)
+    assert (billed.cache_creation_5m_tokens, billed.cache_creation_1h_tokens) == (12, 8)
+    usage[field]["cached_tokens"] = 90
+    assert model_pricing.normalize_response_billing({"usage": usage}).usage_invalid
+
+
 def test_whole_candidate_precedence_zero_and_no_cross_envelope_fill():
     obj = _envelopes([
         _chat(0, 0, 0), _chat(20, 2, 5), _chat(30, 3), _chat(40, 4),

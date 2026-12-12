@@ -97,6 +97,7 @@ class StreamAsNonStreamResult:
     total_ms: int | None = None
     error: AttemptResult | None = None
     responses_completed: bool = False
+    usage_observed: bool | None = None
 
     @property
     def ok(self) -> bool:
@@ -750,14 +751,15 @@ async def aggregate_stream_as_non_stream_response(
         pass
 
     total_ms = timing.snapshot(terminal=True).total_ms if timing is not None else None
-    usage = toolkit["extract_usage_json"](obj)
+    # The aggregated JSON may omit usage or contain synthesized zeroes.
     assistant_msg = builder.get_assistant() if chat_upstream else {"role": "assistant", "content": obj.get("output") or []}
 
     return StreamAsNonStreamResult(
         obj=obj,
         response_headers=response_headers,
         response_body_text=response_body_text,
-        usage=usage,
+        usage=dict(tracker.usage),
+        usage_observed=tracker.usage_observed,
         assistant_msg=assistant_msg,
         first_byte_ms=first_byte_ms,
         total_ms=total_ms,

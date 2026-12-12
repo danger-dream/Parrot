@@ -33,6 +33,7 @@ from .commit_gate import (
 )
 from . import errors as protocol_errors
 from . import registry as protocol_registry
+from .usage import select_openai_chat_usage, select_openai_responses_usage
 
 
 def toolkit_for_channel(channel) -> dict[str, Any]:
@@ -352,6 +353,7 @@ class PreparedNonStreamResponse:
     })
     assistant_msg: dict = field(default_factory=dict)
     error: AttemptResult | None = None
+    usage_observed: bool | None = None
 
     @property
     def ok(self) -> bool:
@@ -478,7 +480,12 @@ async def prepare_non_stream_response(
             ),
         )
 
-    usage = toolkit["extract_usage_json"](obj)
+    if protocol == "openai-chat":
+        selected = select_openai_chat_usage(obj)
+    elif protocol in {"openai-responses", "gemini"}:
+        selected = select_openai_responses_usage(obj)
+    else:
+        selected = None
     assistant_msg = {
         "role": obj.get("role", "assistant"),
         "content": obj.get("content") or [],
@@ -487,7 +494,8 @@ async def prepare_non_stream_response(
         obj=obj,
         restored=restored,
         restored_text=restored_text,
-        usage=usage,
+        usage=selected.legacy_dict() if selected is not None else toolkit["extract_usage_json"](obj),
+        usage_observed=selected.usage_observed if selected is not None else None,
         assistant_msg=assistant_msg,
     )
 

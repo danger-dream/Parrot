@@ -136,6 +136,7 @@ def _metrics(raw: dict[str, int] | None) -> dict[str, Any]:
     out = _point(0, raw)
     out.pop("t")
     out["unpricedSuccess"] = int((raw or {}).get("unpriced_success") or 0)
+    out["cacheEligibleRequests"] = int((raw or {}).get("cache_eligible_requests", out["successCount"]))
     out["cacheHitRequests"] = int((raw or {}).get("hit_requests") or 0)
     out["cancelledCount"] = int((raw or {}).get("cancelled_count") or 0)
     out["affinityHits"] = int((raw or {}).get("affinity_hits") or 0)

@@ -3,6 +3,7 @@
 // The backend now ships the derived values (docs/15-webui.md R3-5); these read them and only fall
 // back to computing when a value is absent.
 import type { StatsMetricData } from '@/api/types'
+import { hitOf } from '@/utils/compare'
 import { pct as pctText, tps as tpsText } from '@/utils/format'
 export { pctText, tpsText }
 
@@ -51,10 +52,10 @@ export function outcomeLine(m: Outcomes): string {
   return parts.join(' · ')
 }
 
-/** 命中请求 / 成功请求. */
+/** 命中请求 / 有输入用量的成功请求。 */
 export function cacheHitRateOf(m: Metrics | null | undefined): number | null {
   if (!m) return null
-  return m.cacheHitRate ?? rate(m.cacheHitRequests, m.successCount)
+  return m.cacheHitRate ?? hitOf(m)
 }
 
 export function affinityRateOf(m: Metrics | null | undefined): number | null {

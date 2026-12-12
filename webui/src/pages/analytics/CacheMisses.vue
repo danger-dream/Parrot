@@ -12,7 +12,7 @@ import Card from '@/components/ui/Card.vue'
 import Skeleton from '@/components/ui/Skeleton.vue'
 import { PERIOD_LONG, type Period } from './metrics'
 
-// TG「最近未命中样本」：listCacheMissSamples 返回最近最多 3 条成功但没有读取缓存的请求。
+// TG「最近未命中样本」：listCacheMissSamples 返回最近最多 3 条有输入用量且未读缓存的成功请求。
 
 /** `GET /stats/cache-misses` (round 2) is not in the generated schema yet. */
 interface Sample {
@@ -54,7 +54,7 @@ defineExpose({ reload: load })
 </script>
 
 <template>
-  <Card title="最近未命中样本" :subtitle="`${PERIOD_LONG[period]} · 成功但没有读取缓存的最近请求，点击查看请求详情`" flush>
+  <Card title="最近未命中样本" :subtitle="`${PERIOD_LONG[period]} · 仅统计有输入用量的成功请求，点击查看详情`" flush>
     <template #icon><DatabaseZap /></template>
     <template #actions>
       <Btn icon size="sm" variant="ghost" title="刷新" :loading="loading" @click="load"><RefreshCw /></Btn>

@@ -5552,6 +5552,8 @@ export interface components {
             costTicks: number;
             /** Unpricedsuccess */
             unpricedSuccess: number;
+            /** Cacheeligiblerequests */
+            cacheEligibleRequests: number;
             /** Cachehitrequests */
             cacheHitRequests: number;
             /**
@@ -5588,6 +5590,8 @@ export interface components {
             costTicks: number;
             /** Unpricedsuccess */
             unpricedSuccess: number;
+            /** Cacheeligiblerequests */
+            cacheEligibleRequests: number;
             /** Cachehitrequests */
             cacheHitRequests: number;
             /**
@@ -12614,6 +12618,7 @@ export interface components {
          *         "averageTokensPerSecond": 75.7,
          *         "averageTotalMilliseconds": 1800,
          *         "cacheCreationTokens": 0,
+         *         "cacheEligibleRequests": 440,
          *         "cacheHitRequests": 400,
          *         "cacheReadTokens": 19000000,
          *         "costTicks": 1500000,
@@ -12632,6 +12637,7 @@ export interface components {
          *           "averageTokensPerSecond": 75.7,
          *           "averageTotalMilliseconds": 1800,
          *           "cacheCreationTokens": 0,
+         *           "cacheEligibleRequests": 440,
          *           "cacheHitRequests": 400,
          *           "cacheReadTokens": 19000000,
          *           "costTicks": 1500000,
@@ -12650,6 +12656,7 @@ export interface components {
          *         "averageTokensPerSecond": 75.7,
          *         "averageTotalMilliseconds": 1800,
          *         "cacheCreationTokens": 0,
+         *         "cacheEligibleRequests": 440,
          *         "cacheHitRequests": 400,
          *         "cacheReadTokens": 19000000,
          *         "costTicks": 1500000,
@@ -12753,6 +12760,11 @@ export interface components {
              * @default 0
              */
             cacheReadTokens: number;
+            /**
+             * Cacheeligiblerequests
+             * @default 0
+             */
+            cacheEligibleRequests: number;
             /**
              * Cachehitrequests
              * @default 0

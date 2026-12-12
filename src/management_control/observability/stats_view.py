@@ -25,7 +25,7 @@ def with_rates(metrics: dict[str, Any]) -> dict[str, Any]:
         "promptTokens": prompt,
         "cacheReadRatio": _ratio(metrics["cacheReadTokens"], prompt),
         "successRate": _ratio(metrics["successCount"], metrics["total"]),
-        "cacheHitRate": _ratio(metrics["cacheHitRequests"], metrics["successCount"]),
+        "cacheHitRate": _ratio(metrics["cacheHitRequests"], metrics["cacheEligibleRequests"]),
         "cacheWriteRate": _ratio(metrics["cacheWriteRequests"], metrics["successCount"]),
         "retriedRequestRate": _ratio(metrics["retriedRequests"], metrics["total"]),
         "affinityHitRate": _ratio(metrics["affinityHits"], metrics["total"]),

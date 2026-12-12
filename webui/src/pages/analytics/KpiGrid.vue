@@ -4,7 +4,7 @@ import { Activity, CircleCheck, Coins, Database, Gauge, Layers, Repeat, Timer } 
 import { compact, integer, ms, usd } from '@/utils/format'
 import Skeleton from '@/components/ui/Skeleton.vue'
 import Spark from '@/components/ui/Spark.vue'
-import { deltas, sparks, type Compare, type ComparePeriod, type Delta } from '@/utils/compare'
+import { cacheEligibleOf, deltas, sparks, type Compare, type ComparePeriod, type Delta } from '@/utils/compare'
 import { cacheShare, cancelledOf, promptOf } from '@/pages/overview/metrics'
 import { cacheRate, pct, successRate, totalTokens, tps, type Focus, type Metric } from './metrics'
 
@@ -94,7 +94,7 @@ const cells = computed<Cell[]>(() => {
       value: pct(cr),
       focus: 'cache',
       lines: [
-        { k: '命中请求', v: `${integer(m.cacheHitRequests)} / ${integer(m.successCount)}` },
+        { k: '命中 / 有输入', v: cr == null ? '—' : `${integer(m.cacheHitRequests)} / ${integer(cacheEligibleOf(m))}` },
         { k: '写入请求', v: integer(m.cacheWriteRequests) },
         { k: '读缓存 Token 占比', v: pct(readShare ? m.cacheReadTokens / readShare : null) },
       ],

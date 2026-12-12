@@ -6119,7 +6119,8 @@ async def _consume_non_stream(
     assistant_msg = prepared.assistant_msg
     out_obj, translation_error = _translate_non_stream_response_or_error(
         obj, translator_ctx, full_response_text=raw.decode("utf-8", errors="replace"),
-        usage=usage, connect_ms=connect_ms, first_byte_ms=first_byte_ms,
+        usage=usage, usage_observed=prepared.usage_observed,
+        connect_ms=connect_ms, first_byte_ms=first_byte_ms,
         total_ms=round_total_ms, proxy_name=proxy_name,
         proxy_bytes_up=_proxy_byte_snapshot(proxy_bytes)[0],
         proxy_bytes_down=_proxy_byte_snapshot(proxy_bytes)[1],
@@ -6155,6 +6156,7 @@ async def _consume_non_stream(
         log_db.finish_success, request_id, ch.key, ch.type, resolved_model,
         input_tokens=usage["input_tokens"], output_tokens=usage["output_tokens"],
         cache_creation_tokens=usage["cache_creation"], cache_read_tokens=usage["cache_read"],
+        usage_observed=prepared.usage_observed,
         connect_ms=connect_ms, first_token_ms=first_byte_ms,
         idle_ms=(timing_snapshot.idle_ms if timing_snapshot is not None else None),
         total_ms=round_total_ms,
@@ -6202,7 +6204,7 @@ async def _consume_non_stream(
         connect_ms=connect_ms, first_byte_ms=first_byte_ms,
         idle_ms=(timing_snapshot.idle_ms if timing_snapshot is not None else None),
         total_ms=round_total_ms, http_status=upstream_resp.status_code,
-        usage=usage, assistant_response=assistant_msg,
+        usage=usage, usage_observed=prepared.usage_observed, assistant_response=assistant_msg,
         full_response_text=restored_text,
         proxy_name=proxy_name,
         proxy_bytes_up=_proxy_byte_snapshot(proxy_bytes)[0],
@@ -6278,7 +6280,8 @@ async def _consume_stream_as_non_stream(
     response_body_text = prepared.response_body_text
     out_obj, translation_error = _translate_non_stream_response_or_error(
         obj, translator_ctx, full_response_text=response_body_text,
-        usage=usage, connect_ms=connect_ms, first_byte_ms=first_byte_ms,
+        usage=usage, usage_observed=prepared.usage_observed,
+        connect_ms=connect_ms, first_byte_ms=first_byte_ms,
         total_ms=round_total_ms, proxy_name=proxy_name,
         proxy_bytes_up=_proxy_byte_snapshot(proxy_bytes)[0],
         proxy_bytes_down=_proxy_byte_snapshot(proxy_bytes)[1],
@@ -6307,6 +6310,7 @@ async def _consume_stream_as_non_stream(
         log_db.finish_success, request_id, ch.key, ch.type, resolved_model,
         input_tokens=usage["input_tokens"], output_tokens=usage["output_tokens"],
         cache_creation_tokens=usage["cache_creation"], cache_read_tokens=usage["cache_read"],
+        usage_observed=prepared.usage_observed,
         connect_ms=connect_ms, first_token_ms=first_byte_ms,
         idle_ms=(timing_snapshot.idle_ms if timing_snapshot is not None else None),
         total_ms=round_total_ms,
@@ -6355,7 +6359,7 @@ async def _consume_stream_as_non_stream(
         idle_ms=(timing_snapshot.idle_ms if timing_snapshot is not None else None),
         total_ms=round_total_ms,
         http_status=upstream_resp.status_code,
-        usage=usage, assistant_response=assistant_msg,
+        usage=usage, usage_observed=prepared.usage_observed, assistant_response=assistant_msg,
         full_response_text=response_body_text,
         proxy_name=proxy_name,
         proxy_bytes_up=_proxy_byte_snapshot(proxy_bytes)[0],

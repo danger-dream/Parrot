@@ -278,6 +278,7 @@ class StatsMetricData(StrictSchema):
     outputTokens: int = Field(default=0, ge=0)
     cacheCreationTokens: int = Field(default=0, ge=0)
     cacheReadTokens: int = Field(default=0, ge=0)
+    cacheEligibleRequests: int = Field(default=0, ge=0)
     cacheHitRequests: int = Field(default=0, ge=0)
     cacheWriteRequests: int = Field(default=0, ge=0)
     totalRetries: int = Field(default=0, ge=0)

@@ -248,6 +248,7 @@ class StatsControl:
             "outputTokens": integer("output", "total_output_tokens", "output_tokens"),
             "cacheCreationTokens": cache_creation,
             "cacheReadTokens": cache_read,
+            "cacheEligibleRequests": integer("cache_eligible_requests", "success_count"),
             "cacheHitRequests": integer("hit_requests", "success_with_cache_hit"),
             "cacheWriteRequests": integer("write_requests", "success_with_cache_write"),
             "totalRetries": integer("total_retries"),

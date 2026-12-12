@@ -2249,7 +2249,11 @@ def normalize_response_billing(response_body: Any) -> NormalizedBilling:
                     if not has_prompt or not has_output:
                         usage_invalid = True
                         continue
-                    if not is_anthropic_usage:
+                    details = usage.get("input_tokens_details", usage.get("prompt_tokens_details"))
+                    native_cache = isinstance(details, Mapping) and (
+                        "cached_tokens" in details or "cache_write_tokens" in details
+                    )
+                    if native_cache or not is_anthropic_usage:
                         # Reuse runtime strict validation, retaining this
                         # compatibility normalizer's existing field aliases and
                         # precedence within ONE candidate (never across envelopes).
@@ -2266,6 +2270,20 @@ def normalize_response_billing(response_body: Any) -> NormalizedBilling:
                         trial.set_from_openai_responses_usage(canonical_usage)
                         if not trial.usage_observed:
                             usage_invalid = True
+                            continue
+                        if native_cache:
+                            # Some OpenAI-compatible responses also carry empty
+                            # Anthropic fields. Never mix the two cache snapshots.
+                            snapshot = trial.usage
+                            input_tokens = snapshot.input_tokens
+                            output_tokens = snapshot.output_tokens
+                            cache_read = snapshot.cache_read_tokens
+                            cache_creation = snapshot.cache_write_tokens
+                            cache_creation_5m = snapshot.cache_write_5m_tokens
+                            cache_creation_1h = snapshot.cache_write_1h_tokens
+                            input_observed = output_observed = observed = True
+                            usage_invalid = False
+                            usage_selected = True
                             continue
                 details_obj = None
                 details_present = False

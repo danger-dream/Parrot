@@ -1,5 +1,6 @@
 import type { Schemas } from '@/api/client'
 import { channelName } from '@/stores/catalog'
+import { hitOf } from '@/utils/compare'
 import { goLogs, openApiKey, openChannel, openModel, type LogFilter } from '@/links'
 import { pct, tps } from '@/utils/format'
 export { pct, tps }
@@ -84,10 +85,8 @@ export function totalTokens(m: Partial<Metric>): number {
   return (m.inputTokens ?? 0) + (m.outputTokens ?? 0) + (m.cacheReadTokens ?? 0) + (m.cacheCreationTokens ?? 0)
 }
 
-/** Cache hit rate as in the Telegram stats: successful requests that read from the cache. */
 export function cacheRate(m: Partial<Metric>): number | null {
-  const s = m.successCount ?? 0
-  return s ? (m.cacheHitRequests ?? 0) / s : null
+  return m.cacheHitRate ?? hitOf(m)
 }
 
 export function successRate(m: Partial<Metric>): number | null {

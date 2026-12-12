@@ -296,6 +296,60 @@ def _install_openai_cache_test_tariff(m):
     }
 
 
+@pytest.mark.parametrize("stream_only", [False, True])
+@pytest.mark.parametrize("usage, expected", [
+    ({"prompt_tokens": 133471, "completion_tokens": 305,
+      "prompt_tokens_details": {"cached_tokens": 133248},
+      "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+     (223, 305, 0, 133248, 1, 141578000)),
+    ({"prompt_tokens": 100, "completion_tokens": 5,
+      "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 20},
+      "cache_read_input_tokens": 40, "cache_creation_input_tokens": 0},
+     (80, 5, 20, 0, 1, 1150000)),
+    ({"prompt_tokens": 0, "completion_tokens": 0}, (0, 0, 0, 0, 1, 0)),
+    (None, (0, 0, 0, 0, 0, None)),
+])
+async def test_nonstream_chat_cache_settles_the_observed_usage(m, monkeypatch, stream_only, usage, expected):
+    import httpx
+    from src.tests.test_stream_as_non_stream_errors import _Channel, _ChunkedByteStream, _Ctx
+
+    _setup(m)
+    _install_openai_cache_test_tariff(m)
+    ld = m["log_db"]
+    model = "gpt-ledger-cache"
+    rid = "chat-cache"
+    monkeypatch.setattr(m["failover"].finalize_policy, "apply_success_health_effects", lambda *a, **kw: None)
+    ch = _Channel()
+    ch.protocol = "openai-chat"
+    ch.key = "api:openai"
+    ch.upstream_stream_only = stream_only
+    _pending(ld, rid, model)
+    aid = _attempt(ld, rid, 1, ch.key, ch.type, model, time.time(), protocol=ch.protocol)
+    _dispatch(ld, aid, model)
+    message = {"role": "assistant", "content": "ok"}
+    choice = {"index": 0, "finish_reason": "stop", "delta" if stream_only else "message": message}
+    obj = {"id": "chatcmpl-test", "model": model, "choices": [choice]}
+    if usage is not None:
+        obj["usage"] = usage
+    if stream_only:
+        data = f"data: {json.dumps(obj)}\n\ndata: [DONE]\n\n".encode()
+        resp = httpx.Response(200, stream=_ChunkedByteStream([data]), headers={"content-type": "text/event-stream"})
+    else:
+        resp = httpx.Response(200, json=obj)
+    result = await m["failover"]._consume_non_stream(
+        _Ctx(), resp, ch, model, None, 1, time.time(), rid, [], "k", "127.0.0.1",
+        None, 0, 0, ingress_protocol="responses", translator_ctx={"response_translator": "responses_to_chat"},
+    )
+    assert result.success
+    fields = "input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens, usage_observed"
+    db = ld._get_conn()
+    assert tuple(db.execute(f"SELECT {fields} FROM request_log WHERE request_id=?", (rid,)).fetchone()) == expected[:5]
+    assert tuple(db.execute(
+        f"SELECT {fields}, cost_ticks FROM upstream_attempt_usage WHERE retry_attempt_id=?", (aid.row_id,),
+    ).fetchone()) == expected
+    assert result.usage_observed is bool(expected[4])
+
+
 def test_openai_cache_write_ttl_split_is_priced_exactly(m):
     _setup(m)
     _install_openai_cache_test_tariff(m)

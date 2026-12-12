@@ -72,6 +72,7 @@ class CompareMetricsData(StrictSchema):
     cacheCreationTokens: int = Field(ge=0)
     costTicks: int = Field(ge=0)
     unpricedSuccess: int = Field(ge=0)
+    cacheEligibleRequests: int = Field(ge=0)
     cacheHitRequests: int = Field(ge=0)
     # Client-cancelled requests; with success and error they leave only in-flight ones out of total.
     cancelledCount: int = Field(default=0, ge=0)
@@ -88,7 +89,7 @@ class ComparePointData(CompareMetricsData):
 _COMPARE_METRICS_EXAMPLE = {
     "total": 461, "successCount": 445, "errorCount": 16, "inputTokens": 21000000,
     "outputTokens": 319000, "cacheReadTokens": 19000000, "cacheCreationTokens": 0,
-    "costTicks": 1500000, "unpricedSuccess": 0, "cacheHitRequests": 400, "affinityHits": 300,
+    "costTicks": 1500000, "unpricedSuccess": 0, "cacheEligibleRequests": 440, "cacheHitRequests": 400, "affinityHits": 300,
     "averageFirstTokenMilliseconds": 420.0, "averageTotalMilliseconds": 1800.0, "averageTokensPerSecond": 75.7,
 }
 

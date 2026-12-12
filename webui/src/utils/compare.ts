@@ -88,7 +88,12 @@ export const promptOf = (m: CompareMetrics) => m.inputTokens + m.cacheReadTokens
 export const tokensOf = (m: CompareMetrics) => promptOf(m) + m.outputTokens
 export const successOf = (m: CompareMetrics) => (m.total ? m.successCount / m.total : null)
 export const cacheOf = (m: CompareMetrics) => (promptOf(m) ? m.cacheReadTokens / promptOf(m) : null)
-export const hitOf = (m: CompareMetrics) => (m.successCount ? m.cacheHitRequests / m.successCount : null)
+type CacheCounts = Partial<Pick<CompareMetrics, 'cacheEligibleRequests' | 'cacheHitRequests' | 'successCount'>>
+export const cacheEligibleOf = (m: CacheCounts) => m.cacheEligibleRequests ?? m.successCount ?? 0
+export function hitOf(m: CacheCounts): number | null {
+  const count = cacheEligibleOf(m)
+  return count ? (m.cacheHitRequests ?? 0) / count : null
+}
 export const affinityOf = (m: CompareMetrics) => (m.total ? m.affinityHits / m.total : null)
 
 /** The standard deltas; tiles pick the ones they show. */
@@ -108,7 +113,7 @@ export function deltas(c: Compare | null, period?: ComparePeriod | null) {
     cacheRead: changeDelta(cur.cacheReadTokens, prev.cacheReadTokens, a, compact(prev.cacheReadTokens)),
     cacheWrite: changeDelta(cur.cacheCreationTokens, prev.cacheCreationTokens, a, compact(prev.cacheCreationTokens)),
     cache: prev.total ? pointDelta(cacheOf(cur), cacheOf(prev), a) : null,
-    hit: prev.successCount ? pointDelta(hitOf(cur), hitOf(prev), a) : null,
+    hit: pointDelta(hitOf(cur), hitOf(prev), a),
     cost: changeDelta(cur.costTicks, prev.costTicks, a, usd(prev.costTicks)),
     firstToken: changeDelta(cur.averageFirstTokenMilliseconds, prev.averageFirstTokenMilliseconds, a, ms(prev.averageFirstTokenMilliseconds), 'lower'),
     tps: changeDelta(cur.averageTokensPerSecond, prev.averageTokensPerSecond, a, tps(prev.averageTokensPerSecond), 'higher'),
@@ -139,7 +144,7 @@ export function sparks(c: Compare | null) {
     output: sparkOf(c, (p) => p.outputTokens),
     cacheRead: sparkOf(c, (p) => p.cacheReadTokens),
     cache: sparkOf(c, (p) => (promptOf(p) ? cacheOf(p)! * 100 : null)),
-    hit: sparkOf(c, (p) => (p.successCount ? hitOf(p)! * 100 : null)),
+    hit: sparkOf(c, (p) => (cacheEligibleOf(p) ? hitOf(p)! * 100 : null)),
     cost: sparkOf(c, (p) => p.costTicks),
     firstToken: sparkOf(c, (p) => p.averageFirstTokenMilliseconds ?? null),
     tps: sparkOf(c, (p) => p.averageTokensPerSecond ?? null),
