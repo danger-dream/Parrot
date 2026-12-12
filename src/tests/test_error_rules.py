@@ -910,3 +910,21 @@ def test_preset_notification_is_effect_confirmed(monkeypatch):
     assert len(calls) == 1
     kind, text, _record = calls[0]
     assert kind == "model.quota.blocked" and "Token Plan" in text and "2067" in text
+
+
+async def test_quota_response_uses_earliest_window_even_on_first_failure(m):
+    _setup(m)
+    _install_keys(m, _default_key())
+    early, _ = _reset_text(20)
+    late, _ = _reset_text(120)
+    _set_rules([_rule(cond('status', 'in', values=['429']), id='quota')])
+    router = MockRouter()
+    _channels(m, router, _quota_error(early))
+    router.register('https://second.example', _quota_error(late))
+    for _ in range(2):
+        resp = await _chat(m, router)
+        assert resp.status_code == 429 and 1100 < int(resp.headers['Retry-After']) <= 1200
+        error = json.loads(resp.body)["error"]
+        assert early in error["message"]
+        assert error["code"] == "quota_exhausted"
+    assert len(router.requests) == 2

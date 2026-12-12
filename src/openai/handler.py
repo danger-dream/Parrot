@@ -38,8 +38,8 @@ from fastapi import Request
 from fastapi.responses import Response
 
 from .. import (
-    affinity, auth, config, error_rules, errors, failover, fingerprint, json_bytes, local_web_tools,
-    log_db, model_mapping, model_validation, notifier, request_body, scheduler, translation,
+    affinity, auth, config, errors, failover, fingerprint, json_bytes, local_web_tools,
+    log_db, model_mapping, model_validation, request_body, scheduler, translation,
 )
 from ..protocols import errors as protocol_errors
 from ..client_ip import get_client_ip
@@ -717,54 +717,20 @@ async def handle(request: Request, *, ingress_protocol: str) -> Response:
         await asyncio.to_thread(log_db.update_pending, request_id, affinity_hit=1)
 
     if not result:
-        guard_msg = getattr(result, "guard_error", None)
-        if guard_msg:
-            msg = f"Request cannot be safely routed: {guard_msg}"
-            await asyncio.to_thread(
-                log_db.finish_error, request_id, msg, 0,
-                http_status=400, affinity_hit=(1 if result.affinity_hit else 0),
-                total_ms=int((time.monotonic() - start_monotonic) * 1000),
-            )
-            return errors.json_error_openai(
-                400, errors.ErrTypeOpenAI.INVALID_REQUEST, msg,
-                headers=errors.NO_RETRY_HEADERS,
-            )
-
-        msg = f"No available upstream channels for model: {model} (ingress={ingress_protocol})"
-        exclusion_summary = result.exclusion_summary()
-        print(
-            f"[scheduler] no channels ingress={ingress_protocol} model={model}: "
-            f"{exclusion_summary}"
-        )
-        ruled = error_rules.unavailable_response(result.exclusions, model)
-        if ruled is not None:
-            # Every candidate is paused and an error rule says what to answer meanwhile.
-            if not skip_log:
-                await asyncio.to_thread(
-                    log_db.finish_error, request_id, ruled["message"], 0,
-                    http_status=ruled["status"], affinity_hit=(1 if result.affinity_hit else 0),
-                    total_ms=int((time.monotonic() - start_monotonic) * 1000),
-                )
-            return errors.json_error_openai(
-                ruled["status"], protocol_errors.legacy_openai_error_type_for_http_status(ruled["status"]),
-                ruled["message"], headers=error_rules.response_headers(ruled),
-            )
-        # Resolve once so the log and downstream response describe the same error.
-        err_type = errors.ErrTypeOpenAI.NOT_FOUND if model_never_supported \
-            else errors.ErrTypeOpenAI.SERVER
-        status = 404 if err_type == errors.ErrTypeOpenAI.NOT_FOUND else 503
+        failure = scheduler.route_failure(result, model, unknown=model_never_supported)
         if not skip_log:
             await asyncio.to_thread(
-                log_db.finish_error, request_id, msg, 0,
-                http_status=status, affinity_hit=(1 if result.affinity_hit else 0),
+                log_db.finish_error, request_id, failure.message, 0,
+                http_status=failure.status, affinity_hit=(1 if result.affinity_hit else 0),
                 total_ms=int((time.monotonic() - start_monotonic) * 1000),
             )
-        # 节流告警
-        ek = notifier.escape_html
-        notifications.routing_unavailable(ingress=ingress_protocol, model=model, exclusions=result.exclusions, api_key_name=key_name, request_id="" if skip_log else request_id)
+        if failure.notify:
+            print(f"[scheduler] no channels ingress={ingress_protocol} model={model}: {result.exclusion_summary()}")
+            notifications.routing_unavailable(ingress=ingress_protocol, model=model, exclusions=result.exclusions,
+                                               api_key_name=key_name, request_id="" if skip_log else request_id)
         return errors.json_error_openai(
-            status, err_type, msg,
-            headers=errors.NO_RETRY_HEADERS if errors.is_non_retryable_http_status(status) else None,
+            failure.status, protocol_errors.legacy_openai_error_type_for_http_status(failure.status),
+            failure.message, code=failure.code, headers=failure.headers,
         )
 
     ts = time.strftime("%H:%M:%S", time.localtime(start_time))

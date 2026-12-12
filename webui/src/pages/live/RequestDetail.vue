@@ -10,7 +10,7 @@ import { goLogs, openApiKey, openChannel, openModel, openProxy } from '@/links'
 import { channelProvider } from '@/utils/providers'
 import { bytes, compact, ms, relative, usdOne } from '@/utils/format'
 import { protocolLabel, statusLabel, statusTone } from './status'
-import { ATTEMPT_KEYS, SAFETY_REVIEW_TEXT, cacheRatio, chainLabel, chainMark, conflictLines, costFormula, effortText, errorSummary, hasBilling, modelChanged, outboundModel, pct, pricedAttempts, promptTokens, requestStageMetrics, rerouteLabel, rowChannelName, rowProvider, rowTps, speedBadge, stageMetrics, timingMetrics, tps, type Json, type LogRow, type Metric } from './logView'
+import { ATTEMPT_KEYS, SAFETY_REVIEW_TEXT, cacheRatio, chainLabel, chainMark, conflictLines, costFormula, effortText, errorSummary, hasBilling, modelChanged, outboundModel, pct, pricedAttempts, promptTokens, requestStageMetrics, rerouteLabel, rowChannelName, rowProvider, rowTps, speedBadge, stageMetrics, timingMetrics, tps, usageNote, type Json, type LogRow, type Metric } from './logView'
 import Badge from '@/components/ui/Badge.vue'
 import CopyText from '@/components/ui/CopyText.vue'
 import ProviderIcon from '@/components/ProviderIcon.vue'
@@ -100,6 +100,7 @@ const isCursor = computed(() => channelProvider(log.value?.channelId) === 'curso
 // ---- tokens / billing ----
 const prompt = computed(() => (log.value ? promptTokens(log.value) : 0))
 const ratio = computed(() => (log.value ? cacheRatio(log.value) : null))
+const note = computed(() => (log.value ? usageNote(log.value) : ''))
 const showBilling = computed(() => (log.value ? hasBilling(log.value) : false))
 const totalCost = computed(() => log.value?.billing?.costTicks ?? log.value?.costTicks ?? 0)
 const singleFormula = computed(() => (billed.value.length === 1 ? costFormula(billed.value[0]) : ''))
@@ -334,7 +335,8 @@ function bodyPurgedText(at: string | null | undefined): string {
 
       <!-- tokens + billing -->
       <section v-if="log.status === 'success' || showBilling" class="metrics">
-        <template v-if="log.status === 'success'">
+        <div v-if="note" class="m missing"><p class="k">Token 用量</p><p class="v">{{ note }}</p></div>
+        <template v-else-if="log.status === 'success'">
           <div class="m"><p class="k">读入 ↑</p><p class="v">{{ compact(prompt) }}</p><p class="s mono">{{ prompt.toLocaleString('en-US') }}</p></div>
           <div class="m"><p class="k">写出 ↓</p><p class="v">{{ compact(log.outputTokens) }}</p><p class="s mono">{{ log.outputTokens.toLocaleString('en-US') }}</p></div>
           <div class="m">
@@ -698,6 +700,9 @@ dd.ch {
 }
 .m:last-child {
   border-right: 0;
+}
+.m.missing {
+  grid-column: 1 / -2;
 }
 .m.wide {
   grid-column: 1 / -1;

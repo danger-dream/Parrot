@@ -1396,6 +1396,19 @@ def log_fast_mode_badge(r: dict) -> str:
     return "⚡ Fast" if log_fast_mode_enabled(r) else ""
 
 
+def fmt_log_tokens(row: dict, separator: str = " · ") -> str:
+    observed = row.get("usage_observed")
+    if observed is not None and not observed:
+        return "未上报"
+    inp, out = prompt_total_from_row(row), row.get("output_tokens")
+    if observed is None and not inp and not out:
+        return "未记录"
+    parts = [f"↑ {fmt_tokens(inp)}", f"↓ {fmt_tokens(out)}"]
+    if (row.get("cache_read_tokens") or 0) > 0:
+        parts.append(fmt_cache_phrase_from_row(row))
+    return separator.join(parts)
+
+
 def fmt_log_entry_body(r: dict, *, separate_billing: bool = False) -> str:
     """渲染日志条目的 body 部分。
 
@@ -1440,11 +1453,7 @@ def fmt_log_entry_body(r: dict, *, separate_billing: bool = False) -> str:
         if row_status in ("success", "error", "cancelled") else {}
     )
     if row_status == "success":
-        inp = prompt_total_from_row(r)
-        cr = r.get("cache_read_tokens") or 0
-        tok = f"↑ {fmt_tokens(inp)} · ↓ {fmt_tokens(r.get('output_tokens'))}"
-        if cr > 0:
-            tok += f" · {fmt_cache_phrase_from_row(r)}"
+        tok = fmt_log_tokens(r)
         cost_text = fmt_cost(cost_metrics, show_source=False, decimal_places=3)
         if separate_billing:
             lines.append(f"  Token: {tok}")

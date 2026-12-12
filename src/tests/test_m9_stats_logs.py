@@ -629,6 +629,18 @@ def test_cost_available_to_all_request_and_window_cache_surfaces(m):
     assert "月度统计: ↑ 1.0M · ↓ 1.0M\n💵 $11.00" in attempt_notice
 
 
+@pytest.mark.parametrize("observed,output,label", [
+    (0, 0, "未上报"), (1, 0, "↓ 0"), (None, 0, "未记录"), (None, 14, "↓ 14"),
+])
+def test_log_usage_presence(m, observed, output, label):
+    row = {"request_id": "presence", "requested_model": "m", "status": "success",
+           "usage_observed": observed, "output_tokens": output, "input_tokens": 0}
+    for rendered in (m["ui"].fmt_log_entry_body(row), m["logs_menu"]._render_detail({"log": row})):
+        assert label in rendered
+        if not observed and not output:
+            assert "↓ 0" not in rendered and "↑ 0" not in rendered
+
+
 def test_log_detail_shows_three_decimal_cost_formula_from_frozen_attempt(m):
     _setup(m)
     ld = m["log_db"]

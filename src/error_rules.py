@@ -441,6 +441,12 @@ def observation_from_parts(*, phase: str, status: int | None, outcome: str, prov
                 codes.append(code)
     if error_code and str(error_code) not in codes:
         codes.insert(0, str(error_code))
+    if provider == "antigravity":
+        from .providers.antigravity_errors import parse_antigravity_error
+        marker = "antigravity_service_disabled"
+        codes = [c for c in codes if c.lower() != marker]
+        if parse_antigravity_error(obj, http_status=status)["classification"] == "service_disabled":
+            codes.insert(0, marker)
     decoded = json.dumps(obj, ensure_ascii=False)[:BODY_EXCERPT] if obj else excerpt
     return ErrorObservation(
         phase=phase, status=status, outcome=outcome or "", provider=(provider or "").lower(),
@@ -738,25 +744,36 @@ def client_response(rule: dict[str, Any], *, obs: ErrorObservation | None, model
     }
 
 
-def unavailable_response(exclusions: list[dict[str, Any]], model: str,
-                         *, now_ms: int | None = None) -> dict[str, Any] | None:
-    """When every candidate is out and some were paused by a rule, answer as that rule says."""
+@dataclass(frozen=True)
+class RulePause:
+    until: int
+    match: RuleMatch
+    model: str
+    observation: ErrorObservation | None = None
+
+
+def unavailable_response(exclusions: list[dict[str, Any]], model: str, *, now_ms: int | None = None,
+                         discovered_quota: RulePause | None = None) -> dict[str, Any] | None:
+    """Use the earliest reset, including a quota window discovered during this request."""
     now = int(now_ms if now_ms is not None else time.time() * 1000)
-    best: tuple[int, RuleMatch] | None = None
+    best = discovered_quota
     for item in exclusions or []:
         if item.get("reason") != "cooldown" or not item.get("rule"):
             continue
         until = item.get("until")
-        if not isinstance(until, int) or until <= now:
+        if not isinstance(until, int) or until <= now or (best and until >= best.until):
             continue
         found = find_rule(str(item["rule"]))
         if found is None or not found.rule["response"]["status"]:
             continue
-        if best is None or until < best[0]:
-            best = (until, found)
+        if discovered_quota and (found.category != "quota_exhausted" or found.rule["response"]["status"] != 429
+                                 or not found.rule["response"]["retryAfter"]):
+            continue
+        best = RulePause(until, found, model)
     if best is None:
         return None
-    return client_response(best[1].rule, obs=None, model=model, until_ms=best[0], now_ms=now)
+    response = client_response(best.match.rule, obs=best.observation, model=best.model, until_ms=best.until, now_ms=now)
+    return {**response, "category": best.match.category} if response else None
 
 
 def response_headers(response: dict[str, Any]) -> dict[str, str] | None:

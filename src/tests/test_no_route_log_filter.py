@@ -244,3 +244,111 @@ def test_uncertain_source_and_guard_fail_closed(route_env, monkeypatch):
     assert not scheduler.skip_no_route_log("test-model", result, model_never_supported=False)
     monkeypatch.setattr(scheduler.model_state, "is_source_enabled", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError()))
     assert not scheduler.skip_no_route_log("test-model", result, model_never_supported=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ingress', ['anthropic', 'chat', 'responses', 'responses_ws'])
+@pytest.mark.parametrize('scenario,status,code', [
+    ('quota', 429, 'quota_exhausted'), ('cooldown', 503, 'channel_cooldown'),
+    ('busy', 429, 'local_queue_timeout'), ('disabled', 503, 'upstream_unavailable'),
+])
+async def test_route_errors_are_distinct_and_private(route_env, monkeypatch, ingress, scenario, status, code):
+    cfg, _ = route_env
+    if scenario == 'busy':
+        monkeypatch.setattr(scheduler.concurrency, 'is_saturated', lambda key: True)
+        async def timeout(*args, **kwargs):
+            return None
+        monkeypatch.setattr(scheduler.concurrency, 'acquire_from_candidates', timeout)
+    elif scenario == 'disabled':
+        for ch in cfg['channels']:
+            ch['disabled_reason'] = 'PRIVATE DETAIL'
+        registry.rebuild_from_config()
+    else:
+        until = int(time.time() * 1000) + 120000
+        monkeypatch.setattr(scheduler.cooldown, 'is_blocked', lambda key, model: True)
+        monkeypatch.setattr(scheduler.cooldown, 'get_state', lambda key, model: {
+            'cooldown_until': until + (600000 if key == 'api:B' else 0),
+            'last_error_message': 'PRIVATE DETAIL',
+            'rule_id': 'preset.zhipu-usage-window' if scenario == 'quota' else None,
+        })
+    if ingress == 'responses_ws':
+        ws = ws_tests.FakeWebSocket({'type': 'response.create', 'model': 'test-model', 'input': 'hi'})
+        await responses_ws.handle_responses_ws(ws)
+        assert ws.close_calls[-1][0] == status + 4000
+        event = json.loads(ws.sent_texts[-1])
+        error = event['error']
+        if scenario in ('quota', 'cooldown'):
+            assert 110 < event['retry_after'] <= 120
+    else:
+        if ingress == 'anthropic':
+            response = await server.proxy_messages(_request({'model':'test-model','messages':[], 'max_tokens':10}))
+        else:
+            body = {'messages': []} if ingress == 'chat' else {'input':'hi'}
+            response = await handler.handle(_request({'model':'test-model', **body}), ingress_protocol=ingress)
+        assert response.status_code == status
+        error = json.loads(response.body)['error']
+        if scenario in ('quota', 'cooldown'):
+            assert 110 < int(response.headers['retry-after']) <= 120
+    assert error['code'] == code
+    assert 'PRIVATE DETAIL' not in str(error) and 'api:A' not in str(error)
+    row = log_db._get_conn().execute('SELECT http_status,error_message FROM request_log ORDER BY id DESC LIMIT 1').fetchone()
+    assert tuple(row) == (status, error['message'])
+
+
+def _reasoning_catalog(monkeypatch):
+    from src.model_registry import pipeline, runtime
+    from src.model_registry.offers import Offer
+
+    offers = [Offer("api:A", "openai", "test-model", "test-model", efforts=("low", "high"))]
+    monkeypatch.setattr(runtime, "_registry", pipeline.build(offers, catalog=pipeline.CatalogIndex([])))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ingress", ["anthropic", "chat", "responses", "responses_ws"])
+async def test_disallowed_off_returns_client_error_without_dispatch(route_env, monkeypatch, ingress):
+    _reasoning_catalog(monkeypatch)
+    body = {"model": "test-model"}
+    if ingress == "responses_ws":
+        ws = ws_tests.FakeWebSocket({**body, "type": "response.create", "input": "hi", "reasoning": {"effort": "none"}})
+        await responses_ws.handle_responses_ws(ws)
+        assert ws.close_calls[-1][0] == 4400
+        error = json.loads(ws.sent_texts[-1])["error"]
+    else:
+        if ingress == "anthropic":
+            response = await server.proxy_messages(_request({**body, "messages": [], "max_tokens": 10, "thinking": {"type": "disabled"}}))
+        else:
+            fields = {"messages": [], "reasoning_effort": "none"} if ingress == "chat" else {"input": "hi", "reasoning": {"effort": "none"}}
+            response = await handler.handle(_request({**body, **fields}), ingress_protocol=ingress)
+        assert response.status_code == 400 and response.headers["x-should-retry"] == "false"
+        error = json.loads(response.body)["error"]
+    assert "none" in error["message"] and "low, high" in error["message"]
+    row = log_db._get_conn().execute("SELECT http_status, retry_count, final_channel_key FROM request_log ORDER BY id DESC LIMIT 1").fetchone()
+    assert tuple(row) == (400, 0, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queue", [False, True])
+async def test_ws_sends_selected_effort_and_logs_second_turn_queue_failure(route_env, monkeypatch, queue):
+    _reasoning_catalog(monkeypatch)
+    create = {"type": "response.create", "model": "test-model", "stream": True, "reasoning": {"effort": "xhigh", "summary": "auto"}}
+    ws = ws_tests.SequentialFakeWebSocket({**create, "input": "first"}, {**create, "input": "second"})
+    upstream = ws_tests.FakeUpstreamWebSocket([{"type": "response.completed", "response": {
+        "id": "resp_one", "output": [], "usage": {"input_tokens": 3, "output_tokens": 1}}}])
+    async def connect(*args, **kwargs):
+        return upstream
+
+    acquire = scheduler.concurrency.acquire_from_candidates
+    async def wait(candidates, seconds):
+        if upstream.sent:
+            return None
+        return await acquire(candidates, seconds)
+
+    monkeypatch.setattr(responses_ws, "_connect_upstream_ws", connect)
+    monkeypatch.setattr(scheduler.concurrency, "is_saturated", lambda key: queue)
+    monkeypatch.setattr(scheduler.concurrency, "acquire_from_candidates", wait)
+    await asyncio.wait_for(responses_ws.handle_responses_ws(ws), timeout=4)
+    assert len(upstream.sent) == 1
+    assert json.loads(upstream.sent[0])["reasoning"] == {"effort": "high", "summary": "auto"}
+    assert json.loads(ws.sent_texts[-1])["error"]["code"] == "local_queue_timeout"
+    rows = log_db._get_conn().execute("SELECT status, http_status FROM request_log ORDER BY id DESC LIMIT 2").fetchall()
+    assert [tuple(r) for r in rows] == [("error", 429), ("success", 101)]

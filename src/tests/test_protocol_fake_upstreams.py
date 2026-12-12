@@ -5332,3 +5332,29 @@ async def test_http_responses_client_to_ws_fake_upstream(monkeypatch, m):
         "cache_read_tokens": 3,
         "output_tokens": 5,
     }
+
+
+@pytest.mark.asyncio
+async def test_exact_effort_preferred_and_fallback_sent_compatible_level(m, monkeypatch):
+    from src.model_registry import pipeline, runtime
+    from src.model_registry.offers import Offer
+
+    _setup(m)
+    _install_keys(m, _default_key())
+    router = MockRouter()
+    channels = [_make_openai_channel(name, f"https://{name}.example", protocol="openai-chat",
+                                     alias="m-1", real="m-1") for name in ("compatible", "exact")]
+    _install_channels(m, channels)
+    offers = [Offer(ch.key, "openai", "m-1", "m-1", efforts=("low", level))
+              for ch, level in zip(channels, ("high", "xhigh"))]
+    monkeypatch.setattr(runtime, "_registry", pipeline.build(offers, catalog=pipeline.CatalogIndex([])))
+    router.register("https://exact.example", lambda req: httpx.Response(429, json={"error": {"message": "rate limit"}}))
+    router.register("https://compatible.example", lambda req: _chat_response("ok"))
+    response, client = await _call_openai_handler(m, router, "chat", {
+        "model": "m-1", "stream": False, "reasoning_effort": "xhigh", "messages": [{"role": "user", "content": "hi"}],
+    })
+    await client.aclose()
+    assert response.status_code == 200
+    assert [(r.url.host, _json_request(r)["reasoning_effort"]) for r in router.requests] == [
+        ("exact.example", "xhigh"), ("compatible.example", "high"),
+    ]

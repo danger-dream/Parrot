@@ -22,6 +22,7 @@ import {
   speedBadge,
   tok,
   tps,
+  usageNote,
   wsTag,
   type LogRow,
 } from './logView'
@@ -50,7 +51,8 @@ const speed = computed(() => rowTps(r.value))
 const ing = computed(() => ingressTag(r.value))
 const ws = computed(() => wsTag(r.value))
 const fast = computed(() => speedBadge(r.value))
-const showTokens = computed(() => prompt.value > 0 || r.value.outputTokens > 0)
+const note = computed(() => usageNote(r.value))
+const showTokens = computed(() => r.value.status === 'success' || prompt.value > 0 || r.value.outputTokens > 0)
 const showCost = computed(() => !pending.value && hasBilling(r.value))
 const firstToken = computed(() => (r.value.isStream === false ? null : r.value.firstTokenMilliseconds ?? null))
 const total = computed(() => (pending.value ? null : r.value.durationMilliseconds ?? null))
@@ -141,7 +143,8 @@ const costKind = computed(() => {
     </span>
 
     <span class="c-tok">
-      <template v-if="showTokens">
+      <span v-if="note" class="main faint">{{ note }}</span>
+      <template v-else-if="showTokens">
         <span class="main num"><em class="up">↑</em>{{ tok(prompt) }} <em class="down">↓</em>{{ tok(row.outputTokens) }}</span>
         <span class="sub num cache" :class="{ hit: row.cacheReadTokens > 0 }"><DatabaseZap />{{ row.cacheReadTokens > 0 ? `${tok(row.cacheReadTokens)} · ${pct(ratio)}` : '无缓存' }}</span>
         <span class="tip" role="tooltip">

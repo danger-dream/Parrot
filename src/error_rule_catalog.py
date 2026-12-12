@@ -157,6 +157,13 @@ def _zhipu_block(pid, name, codes, words, reason):
 
 
 PRESET_SOURCES: tuple[dict[str, Any], ...] = (
+    _preset("antigravity-service-disabled", "Antigravity", "账号服务被停用",
+            "上游明确返回服务停用时，暂停账号 5 分钟并通知。连续两次确认后暂停 30 分钟，普通权限错误不受影响。",
+            group("all", cond("provider", "in", values=["antigravity"]),
+                  cond("code", "in", values=["antigravity_service_disabled"])),
+            "account_blocked", steps=[pause(scope="account", seconds=300), notify(1)],
+            thresholds=[{"count": 2, "mode": "consecutive", "scope": "account",
+                         "steps": [pause(scope="account", seconds=1800)]}]),
     _preset("zhipu-usage-window", "智谱", "5 小时 / 周期用量用尽",
             "智谱 1308、1316–1321：当前用量窗口已用完，错误里写明了重置时间。暂停这个模型到重置时间。",
             _zhipu(cond("status", "in", values=["429"]), cond("code", "in", values=["1308", "1316-1321"])),

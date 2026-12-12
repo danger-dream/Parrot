@@ -166,6 +166,6 @@ def test_exact_names_win_over_shortcut_reading():
     assert resolver.resolve(reg, "Qwen3.8-Max").model == "qwen3.8-max"
 
 
-def test_thinking_off_from_the_body_still_reaches_sources_that_always_think():
+def test_thinking_off_from_the_body_skips_fixed_thinking_ids():
     reg = build(*ARGON)
-    assert ("oauth:antigravity:a", "gemini-4-argon-high", "high", None) in picks(reg, "gemini-4-argon", thinking="off")
+    assert picks(reg, "gemini-4-argon", thinking="off") == picks(reg, "gemini-4-argon-disabled")

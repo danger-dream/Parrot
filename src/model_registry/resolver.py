@@ -25,6 +25,7 @@ class Choice:
     effort: str | None
     thinking: str | None
     explicit: bool = False   # the level came from the name or the body, not a default
+    adapted: bool = False
 
 
 def resolve(registry: Registry, name: str) -> Resolution | None:
@@ -49,7 +50,9 @@ def _fixed_thinking(offer: Offer) -> str | None:
     """Whether this upstream id always or never thinks; an id fixed to an effort level thinks."""
     if "thinking" in offer.traits:
         return offer.traits["thinking"]
-    if offer.traits.get("effort", "none") != "none" or offer.thinking == "always":
+    if offer.traits.get("effort") == "none":
+        return "off"
+    if "effort" in offer.traits or offer.thinking == "always":
         return "on"
     return None
 
@@ -72,37 +75,45 @@ def choose(registry: Registry, resolution: Resolution, usable: Callable[[Offer],
             by_source.setdefault(offer.source, []).append(offer)
     result = []
     for offers in by_source.values():
-        choice = _choose_in_source(offers, wanted, bool(explicit), think, named=bool(resolution.traits.get("thinking")))
+        choice = choose_in_source(offers, wanted, bool(explicit), "off" if explicit == "none" else think)
         if choice is not None:
             result.append(choice)
     return result
 
 
-def _choose_in_source(offers: list[Offer], wanted: str, explicit: bool, think: str | None,
-                      named: bool = False) -> Choice | None:
+def _can_stop(offer: Offer) -> bool:
+    fixed = _fixed_thinking(offer)
+    if fixed:
+        return fixed == "off"
+    # Codex lists off as an effort; other providers may expose a separate switch.
+    return (offer.thinking == "toggle" or offer.provider != "openai"
+            or not offer.efforts or "none" in offer.efforts)
+
+
+def choose_in_source(offers: list[Offer], wanted: str, explicit: bool, think: str | None) -> Choice | None:
     if think == "off":
-        can_stop = [offer for offer in offers if _fixed_thinking(offer) != "on"]
-        # A name such as -disabled asks for an id that stops thinking. A body parameter is
-        # served by any source, as before the registry; one that always thinks just keeps thinking.
-        offers, think = (can_stop, think) if can_stop or named else (offers, None)
-    else:
-        offers = [offer for offer in offers if _fixed_thinking(offer) != "off"]
+        available = [offer for offer in offers if _can_stop(offer)]
+        if not available:
+            return None
+        offer = next((o for o in available if _fixed_thinking(o) == "off"), available[0])
+        return Choice(offer, None, "off", explicit)
+    offers = [offer for offer in offers if _fixed_thinking(offer) != "off"]
     fixed = [offer for offer in offers if "effort" in offer.traits]
     free = [offer for offer in offers if "effort" not in offer.traits]
     exact = next((offer for offer in fixed if offer.traits["effort"] == wanted), None)
-    if exact is not None and think != "off":
+    if exact is not None:
         return Choice(exact, wanted, think, explicit)
     if free:
-        offer = free[0]
-        if think == "off":
-            level = None
-        elif explicit and wanted not in EFFORTS:
-            level = wanted
-        elif offer.efforts:
-            level = nearest_effort(wanted, offer.efforts)
-        else:
-            level = wanted if explicit else None
-        return Choice(offer, level, think, explicit)
+        offer = next((o for o in free if explicit and wanted in o.efforts), free[0])
+        alias = wanted not in EFFORTS or (wanted == "ultra" and offer.provider == "openai")
+        if not offer.efforts or (explicit and alias):
+            return Choice(offer, wanted if explicit else None, think, explicit)
+        # A positive intensity must never be rounded to off, or vice versa.
+        levels = [v for v in offer.efforts if v != "none"] if wanted != "none" else offer.efforts
+        level = nearest_effort(wanted, levels)
+        if explicit and not level:
+            return None
+        return Choice(offer, level, think, explicit, adapted=explicit and level != wanted)
     if fixed and not explicit:
         level = nearest_effort(wanted, [offer.traits["effort"] for offer in fixed])
         return next(Choice(offer, level, think) for offer in fixed if offer.traits["effort"] == level)

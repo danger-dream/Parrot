@@ -103,7 +103,7 @@ from .protocols.runtime import (
     sse_error_for_ingress,
     upstream_ws_http_status_from_attempt,
 )
-from .scheduler import ScheduleResult
+from .scheduler import ScheduleResult, queue_failure
 from .transports import (
     aggregate_stream_as_non_stream_response,
     close_proxy_client,
@@ -1385,6 +1385,30 @@ def _antigravity_error_evidence(result: AttemptResult):
     return raw, present_error(signal, local_code=local_code)
 
 
+def _service_disabled_observation(ch, model, result, raw, signal):
+    return error_rules.observation_from_parts(
+        phase="stream" if signal["diagnostic"].get("http_status") == 200 else "http",
+        status=403, outcome=result.outcome, provider="antigravity", channel_type=ch.type,
+        channel_key=ch.key, model=model, body=json.dumps(raw) if isinstance(raw, dict) else str(raw),
+    )
+
+
+def apply_antigravity_service_pause(ch, model, result) -> bool:
+    """WS and already committed streams cannot run the HTTP replay loop."""
+    if getattr(ch, "provider", "") != "antigravity" or result.http_status not in (200, 403):
+        return False
+    raw, signal = _antigravity_error_evidence(result)
+    if signal["classification"] != "service_disabled":
+        return False
+    obs = _service_disabled_observation(ch, model, result, raw, signal)
+    found = error_rules.match(obs)
+    if found and found.id == "preset.antigravity-service-disabled":
+        message = safe_error_message(signal)
+        error_rule_effects.record_hit(ch, model, found, obs, message=message)
+        error_rule_effects.run_steps(ch, model, found, obs, found.steps, message=message)
+    return True
+
+
 def _freeze_antigravity_validation(channel, signal: dict) -> bool:
     if signal["classification"] not in {"validation_required", "account_restricted"}:
         return False
@@ -1718,6 +1742,8 @@ async def _apply_error_rule(
         position[0] += len(run)
     until = position[2] or None
     response = error_rules.client_response(found.rule, obs=obs, model=resolved_model, until_ms=until)
+    if response and found.category == "quota_exhausted" and response["status"] == 429:
+        response["code"] = found.category
     paused = f" until {error_rules.format_reset_at(until)}" if until else ""
     print(f"[error_rules] {found.layer} rule 「{found.rule['name']}」 handled {ch.key}/{resolved_model}: "
           f"{found.category}{paused} → {found.final}")
@@ -1768,7 +1794,7 @@ async def _finish_with_rule_response(
         ingress_protocol, status,
         protocol_errors.legacy_anthropic_error_type_for_http_status(status),
         message[:2000],
-        code=getattr(result, "error_code", None),
+        code=(response or {}).get("code") or getattr(result, "error_code", None),
         headers=headers,
     )
 
@@ -2742,6 +2768,7 @@ async def run_failover(
     passthrough_ran: set[tuple[str, str]] = set()
     # Client-facing answer of the rule that handled the latest failed attempt.
     last_rule_response: dict | None = None
+    earliest_quota: error_rules.RulePause | None = None
     refreshed_once: set[str] = set()
     zhipu_pat_retried = False
     codex_ws_recovered: set[str] = set()
@@ -2793,23 +2820,20 @@ async def run_failover(
                     ))
             cc_cfg = cfg.get("concurrency") or {}
             queue_wait_s = float(cc_cfg.get("queueWaitSeconds", 30))
-            if queue_wait_s <= 0:
-                break
             # Queue time remains outside each upstream round's total budget.
-            reserved = await concurrency.acquire_from_candidates(candidate_keys, queue_wait_s)
+            reserved = (await concurrency.acquire_from_candidates(candidate_keys, queue_wait_s)
+                        if queue_wait_s > 0 else None)
             if reserved is None:
-                queue_err_msg = (
-                    f"All candidate channels saturated; queue wait {queue_wait_s:.0f}s timed out."
-                )
+                failure = queue_failure(queue_wait_s)
                 await asyncio.to_thread(
-                    log_db.finish_error, request_id, queue_err_msg, retry_count,
+                    log_db.finish_error, request_id, failure.message, retry_count,
                     final_channel_key=None, final_channel_type=None, final_model=None,
                     connect_ms=None, first_token_ms=None, total_ms=None,
                     request_elapsed_ms=_elapsed_ms(start_monotonic),
                     http_status=429, affinity_hit=affinity_hit, upstream_protocol=None,
                 )
                 return _json_error_for_ingress(
-                    ingress_protocol, 429, "rate_limit_error", queue_err_msg,
+                    ingress_protocol, 429, "rate_limit_error", failure.message, code=failure.code,
                 )
             _reserved_key, candidate = reserved
             reserved_alternates = [pair for pair in waiting
@@ -2948,7 +2972,7 @@ async def run_failover(
                 if not result.stream_started and ag_signal["diagnostic"].get("http_status") == 200:
                     semantic_status = {
                         "request_rejected": 400, "validation_required": 403,
-                        "account_restricted": 403, "content_rejected": 429,
+                        "account_restricted": 403, "service_disabled": 403, "content_rejected": 429,
                         "quota_exhausted": 429, "account_quota_exhausted": 429,
                         "rate_limit": 429,
                     }.get(ag_signal["classification"])
@@ -2975,7 +2999,10 @@ async def run_failover(
             quota_exhaustion = bounded_account_quota_error(result, ch)
             if ag_signal is not None and not ag_signal["account_quota_exhausted"]:
                 quota_exhaustion = None
-            rule_obs = error_rules.observe(ch, resolved_model, result)
+            if ag_signal and ag_signal["classification"] == "service_disabled":
+                rule_obs = _service_disabled_observation(ch, resolved_model, result, ag_raw, ag_signal)
+            else:
+                rule_obs = error_rules.observe(ch, resolved_model, result)
             rule_chain = [] if ag_validation else error_rules.match_chain(rule_obs)
             rule_match = error_rules.decisive(rule_chain)
             if not result.success and not result.stream_started:
@@ -3269,7 +3296,7 @@ async def run_failover(
         recovery_closed = (
             zhipu_body_started
             or result.outcome in ("guard_error", "request_invalid")
-            or (ag_signal is not None and ag_signal["classification"] in {"validation_required", "account_restricted"})
+            or (ag_signal is not None and ag_signal["classification"] in {"validation_required", "account_restricted", "service_disabled"})
         )
 
         # Only a raw request-setup model 401 may reject a PAT. A mapped 2xx
@@ -3410,6 +3437,10 @@ async def run_failover(
                 )
             if step.kind == "next":
                 last_rule_response = step.response
+                if step.response and step.response.get("code") == "quota_exhausted" and step.response.get("retryAfter"):
+                    until = rule_progress[(rule_match.id, ch.key)][2]
+                    if earliest_quota is None or until < earliest_quota.until:
+                        earliest_quota = error_rules.RulePause(until, rule_match, resolved_model, rule_obs)
                 if zhipu_body_started:
                     break
                 retry_count += 1
@@ -3637,6 +3668,14 @@ async def run_failover(
         err_type = protocol_errors.legacy_anthropic_error_type_for_http_status(status)
     failure_details = _structured_failure_details(structured_attempts)
     msg = str(failure_details["summary"])
+    code = failure_details["root_cause"].get("code")
+    if last_rule_response and last_rule_response.get("code") == "quota_exhausted":
+        code = "quota_exhausted"
+        if earliest_quota and last_rule_response.get("retryAfter"):
+            last_rule_response = error_rules.unavailable_response(
+                schedule_result.exclusions, body.get("model") or earliest_quota.model,
+                discovered_quota=earliest_quota,
+            )
     if last_rule_response is not None:
         # The rule that handled the final failure owns the client-facing answer.
         status = int(last_rule_response["status"])
@@ -3688,7 +3727,7 @@ async def run_failover(
         status,
         err_type,
         msg,
-        code=failure_details["root_cause"].get("code"),
+        code=code,
         details=failure_details,
         headers=terminal_headers or None,
     )
@@ -6857,6 +6896,8 @@ async def _consume_stream(
         if getattr(ch, "provider", "") == "antigravity":
             _, signal = _antigravity_error_evidence(quota_result)
             ag_frozen = _freeze_antigravity_validation(ch, signal)
+            if signal["classification"] == "service_disabled":
+                ag_frozen = apply_antigravity_service_pause(ch, resolved_model, quota_result)
         if quota_result.outcome == "account_restricted":
             outcome, message, failure_policy = quota_result.outcome, quota_result.error_detail, "runtime"
             terminal_code = quota_result.error_code

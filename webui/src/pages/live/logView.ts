@@ -62,6 +62,13 @@ export function promptTokens(r: LogRow): number {
   return r.promptTokens || (r.inputTokens || 0) + (r.cacheCreationTokens || 0) + (r.cacheReadTokens || 0)
 }
 
+export function usageNote(r: LogRow): string {
+  if (r.status !== 'success') return ''
+  if (r.usageObserved === false) return '未上报'
+  if (r.usageObserved == null && !promptTokens(r) && !r.outputTokens) return '未记录'
+  return ''
+}
+
 export function cacheRatio(r: LogRow): number | null {
   if (r.cacheReadRatio != null) return r.cacheReadRatio
   const p = promptTokens(r)

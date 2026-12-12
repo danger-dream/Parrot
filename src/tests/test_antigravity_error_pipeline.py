@@ -364,3 +364,33 @@ def test_unknown_guard_error_code_falls_back_safely_without_leaking_secret():
     assert 'thinking-tier compatibility' in error['message']
     assert SECRET not in error['message']
 
+
+
+def test_service_disabled_needs_trusted_structured_evidence():
+    raw = payload(reason='TOS_VIOLATION')
+    assert parse_antigravity_error(raw, http_status=403)['classification'] == 'service_disabled'
+    raw['error']['details'][0]['domain'] = 'unrelated.example'
+    raw['error']['message'] = 'This service has been disabled in this account: TOS_VIOLATION'
+    assert parse_antigravity_error(raw, http_status=403)['classification'] == 'account_rejected'
+    raw['error']['details'] = []
+    assert parse_antigravity_error(raw, http_status=403)['classification'] == 'account_rejected'
+
+
+@pytest.mark.asyncio
+async def test_service_disabled_pauses_account_and_skips_refresh(monkeypatch):
+    from src import cooldown, notifications, error_rule_effects
+    pauses, notices = [], []
+    monkeypatch.setattr(error_rule_effects, '_counters', {})
+    monkeypatch.setattr(error_rule_effects, '_notified', {})
+    monkeypatch.setattr(cooldown, 'record_account_pause', lambda key, msg, **kw: pauses.append((key, kw['cooldown_until'])))
+    monkeypatch.setattr(notifications, 'channel_event', lambda *args, **kw: notices.append(args))
+    start = time.time() * 1000
+    raw = payload(reason='TOS_VIOLATION')
+    for result in (await read_http_error_response(Context(), httpx.Response(403, json=raw), connect_ms=0),
+                   await decoded_result(raw, True)):
+        calls, response = await run(monkeypatch, result)
+        assert calls == ['ag:first', 'ag:second'] and response.status_code == 200
+    assert all(key == 'ag:first' for key, until in pauses)
+    assert 299000 < pauses[0][1] - start < 310000
+    assert 1799000 < max(until for key, until in pauses) - start < 1810000
+    assert len(notices) == 1 and SECRET not in str(notices)

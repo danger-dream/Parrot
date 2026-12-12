@@ -829,10 +829,7 @@ def _render_detail(detail: dict) -> str:
 
     if status == "success":
         lines.extend(["", "<b>Tokens</b>"])
-        token_line = f"↑ {ui.fmt_tokens(ui.prompt_total_from_row(log))} | ↓ {ui.fmt_tokens(log.get('output_tokens'))}"
-        if (log.get("cache_read_tokens") or 0) > 0:
-            token_line += f" | {ui.fmt_cache_phrase_from_row(log)}"
-        lines.append(token_line)
+        lines.append(ui.fmt_log_tokens(log, " | "))
         lines.extend(["", "<b>计费</b>"])
         lines.extend(_billing_detail_lines(cost_metrics, billing_attempts))
     elif status in ("error", "cancelled") and (

@@ -255,7 +255,7 @@ class _WsTurnCapacity:
 
     async def acquire_channel(
         self, channel: Channel, model: str, *, queue_wait_seconds: float, generates: bool,
-    ) -> bool:
+    ) -> scheduler.RouteFailure | None:
         if self.channel_held:
             raise RuntimeError("websocket turn already owns a channel slot")
         channel_key = channel_state.effect_key(channel)
@@ -264,13 +264,13 @@ class _WsTurnCapacity:
             max(0.0, float(queue_wait_seconds)),
         )
         if selected is None:
-            return False
+            return scheduler.queue_failure(queue_wait_seconds)
         self.channel_key = selected[0]
         self.channel_held = True
         if not self.claim_quota(channel, model, generates=generates):
             self.release_channel()
-            return False
-        return True
+            return scheduler.RouteFailure(503, "upstream_unavailable", "The active upstream channel is no longer available.")
+        return None
 
     async def cleanup_after_attempt(
         self,
@@ -1112,35 +1112,18 @@ async def _handle_responses_ws_lane(websocket: WebSocket) -> None:
         await asyncio.to_thread(log_db.update_pending, request_id, affinity_hit=1)
 
     if not result:
-        msg = f"No available upstream channels for model: {model} (ingress=responses_ws)"
-        exclusion_summary = result.exclusion_summary()
-        print(
-            f"[scheduler] no channels ingress=responses_ws model={model}: "
-            f"{exclusion_summary}"
-        )
-        from .. import error_rules
-        ruled = error_rules.unavailable_response(result.exclusions, model)
-        if ruled is not None:
-            if not skip_log:
-                await asyncio.to_thread(
-                    log_db.finish_error, request_id, ruled["message"], 0,
-                    http_status=ruled["status"], affinity_hit=(1 if result.affinity_hit else 0),
-                    total_ms=None,
-                    request_elapsed_ms=int((time.monotonic() - start_monotonic) * 1000),
-                )
-            await websocket.close(code=4000 + int(ruled["status"]), reason=_trim_reason(ruled["message"]))
-            return
+        failure = scheduler.route_failure(result, model, unknown=model_never_supported)
         if not skip_log:
             await asyncio.to_thread(
-                log_db.finish_error, request_id, msg, 0,
-                http_status=503, affinity_hit=(1 if result.affinity_hit else 0),
-                total_ms=None,
-                request_elapsed_ms=int((time.monotonic() - start_monotonic) * 1000),
+                log_db.finish_error, request_id, failure.message, 0,
+                http_status=failure.status, affinity_hit=(1 if result.affinity_hit else 0),
+                total_ms=None, request_elapsed_ms=int((time.monotonic() - start_monotonic) * 1000),
             )
-        ek = notifier.escape_html
-        notifications.routing_unavailable(ingress="responses_ws", model=model, exclusions=result.exclusions, api_key_name=key_name, request_id="" if skip_log else request_id)
-        code = 4404 if model_never_supported else 4503
-        await websocket.close(code=code, reason=_trim_reason(msg))
+        if failure.notify:
+            print(f"[scheduler] no channels ingress=responses_ws model={model}: {result.exclusion_summary()}")
+            notifications.routing_unavailable(ingress="responses_ws", model=model, exclusions=result.exclusions,
+                                               api_key_name=key_name, request_id="" if skip_log else request_id)
+        await _send_route_failure(websocket, failure)
         return
 
     try:
@@ -1313,6 +1296,17 @@ async def _run_ws_failover(
     skip_request_log: bool = False,
 ) -> bool:
     from .. import search_tool_policy
+
+    def for_candidate(channel, model):
+        choice = (getattr(schedule_result, "call_choices", None) or {}).get((channel.key, model))
+        candidate = model_registry_runtime.apply(body, choice, "responses")
+        if candidate is body:
+            return first_obj, body
+        # Native WS sends the create frame; the HTTP fallback sends the body.
+        frame = dict(first_obj)
+        _sync_translated_body_to_ws_create(frame, candidate)
+        return frame, candidate
+
     search_declared = any(search_tool_policy.kind(tool) for tool, _ in search_tool_policy.declarations(body))
     pairs = schedule_result.candidates or schedule_result.saturated
     native_ws = bool(pairs and _responses_ws_upstream_transport(pairs[0][0]) == "ws")
@@ -1396,12 +1390,12 @@ async def _run_ws_failover(
                 ))
 
             body["_codex_turn_serialization_required"] = True
-            attempt_body = body
+            attempt_frame, attempt_body = for_candidate(ch, resolved_model)
             if isinstance(ch, GeminiApiChannel) and ch.key in gemini_auth_override:
-                attempt_body = {**body, "_parrot_gemini_auth_mode": gemini_auth_override[ch.key]}
+                attempt_body = {**attempt_body, "_parrot_gemini_auth_mode": gemini_auth_override[ch.key]}
             attempt_handed_off = True
             result = await _try_ws_channel(
-                websocket, first_obj=first_obj,
+                websocket, first_obj=attempt_frame,
                 ch=ch, resolved_model=resolved_model, body=attempt_body,
                 allowed_models=allowed_models,
                 deadline_ts=deadline_ts, start_time=start_time,
@@ -1519,6 +1513,13 @@ async def _run_ws_failover(
                     affinity_hit, start_time, start_monotonic,
                 )
             return accepted
+
+        from ..failover import apply_antigravity_service_pause
+        if apply_antigravity_service_pause(ch, resolved_model, result):
+            failed_candidate_statuses.append(403)
+            retry_count += 1
+            idx += 1
+            continue
 
         if (
             not result.quota_trial_failed
@@ -1657,10 +1658,11 @@ async def _run_ws_failover(
 
                     await await_ws_owned(_record_queued_attempt())
                     body["_codex_turn_serialization_required"] = True
+                    attempt_frame, attempt_body = for_candidate(ch, resolved_model)
                     attempt_handed_off2 = True
                     result = await _try_ws_channel(
-                        websocket, first_obj=first_obj,
-                        ch=ch, resolved_model=resolved_model, body=body,
+                        websocket, first_obj=attempt_frame,
+                        ch=ch, resolved_model=resolved_model, body=attempt_body,
                         allowed_models=allowed_models,
                         deadline_ts=deadline_ts, start_time=start_time,
                         request_id=request_id, retry_count_so_far=retry_count,
@@ -1773,16 +1775,18 @@ async def _run_ws_failover(
                 if not result.openai_oauth_html_403:
                     _apply_ws_error_health(result, ch, resolved_model)
                 retry_count += 1
-            else:
-                msg = f"All candidate channels saturated; queue wait {queue_wait_s:.0f}s timed out."
+        else:
+            acquired = None
+        if acquired is None:
+            failure = scheduler.queue_failure(queue_wait_s)
+            if not skip_request_log:
                 await asyncio.to_thread(
-                    log_db.finish_error, request_id, msg, retry_count,
-                    http_status=429, affinity_hit=affinity_hit,
-                    total_ms=None,
+                    log_db.finish_error, request_id, failure.message, retry_count,
+                    http_status=failure.status, affinity_hit=affinity_hit, total_ms=None,
                     request_elapsed_ms=int((time.monotonic() - start_monotonic) * 1000),
                 )
-                await _close_downstream(websocket, 4429, msg)
-                return accepted
+            await _send_route_failure(websocket, failure)
+            return accepted
 
     err = (last_result.error_detail if last_result else "no candidates") or "unknown"
     only_local_rejections = local_candidate_error is not None and not failed_candidate_statuses
@@ -2246,12 +2250,18 @@ async def _try_ws_channel(
                         return session_result or relay_result
                     requested_model = str(body.get("model") or "")
                     registry_choice = None
-                    if model_registry_runtime.current() is not None:
+                    unified = model_registry_runtime.current() is not None
+                    if unified:
                         registry_choice = model_registry_runtime.route_on(
                             ch, requested_model, body, "responses", api_key_name)
                         next_resolved_model = registry_choice.offer.wire if registry_choice else None
                     else:
                         next_resolved_model = ch.supports_model(requested_model)
+                        if next_resolved_model:
+                            registry_choice, rejection = model_registry_runtime.legacy_choice(ch, next_resolved_model, body, "responses")
+                            if rejection:
+                                await _send_request_invalid_error_frame(websocket, rejection, param="reasoning.effort")
+                                continue
                     try:
                         route_names = {
                             name for name, _ in _resolve_ws_route_chain(
@@ -2263,7 +2273,7 @@ async def _try_ws_channel(
                     if (
                         next_resolved_model is not None
                         and bool(getattr(ch, "enabled", True))
-                        and (registry_choice is not None
+                        and (unified
                              or all(model_state.is_global_enabled(model, source_key=ch.key)
                                     and model_state.is_source_enabled(ch.key, model)
                                     for model in model_mapping.request_model_names(body, next_resolved_model)))
@@ -2312,17 +2322,15 @@ async def _try_ws_channel(
                 )
                 _sync_translated_body_to_ws_create(first_obj, body)
 
-                channel_acquired = await turn_capacity.acquire_channel(
+                failure = await turn_capacity.acquire_channel(
                     ch, resolved_model, queue_wait_seconds=queue_wait_s,
                     generates=first_obj.get("generate") is not False and body.get("generate") is not False,
                 )
-                if not channel_acquired:
+                if failure:
                     await turn_capacity.release_api_key()
-                    msg = (
-                        "Active upstream channel saturated; "
-                        f"queue wait {queue_wait_s:.0f}s timed out."
-                    )
-                    await _close_downstream(websocket, 4429, msg)
+                    await _reject_active_turn(websocket, failure, f"{session_request_id}:ws:{turn_number + 1}",
+                                              client_ip, api_key_name, log_body, fp_query,
+                                              next_turn_start_time, next_turn_start_monotonic)
                     return session_result or relay_result
 
                 turn_number += 1
@@ -2752,6 +2760,12 @@ async def _run_codex_sse_fallback_session(
                     next_body = model_registry_runtime.apply(next_body, registry_choice, "responses")
             else:
                 next_model = ch.supports_model(requested_model)
+                if next_model:
+                    legacy, rejection = model_registry_runtime.legacy_choice(ch, next_model, next_body, "responses")
+                    if rejection:
+                        await _send_request_invalid_error_frame(websocket, rejection, param="reasoning.effort")
+                        continue
+                    next_body = model_registry_runtime.apply(next_body, legacy, "responses")
             if (next_model is None or not ch.enabled
                     or (registry_choice is None
                         and not all(model_state.is_global_enabled(model, source_key=ch.key)
@@ -2784,11 +2798,12 @@ async def _run_codex_sse_fallback_session(
         except apikey_limiter.ApiKeyLimitError as exc:
             await _close_downstream(websocket, 4429, _trim_reason(exc.message))
             return first_result
-        acquired = await turn_capacity.acquire_channel(ch, resolved_model, generates=True,
+        failure = await turn_capacity.acquire_channel(ch, resolved_model, generates=True,
             queue_wait_seconds=float((cfg.get("concurrency") or {}).get("queueWaitSeconds", 30)))
-        if not acquired:
+        if failure:
             await turn_capacity.release_api_key()
-            await _close_downstream(websocket, 4429, "Active upstream channel saturated")
+            await _reject_active_turn(websocket, failure, request_id, client_ip, api_key_name,
+                                      body, fp_query, start_time, start_monotonic)
             return first_result
         body = await translation.translate_body(body, ingress_protocol="responses", route=(ch, resolved_model))
         msg_count, tool_count = _count_msg_tool(body, "responses")
@@ -4449,6 +4464,17 @@ async def _run_search_ws_session(
     from .. import failover as runtime, search_tool_policy
     lease = api_key_lease
     while True:
+        if not schedule_result and not skip_request_log:
+            failure = scheduler.route_failure(schedule_result, str(body.get("model") or ""))
+            try:
+                await asyncio.to_thread(log_db.finish_error, request_id, failure.message, 0,
+                                        http_status=failure.status, total_ms=None,
+                                        request_elapsed_ms=int((time.monotonic() - start_monotonic) * 1000))
+                await _send_route_failure(websocket, failure)
+            finally:
+                if lease is not None:
+                    await lease.release()
+            return True
         if lease is None:
             try:
                 lease = await apikey_limiter.acquire(api_key_name, None)
@@ -4776,7 +4802,9 @@ def _capture_codex_response_event(
 
 
 def _apply_ws_error_health(result, ch, resolved_model) -> None:
-    from ..failover import _apply_codex_error_policy
+    from ..failover import _apply_codex_error_policy, apply_antigravity_service_pause
+    if apply_antigravity_service_pause(ch, resolved_model, result):
+        return
     capture_error_advice(result, codex=isinstance(ch, OpenAIOAuthChannel))
     if getattr(result, "quota_trial_failed", False) or _apply_codex_error_policy(ch, resolved_model, result):
         return
@@ -4961,8 +4989,37 @@ async def _send_context_length_error_frame(websocket: WebSocket, message: str) -
     )
 
 
+async def _reject_active_turn(websocket, failure, request_id, client_ip, api_key_name,
+                              body, fp_query, start_time, start_monotonic):
+    headers = _sanitize_headers(dict(websocket.headers))
+    msg_count, tool_count = _count_msg_tool(body, "responses")
+
+    def record():
+        log_db.insert_pending(
+            request_id, client_ip, api_key_name, body.get("model"), True, msg_count, tool_count, headers,
+            {k: v for k, v in body.items() if not k.startswith("_")}, fingerprint=fp_query,
+            ingress_protocol="responses_ws", created_at=start_time,
+            reasoning_effort=log_db.extract_reasoning_effort(body, "responses_ws"),
+            fast_mode=log_db.extract_fast_mode(body, "responses_ws", headers),
+        )
+        log_db.finish_error(request_id, failure.message, 0, http_status=failure.status, total_ms=None,
+                            request_elapsed_ms=int((time.monotonic() - start_monotonic) * 1000))
+
+    await await_ws_owned(asyncio.to_thread(record))
+    await _send_route_failure(websocket, failure)
+
+
+async def _send_route_failure(websocket, failure: scheduler.RouteFailure) -> None:
+    if failure.status == 400:
+        await _send_request_invalid_error_frame(websocket, failure.message, code=failure.code)
+    else:
+        await _send_terminal_error_frame(websocket, failure.message, failure.status,
+                                         code=failure.code, retry_after=failure.retry_after)
+    await _close_downstream(websocket, 4000 + failure.status, failure.message)
+
+
 async def _send_terminal_error_frame(
-    websocket: WebSocket, message: str, http_status: int,
+    websocket: WebSocket, message: str, http_status: int, *, code: str | None = None, retry_after: int | None = None,
 ) -> None:
     if websocket.application_state == WebSocketState.DISCONNECTED:
         return
@@ -4978,12 +5035,13 @@ async def _send_terminal_error_frame(
         await _send_downstream(websocket, _dump_frame({
             "type": "error",
             "status": int(http_status),
+            **({"retry_after": retry_after} if retry_after else {}),
             "error": {
                 "type": error_type,
-                "code": error_type,
+                "code": code or error_type,
                 "message": message,
             },
-            "code": error_type,
+            "code": code or error_type,
             "message": message,
             "param": None,
             "sequence_number": 0,

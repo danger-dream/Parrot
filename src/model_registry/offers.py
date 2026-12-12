@@ -53,10 +53,11 @@ ADAPTERS: dict[str, Adapter] = {
 _DEFAULT = Adapter()
 
 
-def _record_capabilities(record: Mapping[str, Any]) -> tuple[tuple[str, ...], str]:
+def record_capabilities(record: Mapping[str, Any]) -> tuple[tuple[str, ...], str]:
     raw = [str(item).strip().lower() for item in record.get("reasoningEfforts") or [] if str(item).strip()]
     efforts = tuple(dict.fromkeys(item if item != "extra-high" else "xhigh" for item in raw if item in EFFORTS or item == "extra-high"))
-    if record.get("qoderAlwaysThinks") is True or record.get("onlyReasoning") is True:
+    if (record.get("qoderAlwaysThinks") is True or record.get("onlyReasoning") is True
+            or record.get("canDisableThinking") is False):
         return efforts, "always"
     if {"enabled", "disabled"} & set(raw) or record.get("canDisableThinking") is True:
         return efforts, "toggle"
@@ -95,7 +96,7 @@ def account_offers(account: dict) -> list[Offer]:
             continue
         record = records.get(wire, {})
         name = str(record.get("name") or wire).strip()
-        efforts, thinking = _record_capabilities(record)
+        efforts, thinking = record_capabilities(record)
         product = wire in adapter.products or any(wire.startswith(prefix) for prefix in adapter.product_prefixes)
         usable = wire in effective and (adapter.usable is None or adapter.usable(account, wire))
         result.append(Offer(source=source, provider=provider, wire=wire, name=name, basis=adapter.basis,

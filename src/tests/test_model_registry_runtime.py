@@ -327,14 +327,14 @@ def test_models_endpoint_applies_an_unscoped_keys_allowlist(env, monkeypatch):
     assert [item["id"] for item in body["data"]] == ["minimax-m3.1-flash"]
 
 
-def test_a_source_that_always_thinks_still_serves_a_request_asking_thinking_off():
+def test_a_source_that_always_thinks_cannot_silently_enable_thinking():
     from src.model_registry import pipeline, resolver
     from src.model_registry.offers import Offer
     always = Offer("oauth:wb", "workbuddy", "glm-5.3", "GLM-5.3", thinking="always", efforts=("low", "high"))
     registry = pipeline.build([always], catalog=pipeline.CatalogIndex([]))
     found = resolver.resolve(registry, "glm-5.3")
     choices = resolver.choose(registry, found, lambda offer: True, thinking="off")
-    assert [(choice.offer.wire, choice.thinking) for choice in choices] == [("glm-5.3", None)]
+    assert choices == []
 
 
 def test_scheduler_records_why_each_source_was_left_out(env):
@@ -549,3 +549,57 @@ def test_hidden_serving_source_stays_in_capability_intersection(env, unified):
     _switches(env, apiSourceDisabledModels={"api:Hidden": ["hidden-wire"]})
     assert _routes(env, model)[0] == [("api:Visible", "visible-wire")]
     assert capabilities._describe(model, None)["context_window"] == 10000
+
+
+@pytest.mark.parametrize('ingress,control', [
+    ('chat', {'reasoning_effort': 'none'}),
+    ('responses', {'reasoning': {'effort': 'none'}}),
+    ('anthropic', {'thinking': {'type': 'disabled'}}),
+])
+def test_disabled_thinking_is_rejected_before_any_attempt(env, monkeypatch, ingress, control):
+    from src.model_registry import pipeline, runtime
+    from src.model_registry.offers import Offer
+    offers = [Offer('api:Official', 'openai', 'm-1', 'm-1', efforts=('low', 'medium', 'high')),
+              Offer('api:Reseller', 'workbuddy', 'm-1', 'm-1', efforts=('low', 'max'), thinking='always')]
+    monkeypatch.setattr(runtime, '_registry', pipeline.build(offers, catalog=pipeline.CatalogIndex([])))
+    res = env['scheduler'].schedule({'model': 'm-1', **control}, '', '', ingress_protocol=ingress)
+    assert not res and 'low' in res.guard_error and 'medium' in res.guard_error
+    assert 'api:' not in res.guard_error
+    assert all(x['reason'] == 'reasoning_unsupported' for x in res.exclusions)
+
+
+def test_per_candidate_effort_uses_exact_first_and_adapts_only_a_copy(env, monkeypatch):
+    from src.model_registry import pipeline, runtime
+    from src.model_registry.offers import Offer
+    offers = [Offer('api:Official', 'workbuddy', 'm-1', 'm-1', efforts=('low', 'high', 'max')),
+              Offer('api:Reseller', 'openai', 'm-1', 'm-1', efforts=('low', 'high', 'xhigh'))]
+    monkeypatch.setattr(runtime, '_registry', pipeline.build(offers, catalog=pipeline.CatalogIndex([])))
+    routes, res = _routes(env, 'm-1', reasoning_effort='xhigh')
+    assert routes == [('api:Reseller', 'm-1'), ('api:Official', 'm-1')]
+    fallback = res.call_choices[routes[1]]
+    for ingress, field in [('chat', 'reasoning_effort'), ('responses', 'reasoning'), ('anthropic', 'output_config')]:
+        body = {field: 'xhigh' if ingress == 'chat' else {'effort': 'xhigh', 'other': 1}}
+        result = runtime.apply(body, fallback, ingress)
+        assert result[field] == ('high' if ingress == 'chat' else {'effort': 'high', 'other': 1})
+        assert 'xhigh' in str(body)
+        assert runtime.apply(body, res.call_choices[routes[0]], ingress) == body
+    _, res = _routes(env, 'm-1', reasoning_effort='persistent')
+    assert all(c.effort == 'persistent' for c in res.call_choices.values())
+
+
+def test_explicit_legacy_efforts_use_account_declarations_only():
+    from types import SimpleNamespace
+    from src.model_registry import runtime
+    model = 'm-1'
+    levels = {'reasoningEfforts': ['low', 'high']}
+    channel = SimpleNamespace(provider='openai', key='oauth:local', _account_model_records={model: levels})
+    body = {'reasoning': {'effort': 'none'}}
+    assert runtime.legacy_choice(channel, model, body, 'responses')[1]
+    assert runtime.legacy_choice(channel, 'unknown', body, 'responses') == (None, None)
+    assert runtime.legacy_choice(channel, model, {}, 'chat') == (None, None)
+    channel = SimpleNamespace(provider='workbuddy', key='oauth:local', account={
+        'account_model_catalog': {'models': [dict(levels, id=model, canDisableThinking=False)]}})
+    assert runtime.legacy_choice(channel, model, body, 'responses')[1]
+    body = {'reasoning_effort': 'xhigh'}
+    choice, error = runtime.legacy_choice(channel, model, body, 'chat')
+    assert error is None and runtime.apply(body, choice, 'chat') == {'reasoning_effort': 'high'}

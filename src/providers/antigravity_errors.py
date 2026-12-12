@@ -83,6 +83,9 @@ def parse_antigravity_error(raw: Any, *, http_status: int | None = None, retry_a
         selected = "VALIDATION_REQUIRED"
     elif status in {"INVALID_ARGUMENT", "OUT_OF_RANGE"}:
         kind, selected = "request_rejected", status
+    elif (status == "PERMISSION_DENIED" and code == 403 and http_status in (None, 200, 403)
+          and ("TOS_VIOLATION", "cloudcode-pa.googleapis.com") in infos):
+        kind, selected = "service_disabled", "TOS_VIOLATION"
     elif status in {"PERMISSION_DENIED", "UNAUTHENTICATED"} or http_status in {401, 403} or code in {401, 403}:
         kind, selected = "account_rejected", status
     elif "INSUFFICIENT_G1_CREDITS_BALANCE" in reasons:
@@ -197,6 +200,7 @@ def safe_error_message(signal: dict[str, Any]) -> str:
         'account_restricted': 'Antigravity account is restricted by upstream policy',
         'validation_required': 'Antigravity account requires verification',
         'account_rejected': 'Antigravity account authentication or permission failed',
+        'service_disabled': 'Antigravity service is disabled for this account',
         'quota_exhausted': 'Antigravity model quota is exhausted',
         'account_quota_exhausted': 'Antigravity account credits are exhausted',
         'rate_limit': 'Antigravity rate limit was reached',

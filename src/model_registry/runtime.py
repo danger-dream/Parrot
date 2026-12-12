@@ -11,10 +11,10 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
-from .names import compare_key
-from .offers import Offer, collect, with_legacy
+from .names import EFFORTS, compare_key
+from .offers import Offer, collect, record_capabilities, with_legacy
 from .pipeline import CatalogIndex, Registry, build
-from .resolver import DEFAULT_EFFORT, Choice, choose, resolve
+from .resolver import DEFAULT_EFFORT, Choice, choose, choose_in_source, resolve
 
 MIGRATION_VERSION = 2   # 1: switches re-keyed by model; 2: metadata also keyed by model
 
@@ -293,14 +293,14 @@ def request_reasoning(body: Mapping[str, Any], ingress: str) -> Reasoning:
         output = body.get("output_config")
         raw = _level(output.get("effort")) if isinstance(output, Mapping) else None
         thinking = body.get("thinking")
-        if raw is None and isinstance(thinking, Mapping):
+        if isinstance(thinking, Mapping):
             kind = str(thinking.get("type") or "").strip().lower()
             if kind == "disabled":
                 return Reasoning(thinking="off", controlled=True)
-            if kind in ("enabled", "adaptive"):
+            if raw is None and kind in ("enabled", "adaptive"):
                 from ..openai.transform.common import resolve_anthropic_reasoning_effort
                 return Reasoning(thinking="on", derived=resolve_anthropic_reasoning_effort(body), controlled=True)
-    if raw == "none":
+    if raw in ("none", "off", "disabled"):
         return Reasoning(thinking="off", controlled=True)
     return Reasoning(effort=raw, controlled=raw is not None)
 
@@ -348,7 +348,41 @@ def plan(name: str, body: Mapping[str, Any], ingress: str, api_key: str | None) 
         if source not in chosen:
             # Usable, but none of its ids fits the asked effort (e.g. xhigh on -low/-high ids).
             rejected[source] = "reasoning_unsupported"
-    return Plan(found.model, chosen, reasoning, rejected={k: v for k, v in rejected.items() if k not in chosen})
+    error = None
+    if usable and not chosen:
+        allowed = [o for o in registry.models[found.model].offers if (o.source, o.wire) in usable]
+        error = unsupported_reasoning(allowed, reasoning, found.traits)
+    return Plan(found.model, chosen, reasoning, error=error,
+                rejected={k: v for k, v in rejected.items() if k not in chosen})
+
+
+def unsupported_reasoning(offers: list[Offer], reasoning: Reasoning, traits: Mapping[str, str]) -> str:
+    wanted = traits.get("effort") or reasoning.effort or traits.get("thinking") or reasoning.thinking
+    levels = {value for offer in offers for value in (*offer.efforts, offer.traits.get("effort"))}
+    supported = ", ".join(level for level in EFFORTS if level in levels)
+    message = ("This model does not support disabling thinking (none)." if wanted in ("off", "none")
+               else "The requested reasoning effort is not supported by this model.")
+    return message + (f" Supported levels: {supported}." if supported else "")
+
+
+def legacy_choice(channel, wire: str, body: Mapping[str, Any], ingress: str) -> tuple[Choice | None, str | None]:
+    """Check declared OAuth capabilities without changing legacy naming or defaults."""
+    provider = getattr(channel, "provider", "")
+    if provider not in {"openai", "workbuddy", "zhipu"}:
+        return None, None
+    reasoning = request_reasoning(body, ingress)
+    if not reasoning.effort and reasoning.thinking != "off":
+        return None, None
+    record = getattr(channel, "_account_model_records", {}).get(wire)
+    if record is None:
+        catalog = (getattr(channel, "account", None) or {}).get("account_model_catalog") or {}
+        record = next((r for r in catalog.get("models") or [] if isinstance(r, dict) and r.get("id") == wire), None)
+    if not record:
+        return None, None
+    levels, thinking = record_capabilities(record)
+    offer = Offer(channel.key, provider, wire, wire, efforts=levels, thinking=thinking)
+    choice = choose_in_source([offer], reasoning.effort or "none", True, reasoning.thinking)
+    return (choice, None) if choice else (None, unsupported_reasoning([offer], reasoning, {}))
 
 
 def serves(channel, name: str) -> str | None:
@@ -385,18 +419,15 @@ def _output_cap(body: Mapping[str, Any], ingress: str) -> int | None:
 
 
 def apply(body: dict, choice: Choice | None, ingress: str) -> dict:
-    """The candidate's own body: the chosen level is written only where the request left it open.
-
-    A request that already carries any reasoning control keeps it, except that
-    an id fixed to one level must see that level (Antigravity checks it). A
-    default level is not written into a request capped to a short output.
-    """
+    """Write the selected level on a candidate copy, never on the shared retry body."""
     if choice is None:
         return body
     reasoning = request_reasoning(body, ingress)
     fixed = "effort" in choice.offer.traits
     if choice.thinking == "off" and reasoning.thinking != "off" and reasoning.effort is None:
         return _write(body, ingress, None, off=True)
+    if choice.adapted and choice.effort and reasoning.effort is not None:
+        return _write(body, ingress, choice.effort, off=False)
     if not choice.effort or reasoning.effort is not None or choice.thinking == "off":
         return body
     if fixed:

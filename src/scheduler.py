@@ -6,9 +6,13 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import math
+import time
 from typing import Optional
 
 from . import auth, affinity, channel_state, concurrency, config, cooldown, fingerprint, load_balancing, model_mapping, model_state, quota_errors, scorer
+from . import error_rules, errors
 from .channel import registry
 from .channel.base import Channel
 from .protocols.matrix import (
@@ -77,6 +81,51 @@ class ScheduleResult:
 
     def __bool__(self) -> bool:
         return bool(self.candidates) or bool(self.saturated)
+
+
+@dataclass(frozen=True)
+class RouteFailure:
+    status: int
+    code: str
+    message: str
+    retry_after: int | None = None
+    notify: bool = False
+
+    @property
+    def headers(self):
+        if self.retry_after:
+            return {"Retry-After": str(self.retry_after)}
+        return errors.NO_RETRY_HEADERS if errors.is_non_retryable_http_status(self.status) else None
+
+
+def queue_failure(seconds: float) -> RouteFailure:
+    message = (f"Parrot is busy: local channel queue timed out after {seconds:.0f}s."
+               if seconds > 0 else "Parrot is busy: local channel capacity is full.")
+    return RouteFailure(429, "local_queue_timeout", message)
+
+
+def route_failure(result: ScheduleResult, model: str, *, unknown: bool = False) -> RouteFailure:
+    """Public facts only. Channel identities and exclusion details stay in diagnostics."""
+    if result.guard_error:
+        return RouteFailure(400, "invalid_request_error", f"Request cannot be safely routed: {result.guard_error}")
+    if unknown:
+        return RouteFailure(404, "model_not_found", f"Unknown model: {model}", notify=True)
+    now = int(time.time() * 1000)
+    ruled = error_rules.unavailable_response(result.exclusions, model, now_ms=now)
+    if ruled:
+        return RouteFailure(ruled["status"], ruled["category"], ruled["message"], ruled["retryAfter"])
+    pauses = [x for x in result.exclusions if x.get("reason") == "cooldown"]
+    if pauses:
+        deadlines = [x["until"] for x in pauses if isinstance(x.get("until"), int) and x["until"] > now]
+        wait = math.ceil((min(deadlines) - now) / 1000) if deadlines else None
+        if wait and all(x.get("quota") for x in pauses):
+            message = f"Upstream quota for {model} is exhausted. Earliest reset: {error_rules.format_reset_at(min(deadlines))}."
+            return RouteFailure(429, "quota_exhausted", message, wait)
+        message = f"Upstream channels for {model} are paused."
+        if wait:
+            message += f" Earliest retry in {wait}s."
+        return RouteFailure(503, "channel_cooldown", message, wait, notify=True)
+    return RouteFailure(503, "upstream_unavailable", f"No available upstream channels for model: {model}", notify=True)
 
 
 def skip_no_route_log(requested_model: str, result: ScheduleResult, *, model_never_supported: bool) -> bool:
@@ -174,6 +223,7 @@ def _filter_candidates(requested_model: str,
     excluded = diagnostics if diagnostics is not None else []
     if model_plan is not None and model_plan.error and model_plan.model:
         guard_errors.append(model_plan.error)
+    incompatible = []
     for ch in registry.all_channels():
         if not auth.channel_allowed(api_key_name, ch.key):
             excluded.append({"channel": ch.key, "reason": "api_key_channel_denied"})
@@ -213,6 +263,14 @@ def _filter_candidates(requested_model: str,
             ):
                 excluded.append({"channel": ch.key, "reason": "resolved_model_disabled"})
                 continue
+            from .model_registry import runtime as model_registry
+            choice, rejection = model_registry.legacy_choice(ch, resolved, request_body, ingress_protocol)
+            if rejection:
+                incompatible.append(rejection)
+                excluded.append({"channel": ch.key, "reason": "reasoning_unsupported"})
+                continue
+            if choice and call_choices is not None:
+                call_choices[(ch.key, resolved)] = choice
         blocked = cooldown.is_blocked(ch.key, resolved)
         trial = None
         if (not ch.enabled or ch.disabled_reason or blocked) and request_body.get("generate") is not False:
@@ -268,9 +326,12 @@ def _filter_candidates(requested_model: str,
                 "reason": "cooldown",
                 "detail": detail,
             }
-            if state.get("rule_id") and isinstance(until, int) and until > 0:
-                # An error rule's pause: the entrypoint may answer as that rule says.
-                item.update(rule=state["rule_id"], until=until)
+            if isinstance(until, int) and until > 0:
+                item["until"] = until
+                if state.get("rule_id"):
+                    item["rule"] = state["rule_id"]
+                elif quota_errors.active_quota_cooldown(state):
+                    item["quota"] = True
             excluded.append(item)
             continue
         if concurrency.is_saturated(channel_state.effect_key(ch)):
@@ -278,6 +339,8 @@ def _filter_candidates(requested_model: str,
             saturated.append((ch, resolved))
             continue
         available.append((ch, resolved))
+    if incompatible and not route_plans and not guard_errors:
+        guard_errors.append(incompatible[0])
     return available, saturated, route_plans, guard_errors
 
 
@@ -462,6 +525,17 @@ def schedule(body: dict, api_key_name: str, client_ip: str,
 
     candidates, affinity_hit = _apply_affinity(candidates, fp_query,
                                                client_key=client_key)
+
+    if call_choices:
+        def adapted(pair):
+            choice = call_choices.get((pair[0].key, pair[1]))
+            return choice is not None and choice.adapted
+
+        previous = candidates[0] if candidates else None
+        candidates.sort(key=adapted)
+        saturated.sort(key=adapted)
+        if candidates and candidates[0] != previous:
+            affinity_hit = False
 
     return ScheduleResult(candidates, fp_query, affinity_hit,
                           client_key=client_key, saturated=saturated,
