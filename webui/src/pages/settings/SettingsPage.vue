@@ -7,6 +7,7 @@ import Page from '@/components/ui/Page.vue'
 import FieldsSection from './FieldsSection.vue'
 import RetrySection from './RetrySection.vue'
 import CooldownSection from './CooldownSection.vue'
+import ApiKeyGuardSection from './ApiKeyGuardSection.vue'
 import NotificationSection from './NotificationSection.vue'
 import ChannelSwitchesSection from './ChannelSwitchesSection.vue'
 import WebUiSection from './WebUiSection.vue'
@@ -45,6 +46,7 @@ const NAV: { group: string; items: { id: string; label: string }[] }[] = [
     items: [
       { id: 'concurrency', label: '渠道并发' },
       { id: 'apikey', label: 'API Key 限流' },
+      { id: 'keyguard', label: 'API Key 异常保护' },
       { id: 'quota', label: '额度监控' },
     ],
   },
@@ -69,6 +71,14 @@ function scrollTo(id: string, smooth = true): void {
   if (!el) return
   active.value = id
   el.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' })
+  // A deep link can land on a tab outside the mobile navigation viewport.
+  if (!smooth) nextTick(() => {
+    const nav = root.value?.querySelector<HTMLElement>('.nav')
+    const tab = nav?.querySelector<HTMLElement>('button.on')
+    if (nav && tab && nav.scrollWidth > nav.clientWidth) {
+      nav.scrollLeft = tab.offsetLeft - (nav.clientWidth - tab.offsetWidth) / 2
+    }
+  })
   if (route.query.section !== id) router.replace({ query: { ...route.query, section: id } })
 }
 
@@ -144,6 +154,7 @@ onBeforeUnmount(() => io?.disconnect())
             </template>
           </FieldsSection>
         </div>
+        <div id="set-keyguard" data-sec="keyguard" class="anchor"><ApiKeyGuardSection /></div>
         <div id="set-quota" data-sec="quota" class="anchor">
           <FieldsSection
             path="/settings/quota-monitor"

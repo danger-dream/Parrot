@@ -6,6 +6,7 @@ import math
 from dataclasses import asdict
 from typing import Any, Callable, Mapping
 
+from src import apikey_guard_settings as guard_settings
 from src import config as config_module
 from src.management_auth import AuthMethod, Capability
 from src.management_control.context import AuditSink, ManagementContext
@@ -16,6 +17,7 @@ from src.management_control.models.common import DomainControl, stable_revision
 from .models import (
     AffinitySettings,
     ApiKeyConcurrencySettings,
+    ApiKeyGuardSettings,
     CchSettings,
     ChannelSwitchSettings,
     ConcurrencySettings,
@@ -225,6 +227,11 @@ class SettingsControl(DomainControl):
             defaultQueueWaitSeconds=_int(raw.get("defaultQueueWaitSeconds"), 1800, minimum=0),
         )
 
+    def _api_key_guard(self, cfg: Mapping[str, Any]) -> ApiKeyGuardSettings:
+        values = guard_settings.read(cfg)
+        values["stages"] = tuple(values["stages"])
+        return _with_revision(ApiKeyGuardSettings, **values)
+
     def _quota_monitor(self, cfg: Mapping[str, Any]) -> QuotaMonitorSettings:
         raw = self._mapping(cfg.get("quotaMonitor"))
         return _with_revision(
@@ -298,6 +305,7 @@ class SettingsControl(DomainControl):
         "retry": "_retry", "timeouts": "_timeouts", "error-cooldown": "_error_cooldown",
         "scoring": "_scoring", "affinity": "_affinity", "cch": "_cch",
         "concurrency": "_concurrency", "api-key-concurrency": "_api_key_concurrency",
+        "api-key-guard": "_api_key_guard",
         "quota-monitor": "_quota_monitor", "notifications": "_notifications",
         "openai-websocket": "_websocket",
         "web-ui": "_web_ui",
@@ -472,6 +480,37 @@ class SettingsControl(DomainControl):
         for key in allowed - {"enabled"}:
             if key in patch: self._integer(patch[key], key, 0)
         return self._update(context, "api-key-concurrency", patch, expected_revision, lambda cfg: cfg.setdefault("apiKeyConcurrency", {}).update(patch))
+
+    def update_api_key_guard(self, context, patch: Mapping[str, Any], *, expected_revision=None) -> ApiKeyGuardSettings:
+        self._write(context, Capability.WRITE)
+        self._keys(patch, set(guard_settings.DEFAULTS))
+        changes = dict(patch)
+        if "enabled" in changes:
+            self._bool(changes["enabled"], "enabled")
+        for key, bounds in guard_settings.INTEGER_RANGES.items():
+            if key in changes:
+                self._integer(changes[key], key, *bounds)
+        if "stages" in changes:
+            stages = changes["stages"]
+            if not isinstance(stages, list) or not 1 <= len(stages) <= guard_settings.MAX_STAGES:
+                raise self._validation("stages", "length", "One to eight suspension durations are required")
+            for index, minutes in enumerate(stages):
+                self._integer(minutes, f"stages[{index}]", 1, guard_settings.MAX_STAGE_MINUTES)
+                if index and minutes < stages[index - 1]:
+                    raise self._validation(f"stages[{index}]", "order", "Suspension durations must not decrease")
+            changes["stages"] = list(stages)
+
+        def mutate(cfg):
+            # Check sparse changes against the effective values inside the config transaction.
+            values = guard_settings.read(cfg)
+            values.update(changes)
+            if values["warn"] >= values["stop"]:
+                raise self._validation("warn", "order", "Warn must be less than stop")
+            if values["reset"] * 60 <= values["stages"][-1]:
+                raise self._validation("reset", "duration", "Reset must exceed the longest suspension")
+            cfg["apiKeyGuard"] = {**self._mapping(cfg.get("apiKeyGuard")), **values}
+
+        return self._update(context, "api-key-guard", changes, expected_revision, mutate)
 
     def quota_monitor_mutator(self, patch: Mapping[str, Any]) -> Callable[[dict[str, Any]], None]:
         """One quota validator/mutation, also used by the atomic OAuth+CCH update."""

@@ -27,6 +27,9 @@ EFFECTS = {
     "model_changed": "上游返回的模型名与发出的不一致。",
     "model_conflict": "多处上游信息报告的模型不一致，无法确定实际模型。",
     "upload_extended": "已按请求体大小放宽本次上传时限，请求照常发送。",
+    "key_warning": "本次仅告警，未限制调用。",
+    "key_suspended": "暂停期间，此 Key 的所有请求都会被拒绝。",
+    "key_permanent": "此 Key 不会自动恢复。",
     "rule_applied": "已按规则处理这次上游错误。",
     "route_blocked": "",
     "history_unavailable": "这次响应的历史没有保存，之后用 previous_response_id 续接可能失败。",
@@ -125,6 +128,8 @@ def validate_facts(event_type, facts):
         import re
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", facts["error_code"]):
             raise ValueError("unsafe error classification")
+    if "guard_rule" in facts and facts["guard_rule"] not in {"continuous", "repeated"}:
+        raise ValueError("unknown API key guard rule")
     if event_type == "request.model.changed" and facts["outbound_model"].casefold() == facts["actual_model"].casefold():
         raise ValueError("no observed model change")
     if event_type == "request.model.conflict" and len({m.casefold() for group in facts["signals"] for m in group.get("models", []) if m.strip()}) < 2:

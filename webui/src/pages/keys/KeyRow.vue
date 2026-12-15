@@ -8,7 +8,7 @@ import type { OutcomeItem } from '@/utils/outcomes'
 import { openModel } from '@/links'
 import { toUsage } from '@/pages/channels/meta'
 import KeySecret from './KeySecret.vue'
-import { keySecret, limitBrief, type ApiKey } from './meta'
+import { keySecret, limitBrief, protectionInfo, type ApiKey } from './meta'
 
 const props = defineProps<{
   k: ApiKey
@@ -25,8 +25,10 @@ const emit = defineEmits<{ open: []; dragstart: [e: PointerEvent] }>()
 
 const inFlight = computed(() => props.live?.inFlight ?? props.k.limiter.inFlight)
 const waiting = computed(() => props.live?.waiting ?? props.k.limiter.waiting)
+const protection = computed(() => protectionInfo(props.k))
 const status = computed(() => {
-  if (!props.k.enabled) return { text: '已停用', tone: 'red' }
+  if (protection.value) return protection.value
+  if (!props.k.enabled) return { text: '手动停用', tone: 'red' }
   if (inFlight.value || waiting.value) return { text: '使用中', tone: 'blue' }
   if (props.k.monthStats.total) return { text: '活跃', tone: 'green' }
   return { text: props.history ? `闲置（历史 ${integer(props.history)} 次）` : '闲置', tone: 'neutral' }
@@ -111,6 +113,9 @@ async function toggle(): Promise<void> {
       <div class="c-act" @click.stop>
         <button class="detail" @click="emit('open')">详情<ChevronRight /></button>
       </div>
+      <p v-if="protection" class="lim protection">
+        <b :class="`c-${protection.tone}`">{{ protection.text }} · </b>{{ protection.summary }}
+      </p>
     </div>
 
     <div v-if="open" class="expand">
@@ -236,6 +241,10 @@ async function toggle(): Promise<void> {
   color: var(--accent);
   background: var(--accent-soft);
 }
+.b-orange {
+  color: var(--text-orange);
+  background: color-mix(in srgb, var(--orange) 10%, transparent);
+}
 .b-red {
   color: var(--text-red);
   background: color-mix(in srgb, var(--red) 10%, transparent);
@@ -349,6 +358,15 @@ async function toggle(): Promise<void> {
   margin-top: 8px;
   font-size: 12px;
   color: var(--text-2);
+}
+.protection {
+  grid-column: 3 / -1;
+  overflow-wrap: anywhere;
+}
+@media (min-width: 768px) {
+  .protection b {
+    display: none;
+  }
 }
 table {
   width: 100%;

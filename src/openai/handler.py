@@ -38,7 +38,7 @@ from fastapi import Request
 from fastapi.responses import Response
 
 from .. import (
-    affinity, auth, config, errors, failover, fingerprint, json_bytes, local_web_tools,
+    affinity, apikey_guard, auth, config, errors, failover, fingerprint, json_bytes, local_web_tools,
     log_db, model_mapping, model_validation, request_body, scheduler, translation,
 )
 from ..protocols import errors as protocol_errors
@@ -100,7 +100,7 @@ def _normalize_model_context_controls(
 ) -> str:
     """Normalize model mapping plus explicit Max Context signals for OpenAI ingress."""
     original_model = body.get("model")
-    model_mapping.apply_mapping(body, ingress_line)
+    model_mapping.apply_client_mapping(body, ingress_line)
     stripped_model = strip_context_1m_model_marker(body.get("model"))
     if stripped_model != body.get("model"):
         body["model"] = stripped_model
@@ -520,6 +520,7 @@ async def handle(request: Request, *, ingress_protocol: str) -> Response:
     start_time = time.time()
     start_monotonic = time.monotonic()
     request_id = str(uuid.uuid4())
+    apikey_guard.bind_request(request_id)
     client_ip = get_client_ip(request)
 
     # 1. auth
@@ -533,6 +534,8 @@ async def handle(request: Request, *, ingress_protocol: str) -> Response:
     try:
         raw = await request_body.read_decoded_request_body(request)
     except request_body.RequestBodyDecodeError as exc:
+        if exc.status != 413:
+            apikey_guard.mark_error('format')
         return errors.json_error_openai(
             exc.status,
             errors.ErrTypeOpenAI.INVALID_REQUEST,
@@ -543,11 +546,13 @@ async def handle(request: Request, *, ingress_protocol: str) -> Response:
     try:
         body = json_bytes.loads_utf8(raw) if raw else {}
     except Exception as exc:
+        apikey_guard.mark_error('format')
         return errors.json_error_openai(
             400, errors.ErrTypeOpenAI.INVALID_REQUEST, f"invalid json: {exc}",
             headers=errors.NO_RETRY_HEADERS,
         )
     if not isinstance(body, dict):
+        apikey_guard.mark_error('format')
         return errors.json_error_openai(
             400, errors.ErrTypeOpenAI.INVALID_REQUEST, "request body must be a JSON object",
             headers=errors.NO_RETRY_HEADERS,
@@ -555,6 +560,7 @@ async def handle(request: Request, *, ingress_protocol: str) -> Response:
     try:
         body["model"] = model_validation.require_explicit_model(body)
     except model_validation.ExplicitModelError as exc:
+        apikey_guard.mark_error('parameter')
         return errors.json_error_openai(
             400, errors.ErrTypeOpenAI.INVALID_REQUEST, exc.message, param=exc.param,
             headers=errors.NO_RETRY_HEADERS,
@@ -598,6 +604,7 @@ async def handle(request: Request, *, ingress_protocol: str) -> Response:
             headers=errors.NO_RETRY_HEADERS,
         )
     if allowed_models and not model_registry_runtime.permits(allowed_models, model):
+        apikey_guard.mark_error('forbidden_model', model)
         return errors.json_error_openai(
             403, errors.ErrTypeOpenAI.PERMISSION,
             f"model '{model}' is not allowed for this API key "
@@ -612,6 +619,8 @@ async def handle(request: Request, *, ingress_protocol: str) -> Response:
         else:
             guard_responses_ingress(body, store_enabled=_store_enabled())
     except GuardError as ge:
+        if ge.param != 'previous_response_id':
+            apikey_guard.mark_error('parameter', model)
         return errors.json_error_openai(
             ge.status, ge.err_type, ge.message, param=ge.param,
             headers=errors.NO_RETRY_HEADERS if errors.is_non_retryable_http_status(ge.status) else None,
@@ -623,6 +632,8 @@ async def handle(request: Request, *, ingress_protocol: str) -> Response:
     try:
         search_tool_policy.validate(body)
     except GuardError as ge:
+        if ge.code != 'search_policy_disabled':
+            apikey_guard.mark_error('parameter', model)
         return errors.json_error_openai(
             ge.status, ge.err_type, ge.message, param=ge.param,
             headers=errors.NO_RETRY_HEADERS if errors.is_non_retryable_http_status(ge.status) else None,
@@ -718,6 +729,7 @@ async def handle(request: Request, *, ingress_protocol: str) -> Response:
 
     if not result:
         failure = scheduler.route_failure(result, model, unknown=model_never_supported)
+        apikey_guard.mark_error(scheduler.client_error_kind(result, body, unknown=model_never_supported), model)
         if not skip_log:
             await asyncio.to_thread(
                 log_db.finish_error, request_id, failure.message, 0,

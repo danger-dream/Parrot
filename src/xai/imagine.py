@@ -23,6 +23,7 @@ from fastapi import Request
 from fastapi.responses import Response
 
 from .. import (
+    apikey_guard,
     apikey_limiter,
     auth,
     channel_state,
@@ -633,6 +634,11 @@ async def _post_with_safe_failover(
                 cooldown.record_error(effect_key, model, "xAI Imagine OAuth headers failed")
                 continue
 
+            # Header preparation can wait behind an OAuth refresh. Recheck only
+            # the first dispatch, not an already-sent request's safe failover.
+            if api_key_name and last_rejection is None:
+                if block := apikey_guard.restriction(api_key_name):
+                    return apikey_guard.http_response(block)
             try:
                 response = await _request_upstream(
                     channel,
@@ -752,10 +758,12 @@ async def handle_image(
     """Relay and log one model-selected request from the shared Images routes."""
     model = str(parsed.model or "").strip()
     if not _model_allowed(model, allowed_models):
+        apikey_guard.mark_error("forbidden_model", model)
         return _permission_error("model is not allowed for this API key")
     try:
         payload = _build_image_payload(parsed, action=action)
     except ValueError as exc:
+        apikey_guard.mark_error("parameter", model)
         return _bad_request(str(exc))
 
     log_id = await _start_media_log(
@@ -889,8 +897,11 @@ async def _read_json_object(request: Request) -> dict[str, Any] | Response:
     ):
         raise
     except Exception as exc:
+        if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+            apikey_guard.mark_error("format")
         return _bad_request(f"invalid json: {exc}")
     if not isinstance(body, dict):
+        apikey_guard.mark_error("format")
         return _bad_request("request body must be a JSON object")
     return body
 
@@ -913,14 +924,18 @@ async def handle_video_create(request: Request, *, action: str) -> Response:
     try:
         model = model_validation.require_explicit_model(body)
     except model_validation.ExplicitModelError as exc:
+        apikey_guard.mark_error("parameter")
         return _bad_request(exc.message, param=exc.param)
     requested_model = model
     model = model_mapping.get_global_map().get(requested_model, requested_model)
     body["model"] = model
     configured = video_models()
     if model not in configured:
+        if configured and model == requested_model and model_state.is_global_enabled(model):
+            apikey_guard.mark_error("unknown_model", requested_model)
         return _bad_request(f"unsupported xAI video model {model!r}", param="model")
     if not (_model_allowed(model, allowed_models) or _model_allowed(requested_model, allowed_models)):
+        apikey_guard.mark_error("forbidden_model", requested_model)
         return _permission_error("model is not allowed for this API key")
     if not all(model_state.is_global_enabled(name) for name in {model, requested_model}) and not any(
         all(model_state.is_global_enabled(name, source_key=channel.key) for name in {model, requested_model})
@@ -931,6 +946,7 @@ async def handle_video_create(request: Request, *, action: str) -> Response:
     try:
         payload = _normalize_video_payload(body, action=action)
     except ValueError as exc:
+        apikey_guard.mark_error("parameter", requested_model)
         return _bad_request(str(exc), param="size")
 
     paths = {
@@ -1149,6 +1165,8 @@ async def handle_video_result(request: Request, request_id: str) -> Response:
             private = _media_private_values(channel)
             headers = await channel.build_media_headers()
             private += _media_private_values(channel, headers)
+            if block := apikey_guard.restriction(key_name):
+                return apikey_guard.http_response(block)
             response = await _request_upstream(
                 channel,
                 method="GET",

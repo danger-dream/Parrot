@@ -193,6 +193,13 @@ def fact_lines(facts, *, detail=False, labels=None, show=None):
         elif key == "error_code":
             if not facts.get("error_title") and ERROR_CODES.get(value) != "":
                 lines.append(text(ERROR_CODES.get(value) or labels["error_code"] + "：" + value))
+        elif key == "guard_rule":
+            if value == "continuous":
+                lines.append(f"连续错误：{facts['count']} 次")
+            else:
+                lines.append(f"重复错误：{facts['total']} 次请求中，{facts['count']} 次为同一模型的同类错误")
+        elif key == "suspended_until":
+            lines.append("解禁时间（北京时间）：" + text(moment((value + 999) // 1000, seconds=True)))
         elif key == "threshold":
             lines.append(labels["threshold"] + "：" + _number(value) + "%")
         elif key in {"expires_at", "reset_at", "retry_at"}:
@@ -253,7 +260,7 @@ def render(event, *, detail=False, current_status=None):
     body = fact_lines({key: facts[key] for key in spec.fields if key in facts}, detail=detail, labels=spec.labels, show=spec.show)
     closing = [line for line in (effect_text(event["effect"]), advice_text(event)) if line]
     when = datetime.fromtimestamp(event["occurred_at"], _BEIJING).strftime("%Y-%m-%d %H:%M:%S")
-    closing.append(when)
+    closing.append("触发时间（北京时间）：" + when if spec.family == "api_key.guard" else when)
     if current_status:
         closing.append("当前状态：" + text(current_status))
     if spec.auto_delete and not detail:

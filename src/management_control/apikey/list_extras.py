@@ -31,7 +31,7 @@ def list_summary(views, *, all_views=None) -> dict[str, int]:
     rows = list(all_views if all_views is not None else views)
     month = [view.month_stats for view in rows]
     active = sum(1 for usage in month if usage.total > 0)
-    disabled = sum(1 for view in rows if not view.enabled)
+    disabled = sum(1 for view in rows if not view.enabled or getattr(view, "protection", None))
     return {
         "total": len(rows),
         "active": active,
@@ -60,7 +60,7 @@ def all_keys_summary(context, control) -> dict[str, int]:
     for view in control.snapshot_api_keys(context):
         raw = by_key.get(view.key_id) or {}
         number = lambda key: int(raw.get(key) or 0)
-        rows.append(SimpleNamespace(enabled=view.enabled, month_stats=SimpleNamespace(
+        rows.append(SimpleNamespace(enabled=view.enabled, protection=view.protection, month_stats=SimpleNamespace(
             total=number("total"), input_tokens=number("input"), cache_creation_tokens=number("cache_creation"),
             cache_read_tokens=number("cache_read"), output_tokens=number("output"))))
     return list_summary(rows)

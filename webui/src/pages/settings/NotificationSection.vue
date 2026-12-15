@@ -61,6 +61,14 @@ const GROUPS: { title: string; items: EventDef[] }[] = [
     ],
   },
   {
+    title: 'API Key 异常保护',
+    items: [
+      { key: 'apiKeyGuardWarning', label: 'API Key 异常请求告警', hint: '连续或重复错误达到告警条件时提醒。同一窗口内相同原因只提醒一次。' },
+      { key: 'apiKeyGuardSuspended', label: 'API Key 已暂停使用', hint: '每次自动暂停时通知，列出触发原因和解禁时间。' },
+      { key: 'apiKeyGuardPermanent', label: 'API Key 已永久禁用', hint: '多次触发保护、需要管理员手动解除限制时通知。' },
+    ],
+  },
+  {
     title: '系统',
     items: [
       { key: 'systemResponsesStoreFailed', label: 'Responses 历史保存失败', hint: '对话历史保存失败（可能磁盘满或无权限）时通知。' },

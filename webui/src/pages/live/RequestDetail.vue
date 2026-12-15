@@ -412,6 +412,7 @@ function bodyPurgedText(at: string | null | undefined): string {
               </p>
               <p v-if="c.a.finalRoundId" class="t-line">终止轮次 <span class="mono">{{ c.a.finalRoundId }}</span></p>
               <p v-if="c.timing.length" class="t-line">终止轮摘要：{{ metricText(c.timing) }}</p>
+              <p v-if="num(c.a.sessionWaitMs) !== null" class="t-line">同会话排队：{{ ms(num(c.a.sessionWaitMs)) }}（不计入上游耗时）</p>
               <p v-if="num(c.a.attemptElapsedMs) !== null" class="t-line">渠道尝试全程（外层）：{{ ms(num(c.a.attemptElapsedMs)) }}</p>
               <p v-if="c.stages.length" class="t-line">可靠阶段（可能重叠，不相加）：{{ metricText(c.stages) }}</p>
               <p v-if="c.a.errorDetail" class="t-err">{{ errorSummary(str(c.a.errorDetail)) }}</p>

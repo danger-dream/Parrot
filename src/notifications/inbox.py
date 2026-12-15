@@ -88,6 +88,10 @@ def _structured_item(key, incident, event):
     advice = _plain(content.advice_text(event))
     origin = [_plain(line) for line in content.origin_lines(facts)]
     identity = [_plain(line) for line in content.identity(s, plan=spec.family in content.PLAN_FAMILIES)]
+    if spec.family == "api_key.guard":
+        # The protected Key is the object of the alert, not just request metadata.
+        identity = origin
+        body.append("触发时间（北京时间）：" + content.moment(event["occurred_at"], seconds=True))
     if spec.episodic:
         status = None
     elif incident.get("active"):

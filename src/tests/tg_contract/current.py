@@ -70,6 +70,16 @@ def apply_release_03613_menu_overrides(segment: Path, overrides: list[dict]) -> 
     return [case for case in overrides if case['caseId'] not in expected_ids] + cases
 
 
+def apply_mcp_permission_menu_override(segment: Path, overrides: list[dict]) -> list[dict]:
+    if segment.name != 'channels_apikey.jsonl':
+        return overrides
+    cases = load_jsonl(segment.parents[2] / 'mcp-permission-2026-12-15/overrides' / segment.name)
+    expected = 'TG-AK-03.permission-complete'
+    if [(c['caseId'], c['capabilityId']) for c in cases] != [(expected, 'TG-AK-03')]:
+        raise AssertionError('unexpected MCP permission menu overlay scope')
+    return [case for case in overrides if case['caseId'] != expected] + cases
+
+
 def _load_system_additions(segment: Path, existing: list[dict]) -> list[dict]:
     body = load_jsonl(segment.parents[2] / 'log-body-retention-2026-10-21/additions/system.jsonl')
     webui = load_jsonl(segment.parents[2] / 'webui-2026-10-22/additions/system.jsonl')
@@ -157,7 +167,14 @@ def load_current_jsonl(segment: str | Path) -> list[dict]:
             raise AssertionError('unexpected error-rules overlay scope')
         replaced = set(ERROR_RULES_OVERRIDE_CASE_IDS)
         overrides = [c for c in overrides if c['caseId'] not in replaced] + rules_cases
+    guard_overlay = segment.parents[2] / 'apikey-guard-2026-12-15' / 'overrides' / segment.name
+    if guard_overlay.exists():
+        guard_cases = load_jsonl(guard_overlay)
+        if [c['caseId'] for c in guard_cases] != ['TG-SYS-04.001-notifications']:
+            raise AssertionError('unexpected API key guard overlay scope')
+        overrides = [c for c in overrides if c['caseId'] != 'TG-SYS-04.001-notifications'] + guard_cases
     overrides = apply_release_03613_menu_overrides(segment, overrides)
+    overrides = apply_mcp_permission_menu_override(segment, overrides)
     by_id = {case['caseId']: case for case in overrides}
     archived_ids = {case['caseId'] for case in archived}
     if len(by_id) != len(overrides):

@@ -76,6 +76,18 @@ class ApiKeyLimitOverrideData(StrictSchema):
     queueWaitSeconds: int | None = Field(default=None, ge=0)
 
 
+class ApiKeyProtectionData(StrictSchema):
+    id: str
+    level: int = Field(ge=1)
+    permanent: bool
+    reason: str
+    triggeredAt: int = Field(description="Trigger time in Unix milliseconds")
+    until: int | None = Field(description="Expiry in Unix milliseconds; null for permanent restrictions")
+    rule: Literal["continuous", "repeated"]
+    count: int = Field(ge=0)
+    total: int = Field(ge=0)
+
+
 class ApiKeyData(StrictSchema):
     keyId: str
     name: str
@@ -93,6 +105,7 @@ class ApiKeyData(StrictSchema):
     channelBindingEnabled: bool = False
     limitOverride: ApiKeyLimitOverrideData | None
     limiter: ApiKeyLimiterData
+    protection: ApiKeyProtectionData | None = None
     monthStats: ApiKeyUsageData
     modelStats: list[ApiKeyModelUsageData]
     revision: str
@@ -243,6 +256,10 @@ class ApiKeyOrderEnvelope(StrictSchema):
     meta: ResponseMeta
 
 
+class ApiKeyClearProtectionRequest(StrictSchema):
+    restrictionId: str = Field(min_length=1, max_length=256)
+
+
 class ApiKeyLimiterEnvelope(StrictSchema):
     data: ApiKeyLimiterData
     meta: ResponseMeta
@@ -262,6 +279,7 @@ class ApiKeyStatsEnvelope(StrictSchema):
 
 
 __all__ = [
+    "ApiKeyClearProtectionRequest",
     "ApiKeyCreateRequest",
     "ApiKeyData",
     "ApiKeyEnabledFilter",
@@ -271,6 +289,7 @@ __all__ = [
     "ApiKeyListEnvelope",
     "ApiKeyOrderEnvelope",
     "ApiKeyOrderRequest",
+    "ApiKeyProtectionData",
     "ApiKeyRegenerateRequest",
     "ApiKeyReplaceSecretRequest",
     "ApiKeyReplacementPlanEnvelope",

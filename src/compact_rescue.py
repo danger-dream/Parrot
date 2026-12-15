@@ -431,6 +431,35 @@ def _history_without_compact_prompt(messages: list[Any]) -> list[Any]:
     return messages
 
 
+def _update_pending_tools(pending: set[str], message: Any) -> None:
+    pending.difference_update(_tool_result_ids(message))
+    pending.update(_tool_use_ids(message))
+
+
+def bisect_compact_segment(
+    messages: list[Any], *, model: str | None = None,
+) -> tuple[list[Any], list[Any]] | None:
+    """Bisect already prepared history at the tool-safe boundary nearest half its tokens.
+
+    Don't strip the compact instruction again: an older, similar user message
+    may be part of this segment. Both halves must be strictly smaller.
+    """
+    if len(messages) < 2:
+        return None
+    pending: set[str] = set()
+    boundaries: list[tuple[int, int]] = []
+    total = 0
+    for i, message in enumerate(messages, start=1):
+        total += max(1, token_counter.count_message_tokens(message, model=model))
+        _update_pending_tools(pending, message)
+        if not pending and i < len(messages):
+            boundaries.append((i, total))
+    if not boundaries:
+        return None
+    cut, _ = min(boundaries, key=lambda point: abs(2 * point[1] - total))
+    return messages[:cut], messages[cut:]
+
+
 def split_messages_for_compact(
     messages: list[Any],
     *,
@@ -463,10 +492,7 @@ def split_messages_for_compact(
     for idx, msg in enumerate(messages):
         msg_chars = _message_json_chars(msg)
         msg_tokens = token_counter.count_message_tokens(msg, model=model) if use_tokens else 0
-        for tid in _tool_result_ids(msg):
-            pending_tool_ids.discard(tid)
-        for tid in _tool_use_ids(msg):
-            pending_tool_ids.add(tid)
+        _update_pending_tools(pending_tool_ids, msg)
         cur_chars += msg_chars
         cur_tokens += msg_tokens
         over_limit = cur_tokens >= token_limit if use_tokens else cur_chars >= char_limit
@@ -658,6 +684,27 @@ def anthropic_message(text: str, *, model: str | None = None) -> dict[str, Any]:
         "stop_sequence": None,
         "usage": {"input_tokens": 0, "output_tokens": 0},
     }
+
+
+def empty_summary_diagnostics(payload: dict[str, Any]) -> str:
+    """Log only known protocol labels and usage, never free-form response data."""
+    reason = payload.get("stop_reason")
+    if reason not in ("end_turn", "stop_sequence", "tool_use", "max_tokens",
+                      "model_context_window_exceeded", "pause_turn", "refusal"):
+        reason = "unknown"
+    kinds = set()
+    for block in _content_blocks(payload):
+        kind = block.get("type") if isinstance(block, dict) else None
+        if kind not in ("text", "thinking", "redacted_thinking", "reasoning", "tool_use",
+                        "server_tool_use", "tool_result", "image", "document"):
+            kind = "other"
+        kinds.add(kind)
+    usage = payload.get("usage")
+    output_tokens = usage.get("output_tokens") if isinstance(usage, dict) else None
+    if not isinstance(output_tokens, int):
+        output_tokens = "unknown"
+    return (f"stop_reason={reason} block_types={','.join(sorted(kinds)) or 'none'} "
+            f"output_tokens={output_tokens}")
 
 
 def extract_anthropic_message_text(payload: Any) -> str:

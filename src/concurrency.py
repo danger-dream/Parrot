@@ -122,19 +122,15 @@ def _is_deleted_generation_locked(ch_key: str) -> bool:
 async def try_acquire(ch_key: str) -> bool:
     """非阻塞尝试占一个位置。成功 in_flight+=1，返回 True；满了返回 False。
 
-    禁用并发限制或渠道不限（max=0）时永远返回 True。
+    禁用并发限制或渠道不限（max=0）时仅跳过上限，不跳过计数：
+    release 仍需一一对应，热开限制后也要算上尚未退出的请求。
     """
     async with _slots_lock:
         with channel_state.mutation_lock, _slots_guard:
             if _is_deleted_generation_locked(ch_key):
                 return False
-            if not _enabled():
-                return True
             slot = _get_or_create_slot_locked(ch_key)
-            if slot.is_unlimited():
-                slot.in_flight += 1
-                return True
-            if slot.in_flight < slot.max_concurrent:
+            if not _enabled() or not slot.is_saturated():
                 slot.in_flight += 1
                 return True
     return False
@@ -207,7 +203,7 @@ async def _acquire_or_register_waiter(
             if _is_deleted_generation_locked(ch_key):
                 return None, None, False
             slot = _get_or_create_slot_locked(ch_key)
-            if slot.is_unlimited() or slot.in_flight < slot.max_concurrent:
+            if not _enabled() or not slot.is_saturated():
                 slot.in_flight += 1
                 return slot, None, True
             fut: asyncio.Future = asyncio.get_event_loop().create_future()

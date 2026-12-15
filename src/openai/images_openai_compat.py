@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import base64
+import json
 import mimetypes
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from python_multipart.exceptions import MultipartParseError
+from starlette.exceptions import HTTPException
+from starlette.formparsers import MultiPartException
 
-from .. import apikey_limiter, auth, errors, model_validation, model_mapping, model_state, image_catalog
+from .. import apikey_guard, apikey_limiter, auth, errors, model_validation, model_mapping, model_state, image_catalog
 from .images_simple import (
     _DEFAULTS,
+    _ImageParameterError,
     _json_error,
     _normalize_image_input,
     settings,
@@ -49,6 +54,7 @@ class _ParsedRequest:
     # Prepared once by runtime before paid attempts; never accepted from JSON.
     _api_edit_files: list | None = field(default=None, repr=False)
     requested_model: str | None = None
+    _recheck_key: Callable[[], None] | None = field(default=None, repr=False)
 
 
 # ── 公共小工具 ─────────────────────────────────────────────────────────────
@@ -62,25 +68,25 @@ def _bad_request(msg: str, *, param: str | None = None) -> JSONResponse:
 
 def _coerce_int(value: Any, *, field_name: str, minimum: int | None = None) -> int:
     if isinstance(value, bool):
-        raise ValueError(f"invalid {field_name}: must be a number")
+        raise _ImageParameterError(f"invalid {field_name}: must be a number")
     if isinstance(value, int):
         n = value
     elif isinstance(value, float):
         if not value.is_integer():
-            raise ValueError(f"invalid {field_name}: must be an integer")
+            raise _ImageParameterError(f"invalid {field_name}: must be an integer")
         n = int(value)
     elif isinstance(value, str):
         text = value.strip()
         if not text:
-            raise ValueError(f"invalid {field_name}: empty")
+            raise _ImageParameterError(f"invalid {field_name}: empty")
         try:
             n = int(text)
         except ValueError as exc:
-            raise ValueError(f"invalid {field_name}: {text!r}") from exc
+            raise _ImageParameterError(f"invalid {field_name}: {text!r}") from exc
     else:
-        raise ValueError(f"invalid {field_name}: unsupported type")
+        raise _ImageParameterError(f"invalid {field_name}: unsupported type")
     if minimum is not None and n < minimum:
-        raise ValueError(f"invalid {field_name}: must be >= {minimum}")
+        raise _ImageParameterError(f"invalid {field_name}: must be >= {minimum}")
     return n
 
 
@@ -93,7 +99,7 @@ def _coerce_bool(value: Any, *, field_name: str) -> bool:
             return True
         if text in {"false", "0", "no", "off"}:
             return False
-    raise ValueError(f"invalid {field_name}: must be a boolean")
+    raise _ImageParameterError(f"invalid {field_name}: must be a boolean")
 
 
 def _output_format_to_mime(fmt: str | None) -> str:
@@ -122,7 +128,7 @@ def _str_or_none(value: Any) -> str | None:
 
 async def _read_form_file(upload: Any, *, max_bytes: int, label: str) -> tuple[bytes, str]:
     if not hasattr(upload, "read"):
-        raise ValueError(f"invalid {label}: not a file")
+        raise _ImageParameterError(f"invalid {label}: not a file")
     raw = await upload.read(max_bytes + 1)
     if len(raw) > max_bytes:
         raise ValueError(f"{label} is too large; max {max_bytes} bytes")
@@ -147,13 +153,16 @@ async def _parse_body(request: Request, *, action: str, cfg: dict) -> _ParsedReq
     max_image_bytes = int(cfg.get("maxInputImageBytes") or _DEFAULTS["maxInputImageBytes"])
     ctype = (request.headers.get("content-type") or "").lower()
 
-    if ctype.startswith("multipart/form-data"):
-        await _parse_multipart(request, parsed=parsed, action=action, max_image_bytes=max_image_bytes)
-    else:
-        await _parse_json(request, parsed=parsed, action=action, max_image_bytes=max_image_bytes)
-
-    if action == "generate" and parsed.mask_url:
-        raise ValueError("mask requires the edits endpoint")
+    try:
+        if ctype.startswith("multipart/form-data"):
+            await _parse_multipart(request, parsed=parsed, action=action, max_image_bytes=max_image_bytes)
+        else:
+            await _parse_json(request, parsed=parsed, action=action, max_image_bytes=max_image_bytes)
+        if action == "generate" and parsed.mask_url:
+            raise _ImageParameterError("mask requires the edits endpoint")
+    except _ImageParameterError:
+        apikey_guard.mark_error("parameter", parsed.requested_model or "")
+        raise
 
     return parsed
 
@@ -161,12 +170,23 @@ async def _parse_body(request: Request, *, action: str, cfg: dict) -> _ParsedReq
 async def _parse_multipart(
     request: Request, *, parsed: _ParsedRequest, action: str, max_image_bytes: int,
 ) -> None:
-    form = await request.form()
+    try:
+        form = await request.form()
+    except (MultiPartException, MultipartParseError):
+        apikey_guard.mark_error("format")
+        raise
+    except HTTPException as exc:
+        # Starlette translates parser exceptions when running under an ASGI app.
+        if isinstance(exc.__context__, MultiPartException):
+            apikey_guard.mark_error("format")
+        raise
 
+    if isinstance(form.get("model"), str):
+        parsed.requested_model = form["model"].strip()
     prompt_val = form.get("prompt")
     if not isinstance(prompt_val, str):
         # multipart 也可能是 UploadFile；OpenAI 标准要求 string，拒掉。
-        raise ValueError("invalid prompt: must be a string")
+        raise _ImageParameterError("invalid prompt: must be a string")
     parsed.prompt = prompt_val.strip()
 
     parsed.stream = _coerce_bool(form.get("stream", False), field_name="stream")
@@ -236,13 +256,18 @@ async def _parse_json(
     ):
         raise
     except Exception as exc:
+        if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+            apikey_guard.mark_error("format")
         raise ValueError(f"invalid json: {exc}") from exc
     if not isinstance(body, dict):
+        apikey_guard.mark_error("format")
         raise ValueError("request body must be a JSON object")
 
+    if isinstance(body.get("model"), str):
+        parsed.requested_model = body["model"].strip()
     raw_prompt = body.get("prompt")
     if raw_prompt is not None and not isinstance(raw_prompt, str):
-        raise ValueError("invalid prompt: must be a string")
+        raise _ImageParameterError("invalid prompt: must be a string")
     parsed.prompt = (raw_prompt or "").strip()
 
     parsed.stream = _coerce_bool(body.get("stream", False), field_name="stream")
@@ -289,7 +314,7 @@ async def _parse_json(
                     _normalize_image_input(iu, max_bytes=max_image_bytes)
                 )
             elif raw_image.get("file_id"):
-                raise ValueError(
+                raise _ImageParameterError(
                     "image.file_id is not supported (use image.url instead)"
                 )
 
@@ -307,7 +332,7 @@ async def _parse_json(
                             _normalize_image_input(iu, max_bytes=max_image_bytes)
                         )
                     elif item.get("file_id"):
-                        raise ValueError(
+                        raise _ImageParameterError(
                             "images[].file_id is not supported (use images[].image_url instead)"
                         )
 
@@ -319,7 +344,7 @@ async def _parse_json(
         if isinstance(iu, str) and iu.strip():
             parsed.mask_url = _normalize_image_input(iu, max_bytes=max_image_bytes)
         elif mask.get("file_id"):
-            raise ValueError("mask.file_id is not supported (use mask.image_url instead)")
+            raise _ImageParameterError("mask.file_id is not supported (use mask.image_url instead)")
 
 
 # ── 主入口 ─────────────────────────────────────────────────────────────────
@@ -342,13 +367,16 @@ async def _run_handler(request: Request, *, action: str) -> JSONResponse:
     try:
         parsed = await _parse_body(request, action=action, cfg=cfg)
     except model_validation.ExplicitModelError as exc:
+        apikey_guard.mark_error("parameter")
         return _bad_request(exc.message, param=exc.param)
     except ValueError as exc:
         return _bad_request(str(exc))
 
     if not parsed.model:
+        apikey_guard.mark_error("parameter")
         return _bad_request("model is required", param="model")
     if not parsed.prompt:
+        apikey_guard.mark_error("parameter", parsed.model)
         return _bad_request("prompt is required", param="prompt")
 
     max_prompt = int(cfg.get("maxPromptChars") or _DEFAULTS["maxPromptChars"])
@@ -356,12 +384,14 @@ async def _run_handler(request: Request, *, action: str) -> JSONResponse:
         return _bad_request(f"prompt is too long; max {max_prompt} chars", param="prompt")
 
     if parsed.response_format not in _VALID_RESPONSE_FORMATS:
+        apikey_guard.mark_error("parameter", parsed.model)
         return _bad_request(
             f"invalid response_format {parsed.response_format!r}; must be one of {_VALID_RESPONSE_FORMATS}",
             param="response_format",
         )
 
     if action == "edit" and not parsed.input_images:
+        apikey_guard.mark_error("parameter", parsed.model)
         return _bad_request(
             "image is required for edits (use 'image' or 'images[]')",
             param="image",
@@ -372,6 +402,7 @@ async def _run_handler(request: Request, *, action: str) -> JSONResponse:
     # Both an explicitly granted alias and an explicitly granted real model work;
     # neither can bypass model/source disablement.
     if allowed_models and requested_model not in allowed_models and parsed.model not in allowed_models:
+        apikey_guard.mark_error("forbidden_model", requested_model)
         return _json_error(403, errors.ErrTypeOpenAI.PERMISSION, "model is not allowed for this API key")
     names = {parsed.model, requested_model}
     if not all(model_state.is_global_enabled(model) for model in names) and not any(
@@ -379,7 +410,10 @@ async def _run_handler(request: Request, *, action: str) -> JSONResponse:
         for source in image_catalog.sources() if source.model == parsed.model
     ):
         return _json_error(403, errors.ErrTypeOpenAI.PERMISSION, "image model is disabled")
-    if parsed.model not in image_catalog.models():
+    configured = image_catalog.models()
+    if parsed.model not in configured:
+        if configured and parsed.model == requested_model:
+            apikey_guard.mark_error("unknown_model", requested_model)
         return _bad_request("unknown image model; configure an image source or alias", param="model")
     from .images_runtime import execute
     try:

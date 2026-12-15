@@ -7,6 +7,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Request
 
+from src.apikey_guard_settings import DEFAULTS as GUARD_DEFAULTS
 from src.management_auth import Capability
 from src.management_control import ManagementContext, ManagementErrorCode
 
@@ -16,6 +17,7 @@ from ..schemas.base import DataEnvelope
 from ..schemas.system import (
     AffinitySettingsData, AffinitySettingsPatch,
     ApiKeyConcurrencySettingsData, ApiKeyConcurrencySettingsPatch,
+    ApiKeyGuardSettingsData, ApiKeyGuardSettingsPatch,
     CchSettingsData, CchSettingsPatch,
     ChannelSwitchSettingsData, ChannelSwitchSettingsPatch,
     ConcurrencySettingsData, ConcurrencySettingsPatch,
@@ -71,6 +73,7 @@ _AFFINITY = {"ttlMinutes": 30, "revision": "rev_example"}
 _CCH = {"mode": "disabled", "revision": "rev_example"}
 _CONCURRENCY = {"enabled": True, "queueWaitSeconds": 30, "defaultMaxConcurrent": 0, "revision": "rev_example"}
 _AK_CONCURRENCY = {"enabled": True, "defaultMaxConcurrent": 5, "defaultMaxQueue": 50, "defaultQueueWaitSeconds": 1800, "revision": "rev_example"}
+_AK_GUARD = {**GUARD_DEFAULTS, "revision": "rev_example"}
 _QUOTA = {"enabled": False, "intervalSeconds": 60, "thresholdPercent": 95, "revision": "rev_example"}
 _NOTIFICATIONS = {"enabled": True, "events": {"channelPermanent": True, "channelRecovered": True, "quotaDisabled": True, "quotaResumed": True, "quotaCooldown": True, "oauthRefreshed": True, "oauthRefreshFailed": True, "noChannels": True, "openaiStoreSaveFailed": True, "statusAlert": True, "appUpdate": True, "networkMonitor": True}, "revision": "rev_example"}
 _WS = {"responsesUpstreamWsForOAuth": False, "revision": "rev_example"}
@@ -157,6 +160,17 @@ def get_api_key_concurrency_settings(request: Request, context: ReadContext, con
 @router.patch("/settings/api-key-concurrency", operation_id="updateApiKeyConcurrencySettings", dependencies=[Depends(reject_unknown_query())], tags=["management-system"], response_model=DataEnvelope[ApiKeyConcurrencySettingsData], responses=_responses(_AK_CONCURRENCY))
 def update_api_key_concurrency_settings(body: ApiKeyConcurrencySettingsPatch, request: Request, context: WriteContext, controls: Controls, if_match: IfMatch = None):
     return DataEnvelope(data=_data(ApiKeyConcurrencySettingsData, controls.settings.update_api_key_concurrency(context, body.model_dump(exclude_unset=True), expected_revision=if_match)), meta=response_meta(request))
+
+
+@router.get("/settings/api-key-guard", operation_id="getApiKeyGuardSettings", dependencies=[Depends(reject_unknown_query())], tags=["management-system"], response_model=DataEnvelope[ApiKeyGuardSettingsData], responses=_responses(_AK_GUARD))
+def get_api_key_guard_settings(request: Request, context: ReadContext, controls: Controls):
+    return DataEnvelope(data=_data(ApiKeyGuardSettingsData, controls.settings.get(context, "api-key-guard")), meta=response_meta(request))
+
+
+@router.patch("/settings/api-key-guard", operation_id="updateApiKeyGuardSettings", dependencies=[Depends(reject_unknown_query())], tags=["management-system"], response_model=DataEnvelope[ApiKeyGuardSettingsData], responses=_responses(_AK_GUARD))
+def update_api_key_guard_settings(body: ApiKeyGuardSettingsPatch, request: Request, context: WriteContext, controls: Controls, if_match: IfMatch = None):
+    value = controls.settings.update_api_key_guard(context, body.model_dump(exclude_unset=True), expected_revision=if_match)
+    return DataEnvelope(data=_data(ApiKeyGuardSettingsData, value), meta=response_meta(request))
 
 
 @router.get("/settings/quota-monitor", operation_id="getQuotaMonitorSettings", dependencies=[Depends(reject_unknown_query())], tags=["management-system"], response_model=DataEnvelope[QuotaMonitorSettingsData], responses=_responses(_QUOTA))

@@ -41,7 +41,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from src import (
     __version__, drain,
-    affinity, apikey_limiter, auth, config, cooldown,
+    affinity, apikey_guard, apikey_limiter, auth, config, cooldown,
     errors, failover, fingerprint, image_db, json_bytes, load_balancing, log_db,
     model_mapping, model_metadata, model_pricing, model_state, model_validation, network,
     network_monitor, notifier, oauth_manager, probe, provider_usage, public_ip, request_body,
@@ -72,6 +72,7 @@ from src import mcp
 from src import webui_static
 from src.management_compression import ManagementCompressionMiddleware
 from src.model_registry import runtime as model_registry_runtime
+from src.openai import turn_queue
 from src.openai.codex_constants import codex_cli_version
 from src.openai.transform.guard import GuardError, guard_collection_fields
 from src.transform.cc_mimicry import (
@@ -946,6 +947,9 @@ class _DrainHttpMiddleware:
         key_lease: apikey_limiter.ApiKeyLease | None = None
         policy_body_guard = None
         response_started = False
+        response_status = 0
+        is_sse = False
+        observation = None
         released = False
         payload_bytes = next(
             (int(value) for name, value in scope.get("headers") or ()
@@ -970,10 +974,13 @@ class _DrainHttpMiddleware:
                     await drain_lease.aclose()
 
         async def send_wrapped(message: Message) -> None:
-            nonlocal response_started, payload_bytes
+            nonlocal response_started, payload_bytes, response_status, is_sse
             payload_bytes += len(message.get("body") or b"")
             if message.get("type") == "http.response.start":
                 response_started = True
+                response_status = message['status']
+                is_sse = any(k.lower() == b'content-type' and v.lower().startswith(b'text/event-stream')
+                             for k, v in message.get('headers', ()))
                 if key_lease is not None:
                     message = _with_asgi_response_headers(
                         message, key_lease.response_headers,
@@ -983,6 +990,11 @@ class _DrainHttpMiddleware:
                 message.get("type") == "http.response.body"
                 and not message.get("more_body", False)
             ):
+                if observation is not None:
+                    if observation.kind and 400 <= response_status < 500:
+                        await apikey_guard.failure(key_name, observation.kind, observation.model)
+                    elif 200 <= response_status < 300 and (not is_sse or observation.completed):
+                        await apikey_guard.success(key_name)
                 await release_all()
 
         async def send_error(response) -> None:
@@ -991,9 +1003,15 @@ class _DrainHttpMiddleware:
 
         try:
             request = Request(scope, receive=receive)
+            ingress = None
+            key_name = None
             if _is_api_key_limited_http_request(method, path):
                 key_name, _allowed_models, err = auth.validate(request.headers)
                 if not err and key_name:
+                    block = apikey_guard.restriction(key_name)
+                    if block is not None:
+                        await send_error(apikey_guard.http_response(block, anthropic=path == "/v1/messages"))
+                        return
                     from src import api_key_policy
                     ingress = {"/v1/messages": "anthropic", "/v1/chat/completions": "openai-chat",
                                "/v1/responses": "openai-responses"}.get(path)
@@ -1018,12 +1036,23 @@ class _DrainHttpMiddleware:
                     key_lease = await apikey_limiter.acquire(
                         key_name, request, receive=receive, **acquire_kwargs,
                     )
+                    if (block := apikey_guard.restriction(key_name)) is not None:
+                        await send_error(apikey_guard.http_response(block, anthropic=path == "/v1/messages"))
+                        return
             downstream_receive = (
                 key_lease.receive
                 if key_lease is not None and key_lease.receive is not None
                 else receive
             )
-            await self.app(scope, downstream_receive, send_wrapped)
+            if key_name and method.upper() == 'POST':
+                with apikey_guard.observation() as observation:
+                    if ingress:
+                        with turn_queue.http_client(downstream_receive) as client_receive:
+                            await self.app(scope, client_receive, send_wrapped)
+                    else:
+                        await self.app(scope, downstream_receive, send_wrapped)
+            else:
+                await self.app(scope, downstream_receive, send_wrapped)
         except _LocalModelPolicyDenied as exc:
             await send_error(exc.response)
         except ClientDisconnect:
@@ -1167,6 +1196,9 @@ async def list_models(request: Request):
         return errors.json_error_response(
             401, errors.ErrType.AUTH, err, headers=errors.NO_RETRY_HEADERS,
         )
+
+    if (block := apikey_guard.restriction(key_name)) is not None:
+        return apikey_guard.http_response(block, anthropic=True)
 
     from src import image_catalog, model_names
     scoped = auth.allowed_channels(key_name) is not None
@@ -1448,6 +1480,7 @@ async def proxy_messages(request: Request):
     start_time = time.time()
     start_monotonic = time.monotonic()
     request_id = str(uuid.uuid4())
+    apikey_guard.bind_request(request_id)
     client_ip = get_client_ip(request)
 
     # 1. API Key 验证
@@ -1461,6 +1494,8 @@ async def proxy_messages(request: Request):
     try:
         raw = await request_body.read_decoded_request_body(request)
     except request_body.RequestBodyDecodeError as exc:
+        if exc.status != 413:
+            apikey_guard.mark_error('format')
         return errors.json_error_response(
             exc.status,
             errors.ErrType.REQUEST_TOO_LARGE if exc.status == 413 else errors.ErrType.INVALID_REQUEST,
@@ -1471,12 +1506,14 @@ async def proxy_messages(request: Request):
     try:
         body = json_bytes.loads_utf8(raw) if raw else {}
     except Exception as e:
+        apikey_guard.mark_error('format')
         return errors.json_error_response(
             400, errors.ErrType.INVALID_REQUEST, f"invalid json: {e}",
             headers=errors.NO_RETRY_HEADERS,
         )
 
     if not isinstance(body, dict):
+        apikey_guard.mark_error('format')
         return errors.json_error_response(
             400, errors.ErrType.INVALID_REQUEST, "request body must be a JSON object",
             headers=errors.NO_RETRY_HEADERS,
@@ -1484,6 +1521,7 @@ async def proxy_messages(request: Request):
     try:
         body["model"] = model_validation.require_explicit_model(body)
     except model_validation.ExplicitModelError as exc:
+        apikey_guard.mark_error('parameter')
         return errors.json_error_response(
             400, errors.ErrType.INVALID_REQUEST, exc.message,
             headers=errors.NO_RETRY_HEADERS,
@@ -1496,6 +1534,8 @@ async def proxy_messages(request: Request):
     try:
         search_tool_policy.validate(body)
     except SearchPolicyError as exc:
+        if exc.code != 'search_policy_disabled':
+            apikey_guard.mark_error('parameter', body.get('model'))
         return errors.json_error_response(
             400, errors.ErrType.INVALID_REQUEST, exc.message,
             headers=errors.NO_RETRY_HEADERS,
@@ -1513,7 +1553,7 @@ async def proxy_messages(request: Request):
     #     - body.model 命中别名 → 改写成真实名（只解一层）
     #     - body.model 带 [1m]/-1m/context-1m → 剥 marker 后再给映射表二次机会
     #     后续白名单/调度/channel 全按真实名走；显式 1M 意图由私有字段单独传递。
-    model_mapping.apply_mapping(body, "anthropic")
+    model_mapping.apply_client_mapping(body, "anthropic")
     stripped_model = strip_context_1m_model_marker(body.get("model"))
     if stripped_model != body.get("model"):
         body["model"] = stripped_model
@@ -1551,6 +1591,7 @@ async def proxy_messages(request: Request):
 
     # 模型白名单检查：allowed_models 为空 = 无限制；非空则必须命中
     if allowed_models and not model_registry_runtime.permits(allowed_models, model):
+        apikey_guard.mark_error('forbidden_model', model)
         return errors.json_error_response(
             403, errors.ErrType.PERMISSION,
             f"Model '{model}' is not allowed for this API key "
@@ -1561,6 +1602,7 @@ async def proxy_messages(request: Request):
     try:
         guard_collection_fields(body, "messages", "tools")
     except GuardError as exc:
+        apikey_guard.mark_error('parameter', model)
         return errors.json_error_response(
             400, errors.ErrType.INVALID_REQUEST, exc.message,
             headers=errors.NO_RETRY_HEADERS,
@@ -1621,6 +1663,7 @@ async def proxy_messages(request: Request):
         from src import notifications
         from src.protocols import errors as protocol_errors
         failure = scheduler.route_failure(result, model, unknown=model_never_supported)
+        apikey_guard.mark_error(scheduler.client_error_kind(result, body, unknown=model_never_supported), model)
         if not skip_log:
             await asyncio.to_thread(
                 log_db.finish_error, request_id, failure.message, 0,

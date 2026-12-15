@@ -71,7 +71,7 @@ def validate(body: dict) -> None:
                 if key in source and (isinstance(source[key], bool) or not isinstance(source[key], int) or source[key] < (1 if key == "max_content_tokens" else 0)):
                     raise GuardError(400, "invalid_request_error", f"{key} must be a valid non-negative integer budget", param="tools")
         if category and settings.get(category + "Mode", "managed") == "disabled":
-            raise GuardError(400, "invalid_request_error", f"search_{category}_disabled: {category} search tools are disabled by Parrot policy", param="tools")
+            raise GuardError(400, "invalid_request_error", f"search_{category}_disabled: {category} search tools are disabled by Parrot policy", param="tools", code="search_policy_disabled")
 
 
 def needs_loop(body: dict) -> bool:

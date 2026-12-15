@@ -8,6 +8,8 @@ import json
 import uuid
 
 from .. import config, json_bytes, model_names, oauth_manager
+from ..model_registry.offers import can_disable_thinking, record_capabilities
+from ..model_registry.runtime import request_reasoning
 from ..oauth.zhipu import common as c, endpoint_routing, request_context, runtime, signing, project_tokens
 from ..oauth.zhipu.response import BusinessContext, BusinessStream
 from ..oauth_ids import account_key
@@ -51,9 +53,19 @@ class ZhipuOAuthChannel(ApiChannel):
                            else project_tokens.cached_token(current))
             if bound_token != token:
                 raise c.ZhipuError("model_request", "scope_invalidated")
-        if not current or resolved_model not in oauth_manager.account_model_selection(current)["effective_models"]:
+        selection = oauth_manager.account_model_selection(current) if current else None
+        if not selection or resolved_model not in selection["effective_models"]:
             raise guard.GuardError(400, "invalid_request_error", "Zhipu model unavailable for this account", param="model", scope="candidate")
+        record = next((r for r in selection["records"] if r.get("id") == resolved_model), {})
         source = request_context.ensure_request_context(copy.deepcopy(requested_body))
+        reasoning = request_reasoning(source, ingress_protocol)
+        off = reasoning.thinking == "off"
+        if off:
+            if not can_disable_thinking(self.provider, *record_capabilities(record)):
+                raise guard.GuardError(400, "invalid_request_error", "Unsupported Zhipu reasoning effort", param="reasoning_effort", scope="candidate")
+            if ingress_protocol == "responses":
+                # The Responses bridge accepts only the canonical off spelling.
+                source["reasoning"]["effort"] = "none"
         ctx = None
         if ingress_protocol == "chat":
             payload = chat_to_anthropic.translate_request(source)
@@ -74,7 +86,6 @@ class ZhipuOAuthChannel(ApiChannel):
         else:
             raise ValueError("Unsupported Zhipu ingress")
         payload = providers.filter_request_payload(self, payload, protocol="anthropic", bridge=ctx is not None)
-        record = next((r for r in oauth_manager.account_model_records(current) if r.get("id") == resolved_model), {})
         payload["model"] = record.get("upstreamId") or next(
             (model for model in current.get("models") or []
              if model_names.canonical_id(self.provider, model) == resolved_model), resolved_model)
@@ -82,8 +93,15 @@ class ZhipuOAuthChannel(ApiChannel):
         payload.setdefault("stream", False)
         # Explicit parameters are authoritative. Only adapt an explicitly chosen
         # reasoning level, never inject model-wide thinking/max token defaults.
-        effort = source.get("reasoning_effort") if ingress_protocol == "chat" else (source.get("reasoning") or {}).get("effort") if ingress_protocol == "responses" else None
-        if effort is not None:
+        if off:
+            payload["thinking"] = {"type": "disabled"}
+            output = payload.get("output_config")
+            if isinstance(output, dict) and "effort" in output:
+                output.pop("effort")
+                if not output:
+                    payload.pop("output_config")
+        elif ingress_protocol != "anthropic" and reasoning.effort is not None:
+            effort = reasoning.effort
             values = record.get("reasoningEfforts") or []
             if values and effort not in values:
                 raise guard.GuardError(400, "invalid_request_error", "Unsupported Zhipu reasoning effort", param="reasoning_effort", scope="candidate")
@@ -92,7 +110,7 @@ class ZhipuOAuthChannel(ApiChannel):
             # into a rejected request; answer without thinking instead.
             max_tokens = payload.get("max_tokens")
             small_output = isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens <= 1024
-            enabled = effort not in {"disabled", "none"} and not small_output
+            enabled = not small_output
             payload["thinking"] = {"type": "enabled" if enabled else "disabled"}
             if enabled and effort != "enabled":
                 payload["output_config"] = {**(payload.get("output_config") or {}), "effort": effort}

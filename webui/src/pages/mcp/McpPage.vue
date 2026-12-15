@@ -21,6 +21,7 @@ import Skeleton from '@/components/ui/Skeleton.vue'
 import StatusDot from '@/components/ui/StatusDot.vue'
 import Switch from '@/components/ui/Switch.vue'
 import { adoptServer, useResource, useSection } from '@/composables/useResource'
+import { keyBus } from '../keys/meta'
 import McpLogDetail from './McpLogDetail.vue'
 import { errorLabel, STATUS_LABEL, subjectOf, toolIcon, toolLabel, TOOLS } from './labels'
 
@@ -55,7 +56,8 @@ const state = computed(() => {
   if (!s.runtime.mounted) return { label: '装配失败', tone: 'orange' as const }
   return { label: '运行中', tone: 'green' as const }
 })
-const enabledTools = computed(() => TOOLS.filter((t) => data.value?.tools[t.name]).length)
+const tools = computed(() => TOOLS.filter((t) => typeof data.value?.tools[t.name] === 'boolean'))
+const enabledTools = computed(() => tools.value.filter((t) => data.value?.tools[t.name]).length)
 const endpoint = computed(() => `${window.location.origin}${data.value?.runtime.path || '/mcp'}`)
 const configJson = computed(() =>
   JSON.stringify({ mcpServers: { parrot: { type: 'http', url: endpoint.value, headers: { Authorization: 'Bearer <Parrot API Key>' } } } }, null, 2),
@@ -90,19 +92,29 @@ async function toggleTool(name: string, v: boolean): Promise<void> {
 }
 
 // ---- keys that may use MCP ----
-const keys = ref<{ keyId: string; name: string; enabled: boolean; allowMcp: boolean }[]>([])
-const keysLoaded = ref(false)
+type KeySummary = Pick<Schemas['ApiKeyData'], 'keyId' | 'name' | 'enabled' | 'allowMcp'>
+const keys = ref<KeySummary[] | null>(null)
+const keysErr = ref('')
+let keysSeq = 0
 async function loadKeys(): Promise<void> {
+  const current = ++keysSeq
+  keys.value = null
+  keysErr.value = ''
   try {
-    const r = await api.get<{ items: { keyId: string; name: string; enabled: boolean; allowMcp: boolean }[] }>('/api-keys', { pageSize: 200 })
-    keys.value = r.data.items || []
-  } catch {
-    keys.value = []
-  } finally {
-    keysLoaded.value = true
+    const all: KeySummary[] = []
+    for (let page = 1; ; page++) {
+      const r = await api.get<Schemas['ApiKeyListData']>('/api-keys', { page, pageSize: 200 })
+      if (current !== keysSeq) return
+      for (const { keyId, name, enabled, allowMcp } of r.data.items) all.push({ keyId, name, enabled, allowMcp })
+      if (!r.meta.hasNext) break
+    }
+    keys.value = all
+  } catch (err) {
+    if (current === keysSeq) keysErr.value = errorTitle(err)
   }
 }
-const mcpKeys = computed(() => keys.value.filter((k) => k.allowMcp))
+watch(() => keyBus.version, loadKeys)
+const mcpKeys = computed(() => keys.value?.filter((k) => k.allowMcp) ?? [])
 
 // ---- stats & logs ----
 const period = ref<'today' | 'month'>('today')
@@ -170,6 +182,7 @@ function go(dlt: number): void {
 }
 function refresh(): void {
   res.load()
+  loadKeys()
   loadStats()
   loadLogs()
 }
@@ -179,8 +192,8 @@ function openLog(l: Log): void {
 }
 const selected = computed(() => (inspector.open && inspector.key.startsWith('mcplog:') ? inspector.key.slice(7) : ''))
 
-const toolOptions = [{ value: '', label: '全部工具' }, ...TOOLS.map((t) => ({ value: t.name, label: t.label }))]
-const keyOptions = computed(() => [{ value: '', label: '全部 Key' }, ...keys.value.map((k) => ({ value: k.name, label: k.name }))])
+const toolOptions = computed(() => [{ value: '', label: '全部工具' }, ...tools.value.map((t) => ({ value: t.name, label: t.label }))])
+const keyOptions = computed(() => [{ value: '', label: '全部 Key' }, ...(keys.value ?? []).map((k) => ({ value: k.name, label: k.name }))])
 
 onMounted(() => {
   loadKeys()
@@ -208,7 +221,7 @@ onMounted(() => {
           <div class="status">
             <StatusDot :tone="state.tone" :size="10" :pulse="state.tone === 'green'" />
             <span class="st">{{ state.label }}</span>
-            <span class="faint">· 已启用 {{ enabledTools }}/{{ TOOLS.length }} 个工具</span>
+            <span class="faint">· 已启用 {{ enabledTools }}/{{ tools.length }} 个工具</span>
           </div>
           <p v-if="data.runtime.reason" class="warn"><TriangleAlert /> {{ data.runtime.reason }}</p>
           <dl class="kv">
@@ -217,8 +230,9 @@ onMounted(() => {
             <div><dt>媒体资源路径</dt><dd class="mono">{{ data.runtime.mediaPath }}</dd></div>
           </dl>
           <div class="keys">
-            <p class="kt">可以使用 MCP 的 API Key <span v-if="keysLoaded" class="faint">{{ mcpKeys.length }} 个</span></p>
-            <Skeleton v-if="!keysLoaded" h="26px" w="60%" r="999px" />
+            <p class="kt">已授权 MCP 的 API Key <span v-if="keys" class="faint">{{ mcpKeys.length }} 个</span></p>
+            <p v-if="keysErr" class="small c-red" role="alert">加载 API Key 失败：{{ keysErr }}</p>
+            <Skeleton v-else-if="!keys" h="26px" w="60%" r="999px" />
             <div v-else-if="mcpKeys.length" class="chips">
               <button v-for="k in mcpKeys" :key="k.keyId" type="button" class="chip" :class="{ off: !k.enabled }" @click="openApiKey(k.keyId)">
                 <KeyRound />{{ k.name }}<span v-if="!k.enabled" class="faint">（已停用）</span>
@@ -247,9 +261,9 @@ onMounted(() => {
 
     <Card title="工具" subtitle="关闭后，所有客户端都无法调用该工具；单个 Key 能用哪些工具在「下游 API Key」里设置">
       <template #icon><Puzzle /></template>
-      <div v-if="!data" class="tools"><Skeleton v-for="i in 6" :key="i" h="84px" r="10px" /></div>
+      <div v-if="!data" class="tools"><Skeleton v-for="t in TOOLS" :key="t.name" h="84px" r="10px" /></div>
       <div v-else class="tools">
-        <div v-for="t in TOOLS" :key="t.name" class="tool" :class="{ off: !data.tools[t.name] || !data.enabled }">
+        <div v-for="t in tools" :id="`tool-${t.name}`" :key="t.name" class="tool" :class="{ off: !data.tools[t.name] || !data.enabled || !data.runtime.mounted }">
           <span class="ti"><component :is="t.icon" /></span>
           <div class="tt">
             <p class="tn">{{ t.label }} <span class="mono faint">{{ t.name }}</span></p>
@@ -259,6 +273,7 @@ onMounted(() => {
         </div>
       </div>
       <p v-if="data && !data.enabled" class="note">MCP 总开关已关闭，工具开关暂不生效。</p>
+      <p v-else-if="data && !data.runtime.mounted" class="note">MCP 装配失败，工具暂不可用。</p>
     </Card>
 
     <SettingsSection
@@ -274,7 +289,7 @@ onMounted(() => {
         <Field inline label="媒体链接有效期" hint="工具返回的图片 / 视频链接多久后失效（1 分钟 – 7 天）">
           <NumberInput v-model="ttlMin" :min="1" :max="10080" unit="分钟" />
         </Field>
-        <Field inline label="请求体上限" hint="图片编辑需要上传图片，默认远高于 SDK 的 4 MB（1 – 256 MB）">
+        <Field inline label="请求体上限" hint="限制整个 JSON 请求体（1 – 256 MB），含内联图片。">
           <NumberInput v-model="bodyMb" :min="1" :max="256" unit="MB" />
         </Field>
       </template>
@@ -518,7 +533,7 @@ dd {
 }
 .tools {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
   gap: 10px;
   align-items: stretch;
 }

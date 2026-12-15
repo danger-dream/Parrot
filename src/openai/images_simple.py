@@ -79,10 +79,14 @@ def _build_headers(
     return headers
 
 
+class _ImageParameterError(ValueError):
+    """Invalid caller input, distinct from configured limits and I/O failures."""
+
+
 def _normalize_image_input(value: str, *, max_bytes: int) -> str:
     s = str(value or "").strip()
     if not s:
-        raise ValueError("image is required")
+        raise _ImageParameterError("image is required")
     if s.startswith("data:"):
         b64 = s.split(",", 1)[1] if "," in s else ""
         approx = len(b64) * 3 // 4
@@ -99,7 +103,7 @@ def _normalize_image_input(value: str, *, max_bytes: int) -> str:
     # 允许直接透传 http(s) 图片 URL。
     if s.startswith("http://") or s.startswith("https://"):
         return s
-    raise ValueError("image must be data URL, raw base64, or http(s) URL")
+    raise _ImageParameterError("image must be data URL, raw base64, or http(s) URL")
 
 
 async def _handle(request: Request, *, action: str) -> JSONResponse:

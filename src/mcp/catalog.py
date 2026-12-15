@@ -75,8 +75,7 @@ def source_kind(tool_name: str) -> str:
     return "video"
 
 
-# video_status 只按 request_id 查询已提交的任务，无法在选择上游上有意义；
-# 给它一个 source 参数会误导模型以为能指定模型。
+# video_status 按 request_id 查询既有任务，不能指定上游。
 _NO_SOURCE_TOOLS = frozenset({"video_status"})
 
 

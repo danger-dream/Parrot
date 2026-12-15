@@ -12,6 +12,7 @@ checkinOAuthQoderAccount
 clearAllAffinity
 clearAllChannelAffinity
 clearAllChannelErrors
+clearApiKeyProtection
 clearAllOAuthErrors
 clearChannelAffinity
 clearChannelErrors
@@ -57,6 +58,7 @@ executeOAuthZhipuAction
 getAffinitySettings
 getApiKey
 getApiKeyConcurrencySettings
+getApiKeyGuardSettings
 getApiKeyStats
 getCchSettings
 getChannel
@@ -211,6 +213,7 @@ unmuteStatusIncident
 updateAffinitySettings
 updateApiKey
 updateApiKeyConcurrencySettings
+updateApiKeyGuardSettings
 updateCchSettings
 updateChannel
 updateChannelCompatibility

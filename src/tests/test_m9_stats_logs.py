@@ -1183,6 +1183,7 @@ def test_logs_detail_with_execution_chain(m):
                                       outcome="local_web_tool_round", error_detail="executed 1 local web tool call(s), round=1")
     a2 = m["log_db"].record_retry_attempt(rid, 3, "api:B", "api", "claude-opus-4-7", time.time())
     time.sleep(0.01)
+    m["log_db"].update_retry_attempt(a2, session_wait_ms=51850, settle=False)
     m["log_db"].update_retry_attempt(a2, connect_ms=100, first_byte_ms=400, ended_at=time.time(),
                                      outcome="success", error_detail=None)
     m["log_db"].finish_success(rid, "api:B", "api", "claude-opus-4-7",
@@ -1198,6 +1199,7 @@ def test_logs_detail_with_execution_chain(m):
     assert "日志详情" in text
     assert rid in text
     assert "执行链 (3 次渠道尝试 / 2 个上游轮次)" in text
+    assert text.count("同会话排队") == 1 and m["ui"].fmt_ms(51850) in text
     assert "us-att" in text and "misaka-lax" in text
     assert "connect_error" in text and "dial timeout" in text
     assert "🔎 <b>尝试 2.</b>" in text

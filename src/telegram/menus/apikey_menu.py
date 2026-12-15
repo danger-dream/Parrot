@@ -8,6 +8,8 @@ callback_data 前缀：`ak:...`
   │    ├─ 自动生成            ak:add_auto:<short>
   │    └─ 自定义输入          ak:add_custom:<short>
   └─ 详情                   ak:view:<short>
+       ├─ 解除自动限制       ak:clear:<short>
+       │    └─ 确认解除       ak:clear_exec:<token>
        ├─ 重新生成 key       ak:regen:<short>
        │    └─ 确认覆盖       ak:regen_exec:<short>
        ├─ 自定义新 key       ak:rekey:<short>
@@ -24,6 +26,7 @@ callback_data 前缀：`ak:...`
   ak_add_name: 等待用户输入新 Key 名称
   ak_add_key_input: 等待用户输入新 Key 的自定义密钥
   ak_rekey_input: 等待用户输入已有 Key 的自定义新密钥
+  ak_clear_protection: 等待管理员确认解除指定 Key 的本次自动限制
 """
 
 from __future__ import annotations
@@ -35,8 +38,8 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from ...management_auth import AuthMethod, ManagementPrincipal
-from ...management_control import ManagementContext, ManagementError
-from ...management_control.apikey import ApiKeyControl, ApiKeySource
+from ...management_control import ManagementContext, ManagementError, ManagementErrorCode
+from ...management_control.apikey import ApiKeyControl, ApiKeyProtection, ApiKeySource
 from ...mcp.catalog import TOOL_NAMES as MCP_TOOL_ORDER
 from .. import menu_cache, states, ui
 from .sort_primitives import (
@@ -49,18 +52,20 @@ from .sort_primitives import (
 
 
 _CONTROL = ApiKeyControl()
+_CLEAR_STATE = "ak_clear_protection"
 
 
-def _clear_rekey_input(chat_id: int) -> None:
-    """Leave only the custom rekey flow; preserve another menu's state."""
+def _leave_key_prompt(chat_id: int, *, keep_confirmation: bool = False) -> None:
+    """Navigation cancels pending replacement input or protection confirmation only."""
     state = states.get_state(chat_id)
-    if state and state.get("action") == "ak_rekey_input":
+    if state and (state["action"] == "ak_rekey_input" or (
+        state["action"] == _CLEAR_STATE and not keep_confirmation
+    )):
         states.pop_state_if_current(chat_id, state["data"])
 
 
 def before_callback(chat_id: int, data: str) -> None:
-    """Navigation leaves the rekey prompt before any early menu return."""
-    _clear_rekey_input(chat_id)
+    _leave_key_prompt(chat_id, keep_confirmation=data.startswith("ak:clear_exec:"))
 
 
 def before_command(chat_id: int, text: str) -> None:
@@ -70,7 +75,7 @@ def before_command(chat_id: int, text: str) -> None:
     token = text.split(maxsplit=1)[0] if text.startswith("/") else ""
     if (re.fullmatch(r"/[A-Za-z0-9_]{1,32}(?:@[A-Za-z0-9_]+)?", token)
             and token.split("@", 1)[0].lower() != "/cancel"):
-        _clear_rekey_input(chat_id)
+        _leave_key_prompt(chat_id)
 
 
 def _control_context(chat_id: int = 0) -> ManagementContext:
@@ -98,6 +103,8 @@ def _entry_from_view(view) -> dict:
         "allowMcp": view.allow_mcp,
         "mcpTools": list(view.mcp_tools),
     }
+    if view.protection is not None:
+        entry["protection"] = view.protection
     if view.allowed_channels:
         entry["allowedChannels"] = list(view.allowed_channels)
         entry["channelBindingEnabled"] = view.channel_binding_enabled
@@ -160,6 +167,22 @@ def _fmt_allowed(allowed: list[str]) -> str:
     if not allowed:
         return "🎯 允许: <b>全部模型</b>（无限制）"
     return f"🎯 允许: <b>{len(allowed)}</b> 个模型"
+
+
+def _protection_text(state: ApiKeyProtection) -> str:
+    status = "🔴 永久禁用" if state.permanent else "🟠 自动暂停"
+    rule = (f"重复错误 {state.count}/{state.total} 次" if state.rule == "repeated"
+            else f"连续错误 {state.count} 次")
+    pattern = "%Y-%m-%d %H:%M:%S"
+    triggered = ui.fmt_bjt_ts(state.triggered_at / 1000, pattern)
+    # Show the first whole second at which requests can resume, as in the 429.
+    expiry = ("需管理员解除" if state.until is None
+              else "解禁 " + ui.fmt_bjt_ts((state.until + 999) // 1000, pattern))
+    return (
+        f"<b>{status}</b> · 第 {state.level} 次处罚 · {rule}\n"
+        f"原因：{ui.escape_html(state.reason)}\n"
+        f"触发 {triggered} · {expiry}（北京时间）"
+    )
 
 
 def _fmt_duration(seconds: int) -> str:
@@ -437,7 +460,7 @@ def _render_list(page: int = 1, *, snapshot: dict | None = None,
         for key in agg:
             agg[key] += int(stats.get(key, 0) or 0)
     active = sum(1 for n in names if per[n]["total"] > 0)
-    disabled = sum(1 for n in names if isinstance(keys.get(n), dict) and keys[n].get("enabled") is False)
+    disabled = sum(1 for item in listed if not item.enabled or item.protection)
     idle = total - active
     agg_prompt = ui.prompt_total(agg["input"], agg["cache_creation"], agg["cache_read"])
 
@@ -476,14 +499,19 @@ def _render_list(page: int = 1, *, snapshot: dict | None = None,
             mcp = bool(entry.get("allowMcp"))
             key_enabled = entry.get("enabled") is not False
         s = per[name]
+        protection = keys[name].get("protection")
         if not key_enabled:
             dot = "⛔"
+        elif protection:
+            dot = "🔴" if protection.permanent else "🟠"
         elif not period_ready:
             dot = "⏳"
         else:
             dot = "🟢" if s["total"] > 0 else "⚪"
         lines.append(f"{i}. {dot} <b>{ui.escape_html(name)}</b>")
         lines.append(f"Key: <code>{ui.escape_html(key_str)}</code>")
+        if protection:
+            lines.append(_protection_text(protection))
         lines.append(f"🏷️ {_perm_summary_short(allowed, img, video, key_enabled, mcp)}")
         lines.append(f"🚦 限流: <code>{ui.escape_html(_limit_brief(name))}</code>")
         if not period_ready:
@@ -650,6 +678,7 @@ def _render_detail(name: str, page: int = 1, *,
     mcp_enabled = bool(entry.get("allowMcp"))
     mcp_selected = [str(item) for item in (entry.get("mcpTools") or []) if isinstance(item, str)]
     key_enabled = entry.get("enabled") is not False
+    protection = entry.get("protection")
 
     since_ts = _month_start_ts()
     period_read = menu_cache.PERIOD_STATS.peek(("period", int(since_ts)))
@@ -665,16 +694,22 @@ def _render_detail(name: str, page: int = 1, *,
     dot = "⏳ 统计初始化中" if stats_loading else ("🟢 活跃" if active else "⚪ 闲置")
 
     lines = [
-        f"🔑 <b>{ui.escape_html(name)}</b>  {dot}",
+        f"🔑 <b>{ui.escape_html(name)}</b>" + ("" if protection else f"  {dot}"),
         "",
         f"Key: <code>{ui.escape_html(key_str)}</code>",
         "",
-        f"状态: <code>{'enabled' if key_enabled else 'disabled'}</code>",
+    ]
+    if protection:
+        lines.append(_protection_text(protection))
+        lines.append(f"管理开关: <code>{'已启用' if key_enabled else '手动停用'}</code>")
+    else:
+        lines.append(f"状态: <code>{'enabled' if key_enabled else 'disabled'}</code>")
+    lines.extend([
         f"🎯 模型: <code>{'全部模型（无限制）' if not allowed else str(len(allowed)) + ' 个白名单'}</code>",
         f"🖼 图片接口: <code>{'允许' if img else '禁止'}</code>",
         f"🎬 视频接口: <code>{'允许' if video else '禁止（默认）'}</code>",
         f"🚦 Key 限流: <code>{ui.escape_html(_limit_brief(name))}</code>",
-    ]
+    ])
     if entry.get("allowedChannels"):
         lines.append(("🔗 绑定渠道: " if view_binding_enabled(entry) else "🔗 已选渠道（绑定关闭）: ") + ", ".join(
             f"<code>{ui.escape_html(str(source))}</code>"
@@ -751,6 +786,8 @@ def _render_detail(name: str, page: int = 1, *,
         [ui.btn("◀ 返回列表", _page_callback(page)),
          ui.btn("🏠 主菜单", "menu:main")],
     ]
+    if protection:
+        rows.insert(0, [ui.btn("🔓 解除自动限制", f"ak:clear:{payload}")])
     return ui.truncate("\n".join(lines)), ui.inline_kb(rows)
 
 
@@ -883,6 +920,76 @@ def on_view(chat_id: int, message_id: int, cb_id: str, short: str, page: int = 1
         chat_id, message_id, name, page, start_view=True,
     ):
         ui.answer_cb(cb_id, "API Key 不存在")
+
+
+# ─── 解除异常请求保护 ──────────────────────────────────────────────
+
+def on_clear_confirm(chat_id: int, message_id: int, cb_id: str, short: str, page: int) -> None:
+    if not ui.is_admin(chat_id):
+        ui.answer_cb(cb_id, "⛔ 无权限")
+        return
+    name = _name_of(short)
+    if not name:
+        ui.answer_cb(cb_id, "按钮已过期，请刷新列表")
+        return
+    try:
+        view = _CONTROL.get_api_key(_control_context(chat_id), name, include_stats=False)
+    except ManagementError:
+        ui.answer_cb(cb_id, "无法读取此 Key，请刷新列表")
+        return
+    if not view.protection:
+        ui.answer_cb(cb_id, "此 Key 已没有自动限制")
+        _edit_cached_detail(chat_id, message_id, name, page)
+        return
+
+    # Keep the confirmed target server-side, bound to this chat, message and
+    # single-use prompt. The full Key value is neither needed nor stored here.
+    token = secrets.token_urlsafe(12)
+    states.set_state(chat_id, _CLEAR_STATE, {
+        "token": token, "message_id": message_id, "page": page, "name": name,
+        "revision": view.revision, "restriction_id": view.protection.id,
+    })
+    effect = "管理开关保持启用。" if view.enabled else "此 Key 仍将保持手动停用。"
+    ui.answer_cb(cb_id)
+    ui.edit(
+        chat_id, message_id,
+        f"确认解除 <b>{ui.escape_html(name)}</b> 的自动限制？\n\n"
+        f"{_protection_text(view.protection)}\n\n"
+        f"异常计数和处罚级别将清零，原有请求记录保留。{effect}",
+        reply_markup=ui.inline_kb([[
+            ui.btn("✅ 确认解除", f"ak:clear_exec:{token}"),
+            ui.btn("❌ 取消", f"ak:view:{_callback_payload(short, page)}"),
+        ]]),
+    )
+
+
+def on_clear_exec(chat_id: int, message_id: int, cb_id: str, token: str) -> None:
+    if not ui.is_admin(chat_id):
+        ui.answer_cb(cb_id, "⛔ 无权限")
+        return
+    state = states.get_state(chat_id)
+    data = state["data"] if state and state["action"] == _CLEAR_STATE else None
+    if (not data or data["token"] != token or data["message_id"] != message_id
+            or not states.pop_state_if_current(chat_id, data)):
+        ui.answer_cb(cb_id, "确认已过期，请返回详情重新确认", show_alert=True)
+        return
+    name, page = data["name"], data["page"]
+    try:
+        result = _CONTROL.clear_api_key_protection(
+            _control_context(chat_id), name,
+            restriction_id=data["restriction_id"], if_match=data["revision"],
+        )
+    except ManagementError as exc:
+        if exc.code not in (ManagementErrorCode.STATE_CONFLICT, ManagementErrorCode.REVISION_CONFLICT,
+                            ManagementErrorCode.RESOURCE_NOT_FOUND):
+            ui.answer_cb(cb_id, "无法解除自动限制，请检查权限后重试", show_alert=True)
+            return
+        ui.answer_cb(cb_id, "Key 或限制已变更，未执行解除", show_alert=True)
+    else:
+        note = "" if result.enabled else "，仍为手动停用"
+        ui.answer_cb(cb_id, f"已解除自动限制，处罚级别已清零{note}")
+    if not _edit_cached_detail(chat_id, message_id, name, page, start_view=True):
+        show(chat_id, message_id, page=page)
 
 
 # ─── 添加 ─────────────────────────────────────────────────────────
@@ -1213,31 +1320,45 @@ def _render_mcp_tools_edit(name: str, checked: set[str]) -> tuple[str, dict]:
     return "\n".join(lines), ui.inline_kb(rows)
 
 
-def on_mcp_tools_enter(chat_id: int, message_id: int, cb_id: str, short: str) -> None:
-    ui.answer_cb(cb_id)
+def on_mcp_tools_enter(
+    chat_id: int, message_id: int, cb_id: str, short: str, page: int = 1, *, conflict: bool = False,
+) -> None:
     name = _name_of(short)
-    entry = _get_entry(name) if name else None
-    if entry is None:
+    try:
+        view = _CONTROL.get_api_key(_control_context(chat_id), name, include_stats=False) if name else None
+    except ManagementError:
+        view = None
+    if view is None:
         ui.answer_cb(cb_id, "未找到 Key")
+        show(chat_id, message_id, page=page)
         return
-    checked = {str(item) for item in (entry.get("mcpTools") or []) if isinstance(item, str)}
-    states.set_state(chat_id, _MCP_STATE, {"name": name, "checked": sorted(checked)})
+    if conflict:
+        ui.answer_cb(cb_id, "Key 已变更，本次未保存。已加载最新授权，请重新选择。", show_alert=True)
+    else:
+        ui.answer_cb(cb_id)
+    # 勾选与版本必须来自同一快照；切换和清空只修改草稿，不能刷新版本。
+    checked = set(view.mcp_tools)
+    states.set_state(chat_id, _MCP_STATE, {
+        "name": name, "checked": sorted(checked), "revision": view.revision,
+        "page": page, "message_id": message_id,
+    })
     text, kb = _render_mcp_tools_edit(name, checked)
     ui.edit(chat_id, message_id, text, reply_markup=kb)
 
 
-def _resume_mcp_state(chat_id: int, short: str) -> dict | None:
+def _resume_mcp_state(chat_id: int, message_id: int, short: str) -> dict | None:
     state = states.get_state(chat_id)
     if not state or state.get("action") != _MCP_STATE:
         return None
     data = state.get("data") or {}
-    if data.get("name") != _name_of(short):
+    if (data.get("name") != _name_of(short) or data.get("message_id") != message_id
+            or not data.get("revision")):
         return None
     return data
 
 
 def on_mcp_tool_toggle(chat_id: int, message_id: int, cb_id: str, short: str, idx_str: str) -> None:
-    data = _resume_mcp_state(chat_id, short)
+    data = _resume_mcp_state(chat_id, message_id, short)
     if data is None:
         ui.answer_cb(cb_id, "会话已过期")
         return
@@ -1259,7 +1380,7 @@ def on_mcp_tool_toggle(chat_id: int, message_id: int, cb_id: str, short: str, id
 
 
 def on_mcp_tools_clear(chat_id: int, message_id: int, cb_id: str, short: str) -> None:
-    data = _resume_mcp_state(chat_id, short)
+    data = _resume_mcp_state(chat_id, message_id, short)
     if data is None:
         ui.answer_cb(cb_id, "会话已过期")
         return
@@ -1271,34 +1392,46 @@ def on_mcp_tools_clear(chat_id: int, message_id: int, cb_id: str, short: str) ->
 
 
 def on_mcp_tools_save(chat_id: int, message_id: int, cb_id: str, short: str) -> None:
-    data = _resume_mcp_state(chat_id, short)
+    data = _resume_mcp_state(chat_id, message_id, short)
     if data is None:
         ui.answer_cb(cb_id, "会话已过期")
         return
-    name = data["name"]
+    name, page = data["name"], data["page"]
     checked = sorted(set(data.get("checked") or []))
     states.pop_state(chat_id)
     try:
         _CONTROL.update_api_key(
-            _control_context(chat_id), name, changes={"mcp_tools": checked},
+            _control_context(chat_id), name, changes={"mcp_tools": checked}, if_match=data["revision"],
         )
+    except ManagementError as exc:
+        if exc.code == ManagementErrorCode.REVISION_CONFLICT:
+            on_mcp_tools_enter(chat_id, message_id, cb_id, short, page, conflict=True)
+            return
+        message = "Key 已删除，未保存" if exc.code == ManagementErrorCode.RESOURCE_NOT_FOUND else "保存失败，请重试"
+        ui.answer_cb(cb_id, message, show_alert=True)
+        show(chat_id, message_id, page=page)
+        return
     except Exception as exc:
         ui.answer_cb(cb_id, "保存失败")
         ui.edit(chat_id, message_id,
                 f"❌ 保存失败：{ui.escape_html(str(exc))}",
-                reply_markup=ui.inline_kb([[ui.btn("◀ 返回详情", f"ak:view:{_callback_payload(short)}")]]))
+                reply_markup=ui.inline_kb([[ui.btn("◀ 返回详情", f"ak:view:{_callback_payload(short, page)}")]]))
         return
     ui.answer_cb(cb_id, "已保存")
-    _edit_cached_detail(chat_id, message_id, name)
+    if not _edit_cached_detail(chat_id, message_id, name, page):
+        show(chat_id, message_id, page=page)
 
 
 def on_mcp_tools_cancel(chat_id: int, message_id: int, cb_id: str, short: str) -> None:
+    data = _resume_mcp_state(chat_id, message_id, short)
+    if data is None:
+        ui.answer_cb(cb_id, "会话已过期")
+        show(chat_id, message_id)
+        return
     states.pop_state(chat_id)
     ui.answer_cb(cb_id)
-    name = _name_of(short)
-    if not name:
-        return
-    _edit_cached_detail(chat_id, message_id, name)
+    if not _edit_cached_detail(chat_id, message_id, data["name"], data["page"]):
+        show(chat_id, message_id, page=data["page"])
 
 
 # ─── API Key 限流设置 ─────────────────────────────────────────────
@@ -1850,6 +1983,13 @@ def handle_callback(chat_id: int, message_id: int, cb_id: str, data: str) -> boo
         short, page = _split_short_page(data.split(":", 2)[2])
         on_view(chat_id, message_id, cb_id, short, page)
         return True
+    if data.startswith("ak:clear:"):
+        short, page = _split_short_page(data.split(":", 2)[2])
+        on_clear_confirm(chat_id, message_id, cb_id, short, page)
+        return True
+    if data.startswith("ak:clear_exec:"):
+        on_clear_exec(chat_id, message_id, cb_id, data.split(":", 2)[2])
+        return True
     if data.startswith("ak:regen_exec:"):
         short, page = _split_short_page(data.split(":", 2)[2])
         on_regen_exec(chat_id, message_id, cb_id, short, page)
@@ -1903,8 +2043,8 @@ def handle_callback(chat_id: int, message_id: int, cb_id: str, data: str) -> boo
         on_mcp_tools_cancel(chat_id, message_id, cb_id, data.split(":", 2)[2])
         return True
     if data.startswith("ak:mt:"):
-        short, _page = _split_short_page(data.split(":", 2)[2])
-        on_mcp_tools_enter(chat_id, message_id, cb_id, short)
+        short, page = _split_short_page(data.split(":", 2)[2])
+        on_mcp_tools_enter(chat_id, message_id, cb_id, short, page)
         return True
 
     # API Key 限流
@@ -1952,10 +2092,11 @@ def handle_callback(chat_id: int, message_id: int, cb_id: str, data: str) -> boo
 
 def handle_text_state(chat_id: int, action: str, text: str) -> bool:
     """返回 True 表示本模块消费了该输入。"""
-    if (action == "ak_rekey_input" and text.startswith("/")
+    if (action in ("ak_rekey_input", _CLEAR_STATE) and text.startswith("/")
             and text.split()[0].split("@", 1)[0].lower() == "/cancel"):
-        _clear_rekey_input(chat_id)
-        ui.send(chat_id, "✅ 已取消自定义新 key。发送 /keys 返回 API Key 列表。")
+        _leave_key_prompt(chat_id)
+        label = "解除自动限制" if action == _CLEAR_STATE else "自定义新 key"
+        ui.send(chat_id, f"✅ 已取消{label}。发送 /keys 返回 API Key 列表。")
         return True
     if action.startswith(_LIMIT_STATE_PREFIX):
         on_limit_input(chat_id, action, text)

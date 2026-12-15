@@ -169,6 +169,13 @@ def apply_default(body: dict, ingress: str) -> None:
         body["model"] = default
 
 
+def apply_client_mapping(body: dict, ingress: str) -> None:
+    """Only the mapping applied at ingress may identify a request as an alias."""
+    body.pop("_parrot_model_alias", None)
+    body.pop("_parrot_model_alias_target", None)
+    apply_mapping(body, ingress)
+
+
 def apply_mapping(body: dict, ingress: str) -> Optional[tuple[str, str]]:
     """按 ingress 的映射把 body.model 从别名改写为真实名(**只解一层**)。
 

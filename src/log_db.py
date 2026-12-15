@@ -270,6 +270,7 @@ def _schema_sql() -> str:
       total_ms        INTEGER,
       -- Outer channel-attempt display duration; never added to round total.
       attempt_elapsed_ms INTEGER,
+      session_wait_ms INTEGER,
       ended_at        REAL,
       outcome         TEXT,
       error_detail    TEXT,
@@ -754,6 +755,7 @@ def _ensure_migrations(conn: sqlite3.Connection) -> None:
         for col in (
             "idle_ms",
             "attempt_elapsed_ms",
+            "session_wait_ms",
             "request_upload_ms",
             "response_headers_wait_ms",
             "response_body_first_byte_wait_ms",
@@ -2195,6 +2197,9 @@ def release_finished_event(request_id: str) -> None:
                 (held.status, held.finished_at, root_request_id),
             )
             conn.commit()
+    if not held.final and held.status == "success":
+        from . import apikey_guard
+        apikey_guard.mark_completed(root_request_id)
     if request_events.active():
         _publish_request_event("finished", {"id": root_request_id, "month": held.db.month})
 
@@ -2767,6 +2772,7 @@ def update_retry_attempt(
     settle: bool = True,
     error_rule_id: str | None = None,
     error_category: str | None = None,
+    session_wait_ms: int | None = None,
 ) -> None:
     fields, vals = [], []
     if final_round_id is not None:
@@ -2781,6 +2787,7 @@ def update_retry_attempt(
     for name, value in (
         ("idle_ms", idle_ms),
         ("attempt_elapsed_ms", attempt_elapsed_ms),
+        ("session_wait_ms", session_wait_ms),
         ("request_upload_ms", request_upload_ms),
         ("response_headers_wait_ms", response_headers_wait_ms),
         ("response_body_first_byte_wait_ms", response_body_first_byte_wait_ms),
@@ -3737,6 +3744,9 @@ def finish_managed_search_request(
                 (response_body, handle.request_id),
             )
         conn.commit()
+    if status == "success":
+        from . import apikey_guard
+        apikey_guard.mark_completed(handle.request_id)
     _announce_finished(handle, final=True)
 
 
@@ -3840,6 +3850,9 @@ def finish_success(
         conn.commit()
         if _request_handles.get(handle.request_id) == handle:
             _release_request_handle(handle.request_id)
+    if round_status == "success":
+        from . import apikey_guard
+        apikey_guard.mark_completed(handle.request_id)
     _announce_finished(handle)
 
     if actual_model or model_signal_conflict:

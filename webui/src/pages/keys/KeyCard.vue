@@ -7,7 +7,7 @@ import StatusDot from '@/components/ui/StatusDot.vue'
 import StatsLines from '@/pages/channels/StatsLines.vue'
 import { toUsage } from '@/pages/channels/meta'
 import KeySecret from './KeySecret.vue'
-import { keySecret, limitBrief, type ApiKey } from './meta'
+import { keySecret, limitBrief, protectionInfo, type ApiKey } from './meta'
 
 const props = defineProps<{
   k: ApiKey
@@ -21,8 +21,10 @@ const emit = defineEmits<{ open: []; dragstart: [e: PointerEvent] }>()
 
 const inFlight = computed(() => props.live?.inFlight ?? props.k.limiter.inFlight)
 const waiting = computed(() => props.live?.waiting ?? props.k.limiter.waiting)
+const protection = computed(() => protectionInfo(props.k))
 const status = computed(() => {
-  if (!props.k.enabled) return { text: '已停用', tone: 'red' as const }
+  if (protection.value) return protection.value
+  if (!props.k.enabled) return { text: '手动停用', tone: 'red' as const }
   if (inFlight.value || waiting.value) return { text: '使用中', tone: 'blue' as const }
   if (props.k.monthStats.total) return { text: '活跃', tone: 'green' as const }
   return { text: '闲置', tone: 'gray' as const }
@@ -68,6 +70,8 @@ const usage = computed(() => toUsage(props.k.monthStats))
     </div>
 
     <KeySecret :secret="keySecret(k)" :masked="k.maskedHint" />
+
+    <p v-if="protection" class="limit protection">{{ protection.summary }}</p>
 
     <div class="perms">
       <Badge v-for="p in perms" :key="p.text" :tone="p.tone">{{ p.text }}</Badge>
@@ -134,6 +138,7 @@ const usage = computed(() => toUsage(props.k.monthStats))
 .t-green { color: var(--green); }
 .t-blue { color: var(--blue); }
 .t-red { color: var(--red); }
+.t-orange { color: var(--text-orange); }
 .t-gray { color: var(--text-3); }
 .handle {
   display: grid;
@@ -169,6 +174,10 @@ const usage = computed(() => toUsage(props.k.monthStats))
   gap: 8px;
   font-size: 12px;
   min-width: 0;
+}
+.protection {
+  overflow-wrap: anywhere;
+  color: var(--text-2);
 }
 .lbl {
   width: 40px;

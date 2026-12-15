@@ -54,6 +54,19 @@ OAuth 备用模型已退役。普通对话只使用账户 `models` 的成功同�
     "maxQueuedBodySpoolBytes": 2147483648        // 全进程临时磁盘上限 2 GiB
   },
 
+  // ─── 下游 API Key 异常保护（数值均为整数） ───
+  "apiKeyGuard": {
+    "enabled": true,
+    "span": 1,                   // 连续错误统计窗口，1–60 分钟
+    "warn": 5,                   // 连续错误提醒次数，1–9999，必须小于 stop
+    "stop": 10,                  // 连续错误暂停次数，2–10000
+    "window": 5,                 // 同模型同类错误统计窗口，1–1440 分钟
+    "hits": 20,                  // 同模型同类错误提醒次数，2–10000
+    "percent": 50,               // 同时达到 hits 和该占比才暂停，1–100（%）
+    "stages": [5, 30, 120],      // 临时暂停 1–8 档，每档 1–43200 分钟，后档不短于前档
+    "reset": 24                  // 暂停次数清零间隔，1–8760 小时，必须长于最长一档
+  },
+
   // ─── OAuth 账户列表 ───
   "oauthAccounts": [
     {
@@ -396,6 +409,12 @@ OAuth 备用模型已退役。普通对话只使用账户 `models` 的成功同�
 待回放 body 不会全部常驻内存：单请求累计正文超过 `queuedBodySpoolThresholdBytes`（默认 1 MiB）时，已缓存和后续正文会迁移到数据目录下固定的 `queued-body-spool/` 私有临时目录。`defaultMaxQueuedBodyBytesPerKey` / `maxQueuedBodyBytes` 继续限制单 Key / 全进程的内存正文与 ASGI 事件开销；`defaultMaxQueuedBodySpoolBytesPerKey` / `maxQueuedBodySpoolBytes` 独立限制临时磁盘，单 Key 还可用 `limits.maxQueuedBodySpoolBytes` 覆盖。任一聚合资源达到上限均返回 429 并带 `Retry-After`；旧配置名 `maxQueuedBodyBytesTotal` 仅在没有公开键 `maxQueuedBodyBytes` 时作为兼容回退。请求获得并发槽位、缓存事件回放完毕后，后续 body 由下游直接读取；成功、异常、等待超时、任务取消、客户端断开、热禁用及 FIFO handoff 都会归零 accounting，并关闭、删除临时文件。
 
 ## 2.2 字段语义详解
+
+### API Key 异常保护 `apiKeyGuard`
+
+在「系统设置 → 并发与额度 → API Key 异常保护」按组保存，立即用于之后的判断。每把下游 Key 独立计数，只统计可归责于调用方的参数、格式、模型和权限错误；上游故障、限流和取消的请求不计入。成功调用打断连续错误，不清除重复错误窗口。重复错误占比的分子为同一模型的同类错误数，分母为窗口内这把 Key 对所有模型的成功调用和可归责错误总数。
+
+暂停对整把 Key 生效。`stages` 只列临时暂停时长，用完这些档位后再次触发即永久禁用，需管理员解除。自上一次暂停开始满 `reset` 小时未再触发，下次从首档开始。修改参数不改变既有暂停期限；关闭保护停止新增限制，不会解除已有暂停或永久禁用。
 
 ### Antigravity OAuth 渠道开关
 

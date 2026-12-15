@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Boxes, Eye, EyeOff, Power, PowerOff, RefreshCw, X } from '@lucide/vue'
+import { Boxes, Eye, EyeOff, Power, PowerOff, RefreshCw, TriangleAlert, X } from '@lucide/vue'
 import { api, ApiError, type Schemas } from '@/api/client'
 import { openModel } from '@/links'
 import { refreshCatalog } from '@/stores/catalog'
@@ -17,7 +17,7 @@ import Skeleton from '@/components/ui/Skeleton.vue'
 import Empty from '@/components/ui/Empty.vue'
 import ModelRow from './ModelRow.vue'
 import { runMetadataSync } from './metadataSync'
-import { displayStatus, fetchAll, loadModels, modelStore, providerLabel, sourceName, statusRank, statusSortLabel, type ModelData } from './shared'
+import { displayStatus, fetchAll, loadModels, modelStore, providerLabel, sourceName, sourceReady, statusRank, statusSortLabel, type ModelData } from './shared'
 
 const RegistryPanel = defineAsyncComponent(() => import('./RegistryPanel.vue'))
 
@@ -272,6 +272,13 @@ async function syncAll(): Promise<void> {
   if (ok) loadModels(true)
 }
 
+const unavailableCompression = computed(() => {
+  const id = modelStore.compression?.modelId
+  if (!id || !modelStore.loaded || modelStore.error) return ''
+  const model = modelStore.models.find((m) => m.modelId === id) ?? modelStore.models.find((m) => m.aliases?.includes(id))
+  return model?.sources?.some(sourceReady) ? '' : id
+})
+
 const selectedId = computed(() => (inspector.open && inspector.key.startsWith('model:') ? inspector.key.slice(6) : ''))
 </script>
 
@@ -293,6 +300,10 @@ const selectedId = computed(() => (inspector.open && inspector.key.startsWith('m
     </template>
 
     <template v-if="tab === 'list'">
+      <div v-if="unavailableCompression" class="compression-notice" role="status">
+        <TriangleAlert :size="15" />
+        <span>压缩模型 <strong>{{ unavailableCompression }}</strong> 暂无可用来源，将尝试用原模型压缩。可在其他可用模型的详情中改选。</span>
+      </div>
       <Transition name="bar">
         <div v-if="selected.length" class="bulk">
           <span class="bulk-n">已选 {{ selected.length }} 个</span>
@@ -360,6 +371,22 @@ const selectedId = computed(() => (inspector.open && inspector.key.startsWith('m
 <style scoped>
 .spacer {
   flex: 1;
+}
+.compression-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--orange) 12%, transparent);
+  color: var(--text-2);
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+.compression-notice svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--orange);
 }
 .bulk {
   position: sticky;

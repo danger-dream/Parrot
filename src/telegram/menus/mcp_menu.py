@@ -213,9 +213,9 @@ def _main_text_and_kb(chat_id: int) -> tuple[str, dict]:
             by_tool = [t for t in (summary.get("byTool") or []) if _int(t.get("calls"))]
             if by_tool:
                 lines.append(" · ".join(
-                f"{_tool_icon(t.get('toolName'))} {_int(t.get('calls'))}"
-                for t in by_tool[:6]
-            ))
+                    f"{_tool_icon(t.get('toolName'))} {_int(t.get('calls'))}"
+                    for t in by_tool
+                ))
 
     lines.extend(["", *_install_block(on_count)])
 
@@ -329,7 +329,7 @@ def _render_list(rows: list[dict], *, page: int, pages: int, summary: dict | Non
             lines.append(" · ".join(
                 f"{_tool_icon(t.get('toolName'))} {ui.escape_html(str(t.get('label') or _tool_label(t.get('toolName'))))} "
                 f"{_int(t.get('calls'))}"
-                for t in by_tool[:6]
+                for t in by_tool
             ))
 
     lines.extend(["", "<b>🕘 调用记录</b>"])

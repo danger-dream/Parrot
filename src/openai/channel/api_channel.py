@@ -315,7 +315,8 @@ class OpenAIApiChannel(Channel):
         effort = payload.get("reasoning_effort", effort)
         # Only authoritative advertised levels justify adapting effort. Unknown
         # metadata stays unknown; do not invent a per-model capability table.
-        order = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        # Disabling reasoning is a switch, never a lower intensity to round to or from.
+        order = ["minimal", "low", "medium", "high", "xhigh", "max"]
         supported = [e for e in (efforts or []) if e in order]
         if effort in order and supported and effort not in supported:
             lower = [e for e in supported if order.index(e) <= order.index(effort)]

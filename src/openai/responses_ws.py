@@ -44,12 +44,12 @@ from ..oauth import quota_recovery
 from websockets.exceptions import InvalidStatus, InvalidHandshake
 
 from .. import (
-    affinity, apikey_limiter, auth, blacklist, channel_state, concurrency, config, cooldown, fingerprint, local_web_tools,
+    affinity, apikey_guard, apikey_limiter, auth, blacklist, channel_state, concurrency, config, cooldown, fingerprint, local_web_tools,
     log_db, memory_reclaim, model_mapping, model_pricing, model_reroute, model_state, model_validation, network, notifier, oauth_manager, scheduler, scorer, translation, upstream,
 )
 from ..channel.base import Channel, UpstreamRequest, build_dispatch_metadata
 from ..channel.openai_oauth_channel import OpenAIOAuthChannel, _provider_cfg as _openai_oauth_provider_cfg
-from . import compaction_owner
+from . import compaction_owner, turn_queue
 from .codex_constants import codex_responses_direct_installation_header
 from .codex_identity import (
     ACCOUNT_CONTEXTS_KEY,
@@ -593,9 +593,11 @@ class _ResponsesWsLane:
         self.ready = asyncio.Event()
         self.task = None
         self.session_task = None
+        self.waiting_for_turn = False
         self.epoch = 0
         self.owns_slot = False
         self.terminal_sent = False
+        self.dispatched = False
         self.cancel_requested = False
         self.tracker = _WsTracker()
         self.history = None
@@ -627,6 +629,7 @@ class _ResponsesWsLane:
         if self.creates.empty():
             self.ready.clear()
         self.terminal_sent = False
+        self.dispatched = False
         self.tracker = _WsTracker()
         frame = copy.deepcopy(frame)
         # stream_id is consumed by this transport. Each upstream connection has
@@ -730,6 +733,10 @@ class _ResponsesWsLane:
                 # An ACK never starts work; a retired upstream needs no ACK.
                 pass
 
+    def _turn_wait_changed(self, waiting: bool) -> None:
+        self.waiting_for_turn = waiting
+        self.connection.activity.set()
+
     async def run(self):
         ack_task = asyncio.create_task(self._forward_acks())
         try:
@@ -740,7 +747,8 @@ class _ResponsesWsLane:
                 self.controls.clear()
                 self.processed_sender = None
                 self.cancel_requested = False
-                self.session_task = asyncio.create_task(_handle_responses_ws_lane(self))
+                with turn_queue.observe_wait(self._turn_wait_changed):
+                    self.session_task = asyncio.create_task(_handle_responses_ws_lane(self))
                 try:
                     await self.session_task
                     if self.cancel_requested and not self.terminal_sent and not self.connection.closed:
@@ -788,7 +796,20 @@ class _ResponsesWsConnection:
             frame = _loads_frame(raw)
         except Exception:
             frame = None
+        key_name = self.auth_context[0] if self.auth_context else None
+        sid = frame.get("stream_id") if isinstance(frame, dict) else None
+        valid_sid = isinstance(sid, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,256}", sid) is not None
+        control = isinstance(frame, dict) and frame.get("type") in ("response.cancel", "response.processed")
+        if key_name and not control:
+            # Don't enqueue a new request while blocked. Use a separate error
+            # target: a previous in-flight turn must retain its tracker/history.
+            block = apikey_guard.restriction(key_name)
+            if block is not None:
+                await _send_key_restriction(_ResponsesWsLane(self, sid if valid_sid else None), block)
+                return
         if not isinstance(frame, dict):
+            if key_name:
+                await apikey_guard.failure(key_name, "format")
             if not self.lanes:
                 await _close_downstream(self.websocket, 4400, "first websocket frame must be a JSON object")
             else:
@@ -796,13 +817,16 @@ class _ResponsesWsConnection:
                     _ResponsesWsLane(self, None), "websocket frame must be a JSON object",
                 )
             return
-        if not self.lanes and frame.get("type") != "response.create" and "stream_id" not in frame:
-            await _close_downstream(self.websocket, 4400, "first websocket frame must be response.create")
-            return
-        sid = frame.get("stream_id")
-        if "stream_id" in frame and (
-            not isinstance(sid, str) or re.fullmatch(r"[A-Za-z0-9_.-]{1,256}", sid) is None
-        ):
+        if not self.lanes and frame.get("type") != "response.create":
+            if key_name and not control:
+                await apikey_guard.failure(key_name, "format")
+            if "stream_id" not in frame:
+                await _close_downstream(self.websocket, 4400, "first websocket frame must be response.create")
+                return
+        if "stream_id" in frame and not valid_sid:
+            if key_name and frame.get("type") == "response.create":
+                model = frame.get("model")
+                await apikey_guard.failure(key_name, "parameter", model if isinstance(model, str) else "")
             await _send_request_invalid_error_frame(
                 _ResponsesWsLane(self, None), "Invalid stream_id: expected 1–256 letters, numbers, '_', '-' or '.'.",
                 code="invalid_stream_id", param="stream_id",
@@ -896,6 +920,10 @@ class _ResponsesWsConnection:
                     activity.cancel()
                     await asyncio.gather(activity, return_exceptions=True)
                 if not done:
+                    # A contended session has its own deadline and must surface
+                    # its error frame before the between-turn idle close.
+                    if self.activity.is_set() or any(lane.waiting_for_turn for lane in self.lanes.values()):
+                        continue
                     await _close_downstream(
                         self.websocket, 1000 if self.lanes else 4400,
                         "websocket session idle timeout" if self.lanes else "timeout waiting for first websocket frame",
@@ -935,11 +963,36 @@ class _ResponsesWsConnection:
             await await_ws_owned(finish_connection())
 
 
+async def _send_key_restriction(websocket: WebSocket, block: apikey_guard.Block) -> None:
+    if isinstance(websocket, _ResponsesWsLane):
+        # No upstream continuation was attempted: its parent is still valid.
+        websocket.parent_owner = None
+    await _send_terminal_error_frame(websocket, block.message, block.status,
+                                     code=block.code, retry_after=block.retry_after)
+
+
+async def reject_restricted_connection(websocket: WebSocket, key_name: str) -> bool:
+    """Reject an authenticated Responses or Realtime handshake with a full error.
+
+    Closing before accept would turn this into an opaque HTTP 403; a WebSocket
+    close reason alone is also too short for the reason and Beijing deadline.
+    """
+    block = apikey_guard.restriction(key_name)
+    if block is None:
+        return False
+    await websocket.accept()
+    await _send_key_restriction(websocket, block)
+    await _close_downstream(websocket, 4000 + block.status, block.message)
+    return True
+
+
 async def handle_responses_ws(websocket: WebSocket) -> None:
     """Authenticate once, then multiplex named and implicit default lanes."""
     _key, _models, err = auth.validate(websocket.headers)
     if err:
         await websocket.close(code=4401, reason=_trim_reason(err))
+        return
+    if await reject_restricted_connection(websocket, _key):
         return
     await websocket.accept()
     await _ResponsesWsConnection(websocket, auth_context=(_key, _models, None)).run()
@@ -982,25 +1035,33 @@ async def _handle_responses_ws_lane(websocket: WebSocket) -> None:
 
     if first_message.get("type") == "websocket.disconnect":
         return
+    block = apikey_guard.restriction(key_name)
+    if block is not None:  # The frame may have waited in the lane or for a slot.
+        await _send_key_restriction(websocket, block)
+        return
 
     if first_message.get("text") is not None:
         first_payload_raw: str | bytes = first_message["text"]
     elif first_message.get("bytes") is not None:
         first_payload_raw = first_message["bytes"]
     else:
+        await apikey_guard.failure(key_name, "format")
         await websocket.close(code=4400, reason="first websocket frame must be text or bytes")
         return
 
     try:
         first_obj = _loads_frame(first_payload_raw)
     except Exception as exc:
+        await apikey_guard.failure(key_name, "format")
         await websocket.close(code=4400, reason=_trim_reason(f"invalid json: {exc}"))
         return
 
     if not isinstance(first_obj, dict):
+        await apikey_guard.failure(key_name, "format")
         await websocket.close(code=4400, reason="first websocket frame must be a JSON object")
         return
     if first_obj.get("type") != "response.create":
+        await apikey_guard.failure(key_name, "format")
         await websocket.close(code=4400, reason="first websocket frame must be response.create")
         return
 
@@ -1016,6 +1077,7 @@ async def _handle_responses_ws_lane(websocket: WebSocket) -> None:
     try:
         body["model"] = model_validation.require_explicit_model(body)
     except model_validation.ExplicitModelError as exc:
+        await apikey_guard.failure(key_name, "parameter")
         await websocket.close(code=4400, reason=_trim_reason(exc.message))
         return
     from .. import api_key_policy
@@ -1025,11 +1087,12 @@ async def _handle_responses_ws_lane(websocket: WebSocket) -> None:
         await _close_downstream(websocket, 4403, "Local model policy denied this request")
         return
     _ingress_line = "openai-responses"
-    model_mapping.apply_mapping(body, _ingress_line)
+    model_mapping.apply_client_mapping(body, _ingress_line)
     body["_client_visible_model"] = str(body.get("model") or "").strip()
 
     model = body.get("model")
     if allowed_models and not model_registry_runtime.permits(allowed_models, model):
+        await apikey_guard.failure(key_name, "forbidden_model", model)
         await websocket.close(
             code=4403,
             reason=_trim_reason(
@@ -1049,9 +1112,12 @@ async def _handle_responses_ws_lane(websocket: WebSocket) -> None:
         # Parrot's optional local HTTP response store.
         guard_responses_ingress(body, store_enabled=True)
     except GuardError as ge:
+        if ge.param != "previous_response_id":
+            await apikey_guard.failure(key_name, "parameter", model)
         await websocket.close(code=_ws_close_code_for_http(ge.status), reason=_trim_reason(ge.message))
         return
     if body.get("background") is True:
+        await apikey_guard.failure(key_name, "parameter", model)
         await websocket.close(code=4400, reason=_trim_reason("background async response is not supported on Responses WebSocket"))
         return
 
@@ -1059,6 +1125,8 @@ async def _handle_responses_ws_lane(websocket: WebSocket) -> None:
     try:
         search_tool_policy.validate(body)
     except GuardError as exc:
+        if exc.code != "search_policy_disabled":
+            await apikey_guard.failure(key_name, "parameter", model)
         await _send_request_invalid_error_frame(websocket, exc.message, param=exc.param)
         return
 
@@ -1112,6 +1180,9 @@ async def _handle_responses_ws_lane(websocket: WebSocket) -> None:
         await asyncio.to_thread(log_db.update_pending, request_id, affinity_hit=1)
 
     if not result:
+        kind = scheduler.client_error_kind(result, body, unknown=model_never_supported)
+        if kind:
+            await apikey_guard.failure(key_name, kind, model)
         failure = scheduler.route_failure(result, model, unknown=model_never_supported)
         if not skip_log:
             await asyncio.to_thread(
@@ -1150,6 +1221,10 @@ async def _handle_responses_ws_lane(websocket: WebSocket) -> None:
     try:
         try:
             # The acquired lease owns translation too, including cancellation.
+            block = apikey_guard.restriction(key_name)
+            if block is not None:
+                await _reject_pending_key(websocket, block, request_id, start_monotonic)
+                return
             body = await translation.translate_body(body, ingress_protocol="responses", route=result)
             _sync_translated_body_to_ws_create(first_obj, body)
             handed_off = True
@@ -1298,6 +1373,8 @@ async def _run_ws_failover(
     from .. import search_tool_policy
 
     def for_candidate(channel, model):
+        if isinstance(channel, OpenAIOAuthChannel):
+            body.setdefault(TURN_LEASES_KEY, {})
         choice = (getattr(schedule_result, "call_choices", None) or {}).get((channel.key, model))
         candidate = model_registry_runtime.apply(body, choice, "responses")
         if candidate is body:
@@ -1843,6 +1920,56 @@ async def _run_ws_failover(
     return accepted
 
 
+async def _reject_pending_key(websocket, block, request_id, start_monotonic) -> None:
+    """Finish a pending request stopped after its API Key queue, before any attempt."""
+    await await_ws_owned(asyncio.to_thread(
+        log_db.finish_error, request_id, block.message, 0, http_status=block.status,
+        total_ms=None, request_elapsed_ms=int((time.monotonic() - start_monotonic) * 1000),
+    ))
+    await _send_key_restriction(websocket, block)
+
+
+class _RestrictedTurn(Exception):
+    """An unsent create stopped locally, not a failed upstream attempt."""
+    outcome = "api_key_restricted"
+
+    def __init__(self, block: apikey_guard.Block):
+        self.block = block
+        self.status = block.status
+        self.code = block.code
+        super().__init__(block.message)
+
+
+def _check_before_dispatch(websocket, key_name: str, *, dispatch: bool = False) -> None:
+    # A retry or recovery belongs to the same external request. A later block
+    # must not replace the result of a create that already left Parrot.
+    lane = isinstance(websocket, _ResponsesWsLane)
+    if lane and websocket.dispatched:
+        return
+    block = apikey_guard.restriction(key_name)
+    if block is not None:
+        raise _RestrictedTurn(block)
+    if dispatch and lane:
+        websocket.dispatched = True
+
+
+async def _stop_waiting_turn(websocket, exc, ch, model, request_id, attempt_id, retry_count,
+                             start_monotonic, attempt_start_monotonic, affinity_hit, transport):
+    await turn_queue.finish_stopped(
+        exc, request_id=request_id, attempt_id=attempt_id, channel=ch, model=model,
+        retry_count=retry_count, start_monotonic=start_monotonic,
+        attempt_start_monotonic=attempt_start_monotonic, affinity_hit=affinity_hit, transport=transport,
+    )
+    if isinstance(exc, _RestrictedTurn):
+        await _send_key_restriction(websocket, exc.block)
+    else:
+        await _send_route_failure(websocket, scheduler.RouteFailure(exc.status, exc.code, str(exc)))
+    return _WsAttemptResult(
+        closed_after_accept=True, request_finalized=True, outcome=exc.outcome,
+        error_code=exc.code, error_detail=str(exc), http_status=exc.status, upstream_transport=transport,
+    )
+
+
 async def _try_ws_channel(
     websocket: WebSocket,
     *,
@@ -1899,7 +2026,14 @@ async def _try_ws_channel(
         )
 
     try:
-        upstream_req = await _build_ws_upstream_request(ch, body, resolved_model, websocket=websocket)
+        _check_before_dispatch(websocket, api_key_name)
+        upstream_req = await turn_queue.prepare(
+            _build_ws_upstream_request(ch, body, resolved_model, websocket=websocket),
+            retry_attempt_id, start_monotonic, float(timeouts.get("total", 600)),
+        )
+    except (turn_queue.AdmissionStopped, _RestrictedTurn) as exc:
+        return await _stop_waiting_turn(websocket, exc, ch, resolved_model, request_id, retry_attempt_id,
+                                        retry_count_so_far, start_monotonic, attempt_start_monotonic, affinity_hit, "ws")
     except asyncio.CancelledError:
         await await_ws_owned(_finish_cancelled_before_ws_attempt_handoff(
             ch=ch,
@@ -1972,6 +2106,7 @@ async def _try_ws_channel(
                 await await_ws_owned(_record_route_attempt())
             except Exception:
                 route_attempt_id = None
+            _check_before_dispatch(websocket, api_key_name)
             if connector is not None:
                 connector.stats.total_attempts += 1
                 connector.stats.last_attempt_ts = time.time()
@@ -2015,6 +2150,7 @@ async def _try_ws_channel(
             replay_previous = None
             identity_session: dict[str, Any] = {}
             while True:
+                _check_before_dispatch(websocket, api_key_name)
                 relay_result = await _relay_ws_session(
                     websocket, upstream_ws,
                     first_obj=first_obj,
@@ -2122,7 +2258,10 @@ async def _try_ws_channel(
                         await await_ws_owned(record_recovery_route())
                         route_state = {"dispatched": False}
                         relay_state = {"turn_body": body}
-                        upstream_req = await _build_ws_upstream_request(ch, body, resolved_model, websocket=websocket)
+                        upstream_req = await turn_queue.prepare(
+                            _build_ws_upstream_request(ch, body, resolved_model, websocket=websocket),
+                            retry_attempt_id, start_monotonic, round_timeouts.total,
+                        )
                         upstream_ws = await _connect_upstream_ws(
                             upstream_req.url, headers=upstream_req.headers, connector=connector,
                             proxy_bytes=proxy_bytes, open_timeout=round_timeouts.connection + 0.5,
@@ -2260,6 +2399,7 @@ async def _try_ws_channel(
                         if next_resolved_model:
                             registry_choice, rejection = model_registry_runtime.legacy_choice(ch, next_resolved_model, body, "responses")
                             if rejection:
+                                await _record_active_model_rejection(body, api_key_name, client_ip, fp_query)
                                 await _send_request_invalid_error_frame(websocket, rejection, param="reasoning.effort")
                                 continue
                     try:
@@ -2283,6 +2423,8 @@ async def _try_ws_channel(
                         if registry_choice is not None:
                             body = model_registry_runtime.apply(body, registry_choice, "responses")
                         break
+                    if next_resolved_model is None:
+                        await _record_active_model_rejection(body, api_key_name, client_ip, fp_query)
                     await _send_request_invalid_error_frame(
                         websocket,
                         f"model '{requested_model}' is not available on "
@@ -2311,6 +2453,12 @@ async def _try_ws_channel(
                     await _close_downstream(
                         websocket, 4429, _trim_reason(exc.message),
                     )
+                    return session_result or relay_result
+
+                block = apikey_guard.restriction(api_key_name)
+                if block is not None:
+                    await turn_capacity.release_api_key()
+                    await _send_key_restriction(websocket, block)
                     return session_result or relay_result
 
                 # Translation is request-scoped, not connection-scoped. Apply it
@@ -2344,12 +2492,8 @@ async def _try_ws_channel(
                 route_attempt_id = None
                 proxy_bytes = _WsProxyBytes()
                 round_id = str(uuid.uuid4())
-                timing = WsAttemptTiming(
-                    route_type=route_type, round_id=round_id,
-                    request_id=request_id, proxy_name=route_log_name,
-                )
                 route_state = {"dispatched": False}
-                relay_state = {}
+                relay_state = {"awaiting_turn": True}
 
                 await await_ws_owned(asyncio.to_thread(
                     log_db.insert_pending,
@@ -2388,6 +2532,20 @@ async def _try_ws_channel(
                     )
 
                 await await_ws_owned(_record_turn_attempt())
+                _check_before_dispatch(websocket, api_key_name)
+                if isinstance(ch, OpenAIOAuthChannel):
+                    current = next_request_identity_context(identity_session["context"], body)
+                    relay_state["turn_body"] = body
+                    body["_codex_turn_serialization_required"] = True
+                    await turn_queue.prepare(
+                        acquire_request_turn_serialization(body, current), retry_attempt_id,
+                        start_monotonic, round_timeouts.total,
+                    )
+                    identity_session["context"] = current
+                timing = WsAttemptTiming(
+                    route_type=route_type, round_id=round_id,
+                    request_id=request_id, proxy_name=route_log_name,
+                )
 
                 async def _record_turn_route() -> None:
                     nonlocal route_attempt_id
@@ -2403,6 +2561,7 @@ async def _try_ws_channel(
                         request_mode="ws",
                     )
 
+                relay_state.pop("awaiting_turn", None)
                 await await_ws_owned(_record_turn_route())
                 timing.mark_handshake_complete()
                 open_snapshot = await _persist_ws_route_round(
@@ -2413,7 +2572,23 @@ async def _try_ws_channel(
                     terminal=False,
                 )
                 connect_ms = open_snapshot.connection_ms
+        except (turn_queue.AdmissionStopped, _RestrictedTurn) as exc:
+            if route_attempt_id is not None and not timing.terminal:
+                await _persist_ws_route_round(route_attempt_id, timing, proxy_bytes, outcome=exc.outcome,
+                                              error_detail=str(exc), terminal=True)
+            stopped = await _stop_waiting_turn(websocket, exc, ch, resolved_model, request_id, retry_attempt_id,
+                                               retry_count_so_far, start_monotonic, attempt_start_monotonic, affinity_hit, "ws")
+            return session_result or stopped
         except asyncio.CancelledError:
+            if relay_state.get("awaiting_turn"):
+                await await_ws_owned(_finish_cancelled_before_ws_attempt_handoff(
+                    ch=ch, resolved_model=resolved_model, request_id=request_id, retry_count=retry_count_so_far,
+                    affinity_hit=affinity_hit, start_monotonic=start_monotonic,
+                    attempt_started_monotonic=attempt_start_monotonic, attempt_id=retry_attempt_id,
+                    proxy_name=proxy_name_used, upstream_transport="ws",
+                ))
+                raise
+
             async def finish_cancelled_round() -> None:
                 captured = None
                 sync_result = relay_state.get("sync_result")
@@ -2763,6 +2938,7 @@ async def _run_codex_sse_fallback_session(
                 if next_model:
                     legacy, rejection = model_registry_runtime.legacy_choice(ch, next_model, next_body, "responses")
                     if rejection:
+                        await _record_active_model_rejection(next_body, api_key_name, client_ip, next_fp)
                         await _send_request_invalid_error_frame(websocket, rejection, param="reasoning.effort")
                         continue
                     next_body = model_registry_runtime.apply(next_body, legacy, "responses")
@@ -2771,6 +2947,8 @@ async def _run_codex_sse_fallback_session(
                         and not all(model_state.is_global_enabled(model, source_key=ch.key)
                                     and model_state.is_source_enabled(ch.key, model)
                                     for model in model_mapping.request_model_names(next_body, next_model)))):
+                if next_model is None:
+                    await _record_active_model_rejection(next_body, api_key_name, client_ip, next_fp)
                 await _send_request_invalid_error_frame(websocket, "model is not available on the active route", param="model")
                 continue
             full = rebuild_full_request(next_body, api_key_name=api_key_name,
@@ -2797,6 +2975,11 @@ async def _run_codex_sse_fallback_session(
             await turn_capacity.acquire_api_key(api_key_name)
         except apikey_limiter.ApiKeyLimitError as exc:
             await _close_downstream(websocket, 4429, _trim_reason(exc.message))
+            return first_result
+        block = apikey_guard.restriction(api_key_name)
+        if block is not None:
+            await turn_capacity.release_api_key()
+            await _send_key_restriction(websocket, block)
             return first_result
         failure = await turn_capacity.acquire_channel(ch, resolved_model, generates=True,
             queue_wait_seconds=float((cfg.get("concurrency") or {}).get("queueWaitSeconds", 30)))
@@ -2891,6 +3074,7 @@ async def _try_sse_channel(
     try:
         from .. import failover as failover_runtime
 
+        _check_before_dispatch(websocket, api_key_name)
         # The caller releases leases through body even when budget preparation
         # creates a shallow request copy. Share the actual lease map explicitly.
         if isinstance(ch, OpenAIOAuthChannel) and body.get("_codex_turn_serialization_required"):
@@ -2904,7 +3088,10 @@ async def _try_sse_channel(
         )
         http_body = failover_runtime._candidate_budget_body(ch, resolved_model, http_body)
         with quota_recovery.bound(quota_trial):
-            upstream_req = await ch.build_upstream_request(http_body, resolved_model, ingress_protocol="responses")
+            upstream_req = await turn_queue.prepare(
+                ch.build_upstream_request(http_body, resolved_model, ingress_protocol="responses"),
+                retry_attempt_id, start_monotonic, total_timeout,
+            )
         oauth_manager.observe_request_credentials(ch, upstream_req)
         quota_recovery.guard_http_dispatch(quota_trial, upstream_req)
         failover_runtime._validate_wire_payload_budget(
@@ -2919,6 +3106,10 @@ async def _try_sse_channel(
             request_id, upstream_req.body, upstream_req.headers,
             dispatch_metadata=getattr(upstream_req, "dispatch_metadata", None),
         ))
+        _check_before_dispatch(websocket, api_key_name, dispatch=True)
+    except (turn_queue.AdmissionStopped, _RestrictedTurn) as exc:
+        return await _stop_waiting_turn(websocket, exc, ch, resolved_model, request_id, retry_attempt_id,
+                                        retry_count_so_far, start_monotonic, attempt_start_monotonic, affinity_hit, "sse")
     except asyncio.CancelledError:
         await await_ws_owned(_finish_cancelled_before_ws_attempt_handoff(
             ch=ch,
@@ -3282,6 +3473,8 @@ async def _try_sse_channel(
         if result.ok:
             total_ms = result.total_ms
             if tracker.response_completed:
+                if body.get("generate") is not False and first_obj.get("generate") is not False:
+                    await apikey_guard.success(api_key_name)
                 quota_recovery.successful(quota_trial, channel_state.effect_key(ch), resolved_model)
             finalize_policy.apply_success_health_effects(
                 finalize_policy.success_plan(),
@@ -3649,6 +3842,25 @@ async def _try_sse_channel(
             pass
 
 
+async def _record_active_model_rejection(body, api_key_name, client_ip, fp_query) -> None:
+    # A pinned socket only knows its own capabilities. Attribute a rejected
+    # model/effort only if a fresh route would also fail for a pure local reason.
+    # Do not dispatch the continuation on another channel.
+    model = body["model"]
+    try:
+        route = scheduler.schedule(body, api_key_name=api_key_name, client_ip=client_ip,
+                                   ingress_protocol="responses", fp_query=fp_query)
+        if route:
+            return
+        kind = scheduler.client_error_kind(route, body, unknown=_model_never_supported(model))
+    except Exception:
+        # Ambiguous diagnostic only: never turn this into a transport failure
+        # (the active upstream still belongs to the previous completed turn).
+        return
+    if kind:
+        await apikey_guard.failure(api_key_name, kind, model)
+
+
 async def _receive_next_response_create(
     websocket: WebSocket,
     *,
@@ -3677,6 +3889,10 @@ async def _receive_next_response_create(
             return None
         if msg.get("type") == "websocket.disconnect":
             return None
+        block = apikey_guard.restriction(api_key_name)
+        if block is not None:
+            await _send_key_restriction(websocket, block)
+            continue
         if msg.get("text") is not None:
             raw: str | bytes = msg["text"]
         elif msg.get("bytes") is not None:
@@ -3686,11 +3902,14 @@ async def _receive_next_response_create(
         try:
             obj = _loads_frame(raw)
         except Exception as exc:
+            await apikey_guard.failure(api_key_name, "format")
             await _send_request_invalid_error_frame(
                 websocket, f"invalid json: {exc}", param=None,
             )
             continue
         if not isinstance(obj, dict) or obj.get("type") != "response.create":
+            if not isinstance(obj, dict) or obj.get("type") not in ("response.processed", "response.cancel"):
+                await apikey_guard.failure(api_key_name, "format")
             await _send_request_invalid_error_frame(
                 websocket, "next websocket frame must be response.create",
                 param="type",
@@ -3714,6 +3933,7 @@ async def _receive_next_response_create(
         try:
             body["model"] = model_validation.require_explicit_model(body)
         except model_validation.ExplicitModelError as exc:
+            await apikey_guard.failure(api_key_name, "parameter")
             await _close_downstream(websocket, 4400, exc.message)
             return None
         from .. import api_key_policy
@@ -3721,10 +3941,11 @@ async def _receive_next_response_create(
         if denial is not None:
             await _send_downstream(websocket, _dump_frame(denial.ws_frame()))
             continue
-        model_mapping.apply_mapping(body, "openai-responses")
+        model_mapping.apply_client_mapping(body, "openai-responses")
         body["_client_visible_model"] = str(body.get("model") or "").strip()
         model = body.get("model")
         if allowed_models and not model_registry_runtime.permits(allowed_models, model):
+            await apikey_guard.failure(api_key_name, "forbidden_model", model)
             await _send_request_invalid_error_frame(
                 websocket,
                 f"model '{model}' is not allowed for this API key",
@@ -3735,14 +3956,19 @@ async def _receive_next_response_create(
             # Sequential WS v2 continuation is owned by the active upstream
             # connection, not by Parrot's optional local HTTP response store.
             guard_responses_ingress(body, store_enabled=True)
+        except GuardError as exc:
+            if exc.param != "previous_response_id":
+                await apikey_guard.failure(api_key_name, "parameter", model)
+            await _send_request_invalid_error_frame(websocket, exc.message, param=exc.param)
+            continue
+        try:
             if isinstance(channel, OpenAIOAuthChannel):
                 body = channel.apply_request_field_policies(body, "responses")
         except GuardError as exc:
-            await _send_request_invalid_error_frame(
-                websocket, exc.message, param=exc.param,
-            )
+            await _send_request_invalid_error_frame(websocket, exc.message, param=exc.param)
             continue
         if body.get("background") is True:
+            await apikey_guard.failure(api_key_name, "parameter", model)
             await _send_request_invalid_error_frame(
                 websocket,
                 "background async response is not supported on Responses WebSocket",
@@ -3753,6 +3979,8 @@ async def _receive_next_response_create(
         try:
             search_tool_policy.validate(body)
         except GuardError as exc:
+            if exc.code != "search_policy_disabled":
+                await apikey_guard.failure(api_key_name, "parameter", model)
             await _send_request_invalid_error_frame(websocket, exc.message, param=exc.param)
             continue
         body["stream"] = True
@@ -3827,15 +4055,7 @@ async def _relay_ws_session(
     if isinstance(ch, OpenAIOAuthChannel):
         if not isinstance(base_context, RequestIdentityContext):
             raise ValueError("native Codex WS is missing its identity context")
-        previous_context = identity_session.get("context")
-        current_context = (
-            next_request_identity_context(previous_context, body)
-            if isinstance(previous_context, RequestIdentityContext)
-            else base_context
-        )
-        if isinstance(previous_context, RequestIdentityContext):
-            body["_codex_turn_serialization_required"] = True
-            await acquire_request_turn_serialization(body, current_context)
+        current_context = identity_session.get("context") or base_context
         identity_session["context"] = current_context
         # Success persistence reads the attempt body, including on sequential
         # creates that don't rebuild the channel request. Share its actual turn
@@ -3929,6 +4149,8 @@ async def _relay_ws_session(
 
         if result.ok:
             if tracker.response_completed:
+                if body.get("generate") is not False and first_obj.get("generate") is not False:
+                    await apikey_guard.success(api_key_name)
                 quota_recovery.successful(quota_trial, channel_state.effect_key(ch), resolved_model)
             finalize_policy.apply_success_health_effects(
                 finalize_policy.success_plan(),
@@ -4070,6 +4292,7 @@ async def _relay_ws_session(
             order_codex_ws_frame(first_upstream_obj, channel=ch)
         )
         quota_recovery.guard_dispatch(quota_trial, translator_ctx, wire_url=wire_url)
+        _check_before_dispatch(websocket, api_key_name, dispatch=True)
         on_dispatch()
         proxy_bytes.count(up=_frame_size(payload_to_send))
         await wait_ws_round_io(
@@ -4077,6 +4300,8 @@ async def _relay_ws_session(
             timing=timing,
             round_timeouts=round_timeouts,
         )
+    except _RestrictedTurn:
+        raise
     except GuardError as exc:
         result.outcome = (
             "candidate_guard" if getattr(exc, "scope", "request") == "candidate"
@@ -4441,9 +4666,12 @@ async def _schedule_search_turn(websocket, body, request_id, api_key_name, clien
             ingress_protocol="responses", fp_query=fp_query,
         )
         model = str(body.get("model") or "")
-        skip_log = scheduler.skip_no_route_log(
-            model, route, model_never_supported=_model_never_supported(model) if not route else False,
-        )
+        unknown = _model_never_supported(model) if not route else False
+        skip_log = scheduler.skip_no_route_log(model, route, model_never_supported=unknown)
+        if not route:
+            kind = scheduler.client_error_kind(route, body, unknown=unknown)
+            if kind:
+                await apikey_guard.failure(api_key_name, kind, model)
     except Exception:
         await insert_pending()
         raise
@@ -4481,6 +4709,12 @@ async def _run_search_ws_session(
             except apikey_limiter.ApiKeyLimitError as exc:
                 await _send_request_invalid_error_frame(websocket, exc.message, status=429)
                 return True
+        if schedule_result and (block := apikey_guard.restriction(api_key_name)) is not None:
+            try:
+                await _reject_pending_key(websocket, block, request_id, start_monotonic)
+            finally:
+                await lease.release()
+            return True
         if body.get("generate") is False:
             # A later warmup cannot stay on the HTTP search runner. Return
             # ownership to native WS routing, which can also reject HTTP-only
@@ -4510,6 +4744,7 @@ async def _run_search_ws_session(
 
         async def relay_response():
             response = None
+            terminal_seen = False
             buf = b""
             try:
                 if managed:
@@ -4541,6 +4776,9 @@ async def _run_search_ws_session(
                                 # start the next sequential response.
                                 controls_task.cancel()
                                 await asyncio.gather(controls_task, return_exceptions=True)
+                                if not terminal_seen and data["type"] == "response.completed":
+                                    await apikey_guard.success(api_key_name)
+                                terminal_seen = True
                             await _send_downstream(websocket, _dump_frame(data))
                             if not managed and data.get("type") == "response.completed":
                                 saved = dict(body)

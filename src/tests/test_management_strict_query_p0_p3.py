@@ -48,6 +48,7 @@ P3_ALLOW_LISTS = {
     "replaceApiKeySecret": frozenset(),
     "reorderApiKeys": frozenset(),
     "resetApiKeyLimiter": frozenset(),
+    "clearApiKeyProtection": frozenset(),
     "getApiKeyStats": frozenset(),
 }
 EXPECTED_ALLOW_LISTS = {**P0_ALLOW_LISTS, **P3_ALLOW_LISTS}
@@ -155,6 +156,14 @@ P3_REQUESTS = (
         "/api/management/v1/api-keys/alpha/actions/reset-limiter",
         mutation=True,
     ),
+    RequestCase(
+        "clearApiKeyProtection",
+        "post",
+        "/api/management/v1/api-keys/alpha/actions/clear-protection",
+        {"restrictionId": "test-restriction"},
+        {"If-Match": '"ak-fake"'},
+        mutation=True,
+    ),
     RequestCase("getApiKeyStats", "get", "/api/management/v1/api-keys/alpha/stats"),
 )
 
@@ -215,12 +224,12 @@ def _assert_unknown_query(response, name: str = "rogue") -> None:
     ]
 
 
-def test_ast_and_openapi_matrix_proves_all_20_routes_have_exactly_one_matching_guard(tmp_path):
+def test_ast_and_openapi_matrix_proves_all_21_routes_have_exactly_one_matching_guard(tmp_path):
     app, runtime, _, _, _ = build_apikey_app(tmp_path)
     try:
         operations = _operation_map(app.openapi())
         assert set(operations) == set(EXPECTED_ALLOW_LISTS)
-        assert len(operations) == 20
+        assert len(operations) == 21
 
         routes = [
             route
@@ -228,7 +237,7 @@ def test_ast_and_openapi_matrix_proves_all_20_routes_have_exactly_one_matching_g
             for route in module.router.routes
             if isinstance(route, APIRoute)
         ]
-        assert len(routes) == 20
+        assert len(routes) == 21
         assert {route.operation_id for route in routes} == set(EXPECTED_ALLOW_LISTS)
 
         guarded_allow_lists = {}
@@ -341,6 +350,7 @@ def test_apikey_all_11_routes_reject_unknown_query_and_all_8_mutations_are_side_
         "replace_api_key_secret",
         "reorder_api_keys",
         "reset_api_key_limiter",
+        "clear_api_key_protection",
         "get_api_key_stats",
     )
 
@@ -366,6 +376,7 @@ def test_apikey_all_11_routes_reject_unknown_query_and_all_8_mutations_are_side_
             "replaceApiKeySecret",
             "reorderApiKeys",
             "resetApiKeyLimiter",
+            "clearApiKeyProtection",
         }
         for case in P3_REQUESTS:
             request_headers = {**headers, **(case.extra_headers or {})}

@@ -12,6 +12,11 @@ import { bytes, errorLabel, STATUS_LABEL, STATUS_TONE, subjectOf, toolIcon, tool
 const props = defineProps<{ log: Schemas['McpCallLogData'] }>()
 const l = computed(() => props.log)
 const subject = computed(() => subjectOf(l.value))
+const reason = computed(() => {
+  const { errorMessage, errorCode } = l.value
+  if (!errorMessage || errorMessage === errorCode) return ''
+  return errorMessage
+})
 const params = computed(() => {
   const p = l.value.params
   if (p === null || p === undefined) return ''
@@ -41,8 +46,8 @@ const isSearch = computed(() => l.value.toolName === 'web_search' || l.value.too
     </DetailSection>
 
     <div v-if="l.errorCode || l.errorMessage" class="error-box">
-      <p class="ec">{{ errorLabel(l.errorCode) || '调用失败' }}<span v-if="l.errorCode" class="mono faint"> · {{ l.errorCode }}</span></p>
-      <p v-if="l.errorMessage" class="em">{{ l.errorMessage }}</p>
+      <p class="ec">{{ errorLabel(l.errorCode, '调用失败') }}<span v-if="l.errorCode && !reason.includes(l.errorCode)" class="mono faint"> · {{ l.errorCode }}</span></p>
+      <p v-if="reason" class="em">{{ reason }}</p>
     </div>
 
     <dl class="kv">
@@ -148,6 +153,7 @@ const isSearch = computed(() => l.value.toolName === 'web_search' || l.value.too
   gap: 4px;
 }
 .ec {
+  overflow-wrap: anywhere;
   font-weight: 600;
   font-size: 12.5px;
 }

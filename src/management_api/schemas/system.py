@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import ConfigDict, Field
+
+from src import apikey_guard_settings as guard_settings
 
 from .base import StrictSchema
 
@@ -159,6 +161,38 @@ class ApiKeyConcurrencySettingsPatch(StrictRequestSchema):
     defaultMaxConcurrent: int | None = Field(default=None, ge=0)
     defaultMaxQueue: int | None = Field(default=None, ge=0)
     defaultQueueWaitSeconds: int | None = Field(default=None, ge=0)
+
+
+class ApiKeyGuardSettingsData(StrictSchema):
+    enabled: bool
+    span: int
+    warn: int
+    stop: int
+    window: int
+    hits: int
+    percent: int
+    stages: list[int]
+    reset: int
+    revision: str
+
+
+def _guard_integer(key: str):
+    low, high = guard_settings.INTEGER_RANGES[key]
+    return Field(default=None, ge=low, le=high)
+
+
+class ApiKeyGuardSettingsPatch(StrictRequestSchema):
+    enabled: bool | None = None
+    span: int | None = _guard_integer("span")
+    warn: int | None = _guard_integer("warn")
+    stop: int | None = _guard_integer("stop")
+    window: int | None = _guard_integer("window")
+    hits: int | None = _guard_integer("hits")
+    percent: int | None = _guard_integer("percent")
+    stages: list[Annotated[int, Field(ge=1, le=guard_settings.MAX_STAGE_MINUTES)]] | None = Field(
+        default=None, min_length=1, max_length=guard_settings.MAX_STAGES,
+    )
+    reset: int | None = _guard_integer("reset")
 
 
 class QuotaMonitorSettingsData(StrictSchema):

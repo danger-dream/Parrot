@@ -93,6 +93,20 @@ class ApiKeyConcurrencySettings:
 
 
 @dataclass(frozen=True, slots=True)
+class ApiKeyGuardSettings:
+    enabled: bool
+    span: int
+    warn: int
+    stop: int
+    window: int
+    hits: int
+    percent: int
+    stages: tuple[int, ...]
+    reset: int
+    revision: str
+
+
+@dataclass(frozen=True, slots=True)
 class QuotaMonitorSettings:
     enabled: bool
     intervalSeconds: int

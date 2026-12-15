@@ -37,7 +37,18 @@ FIELD_TYPES = {
     "operation": str, "result": str, "business_date": str, "previous": str,
     "inventory": list, "saved": bool, "size_mb": (int, float), "upload_seconds": int,
     "rule_name": str, "category": str,
+    "guard_rule": str, "total": int, "level": int, "suspended_until": int,
 }
+
+
+def _guard_notice(title, severity, effect, next_step, *extra):
+    # Each guard decision is a point-in-time observation, not an open incident.
+    fields = ("error_reason", "guard_rule", "count", "total", *extra)
+    return Spec(title, "api_key.guard", None, ("api_key_name", *fields), ("key",), severity,
+                episodic=True, required=fields, effects=(effect,), confirmed_only=True,
+                show=("error_reason", "guard_rule", *extra), labels=(("level", "限制级别"),), next_step=next_step)
+
+
 CATALOG = {
     "account.auth.refreshed": Spec("授权已续期", "auth", "oauth_refreshed", ("expires_at",), ("view",), "info", "updated", False, auto_delete=180, episodic=True),
     "account.auth.refresh_failed": Spec("授权续期失败", "auth", "oauth_refresh_failed", ("error_code", "error_title", "error_reason", "advice", "retryable", "auth_error"), ("view", "reauthorize", "refresh_token"), repeat=1800),
@@ -54,6 +65,12 @@ CATALOG = {
     "request.model.changed": Spec("上游返回的模型与请求不同", "request.model", "model_degraded", ("requested_model", "outbound_model", "actual_model", "api_key_name", "request_id"), ("log", "model", "key", "view"), repeat=7200),
     "request.model.conflict": Spec("上游模型信息不一致", "request.model", "model_degraded", ("requested_model", "outbound_model", "signals", "api_key_name", "request_id"), ("log", "model", "key", "view"), repeat=7200),
     "request.upload.large": Spec("请求体过大", "request.upload", None, ("model", "size_mb", "upload_seconds", "api_key_name", "request_id"), ("log", "key", "model"), "info", repeat=21600),
+    "api_key.guard.warning": _guard_notice("API Key 异常请求告警", "warning", "key_warning",
+        "请检查客户端请求，避免反复重试同一错误。"),
+    "api_key.guard.suspended": _guard_notice("API Key 已暂停使用", "error", "key_suspended",
+        "请先修正客户端请求，暂停到期后自动解除。", "level", "suspended_until"),
+    "api_key.guard.permanent": _guard_notice("API Key 已永久禁用", "critical", "key_permanent",
+        "修正客户端请求后，请管理员手动解除限制。", "level"),
     "error.rule.matched": Spec("错误处理规则已触发", "error.rule", None, ("rule_name", "category", "model", "error_code", "reset_at"), ("models", "view"), repeat=3600),
     "channel.model.frozen": Spec("模型已永久冻结", "channel.model", "channel_permanent", ("model", "count", "error_code"), ("models", "view", "clear_cooldown"), "error"),
     "channel.model.recovered": Spec("模型限制已解除", "channel.model", "channel_recovered", ("model", "previous"), ("models", "view"), "info", "recovered"),

@@ -120,7 +120,7 @@ const filtered = computed(() => Boolean(q.value.trim()) || filter.value !== 'all
 const visible = computed(() => {
   const s = q.value.trim().toLowerCase()
   return ordered.value.filter((k) => {
-    if (filter.value === 'disabled' && k.enabled) return false
+    if (filter.value === 'disabled' && k.enabled && !k.protection) return false
     if (filter.value === 'active' && !k.monthStats.total) return false
     if (filter.value === 'idle' && k.monthStats.total) return false
     return !s || k.name.toLowerCase().includes(s) || k.allowedModels.some((m) => m.toLowerCase().includes(s))

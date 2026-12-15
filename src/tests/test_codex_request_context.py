@@ -248,3 +248,210 @@ async def test_failover_contexts_are_shared_per_request_but_isolated_per_account
     assert len(contexts) == 2
     assert all(item[2] is contexts for item in builds)
     assert codex_identity.active_thread_turn_queue_count() == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('transport', ['http', 'ws'])
+@pytest.mark.parametrize('stop', ['timeout', 'disconnect', 'release'])
+async def test_contended_turn_admission(m, monkeypatch, transport, stop):
+    from src.tests.test_openai_responses_ws import _retry_chain, _attempt_usage
+    cfg, ch = _prepare(m, monkeypatch, transport, 'both')
+    cfg['timeouts']['total'] = 1 if stop == 'timeout' else 30
+    anchor = uuid.uuid4().hex
+    busy = {**_body(anchor), '_api_key_name': 'ws-key', '_codex_turn_serialization_required': True}
+    await ch.build_upstream_request(busy, 'test-model', ingress_protocol='responses')
+    calls = []
+
+    def handle(request):
+        calls.append('http')
+        return _sse(_events())
+
+    async def connect(*args, **kwargs):
+        calls.append('ws')
+        return FakeOAuthHttpWs(_events())
+
+    monkeypatch.setattr(m['failover'], '_connect_oauth_responses_ws', connect)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(m['upstream'], 'acquire_client', lambda: SimpleNamespace(client=client, release=lambda: None))
+        inbox = asyncio.Queue()
+        if stop == 'disconnect':
+            from src.openai.turn_queue import http_client
+            with http_client(inbox.get) as receive:
+                inbox.put_nowait({'type': 'http.request', 'body': b'{}'})
+                assert (await receive())['body'] == b'{}'
+                task = asyncio.create_task(_call_failover_responses(m, ch, _body(anchor)))
+        else:
+            task = asyncio.create_task(_call_failover_responses(m, ch, _body(anchor)))
+        try:
+            async with asyncio.timeout(3):
+                while not any(e.users == 2 for e in codex_identity._THREAD_LOCKS.values()):
+                    assert not task.done(), task.result() if task.done() else None
+                    await asyncio.sleep(.005)
+                await asyncio.sleep(.035)
+                if stop == 'disconnect':
+                    inbox.put_nowait({'type': 'http.disconnect'})
+                elif stop == 'release':
+                    codex_identity.release_request_turn_serialization(busy)
+                response, req_id = await task
+        finally:
+            codex_identity.release_request_turn_serialization(busy)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    attempt, = _retry_chain(m, req_id)
+    assert attempt['session_wait_ms'] >= 30
+    assert not codex_identity.active_thread_turn_queue_count()
+    if stop == 'release':
+        assert calls == [transport] and response.status_code == 200
+    else:
+        assert not calls and not _attempt_usage(m, req_id) and attempt['dispatched_at'] is None
+        assert response.status_code == (499 if stop == 'disconnect' else 504)
+        assert attempt['outcome'] == ('client_disconnected' if stop == 'disconnect' else 'queue_timeout')
+        row = m['log_db']._get_conn().execute('SELECT status,http_status FROM request_log WHERE request_id=?', (req_id,)).fetchone()
+        assert tuple(row) == (('cancelled', 499) if stop == 'disconnect' else ('error', 504))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stop', ['timeout', 'disconnect'])
+async def test_native_ws_wait_never_dispatches_abandoned_turn(m, monkeypatch, stop):
+    from src.tests.test_openai_responses_ws import FakeWebSocket, _retry_chain
+    cfg, ch = _prepare(m, monkeypatch, 'ws', 'none')
+    cfg['timeouts']['total'] = 1 if stop == 'timeout' else 30
+    anchor = uuid.uuid4().hex
+    busy = {**_body(anchor), '_api_key_name': 'ws-key', '_codex_turn_serialization_required': True,
+            '_client_body_fields': ['prompt_cache_key'], 'client_metadata': {'session_id': anchor}}
+    ws = FakeWebSocket({'type': 'response.create', **_body(anchor, stream=True),
+                        'client_metadata': {'session_id': anchor}})
+    await ch.build_upstream_request(busy, 'test-model', ingress_protocol='responses')
+    calls = []
+
+    async def connect(*args, **kwargs):
+        calls.append('ws')
+        return FakeOAuthHttpWs(_events())
+
+    monkeypatch.setattr(m['responses_ws'], '_connect_upstream_ws', connect)
+    task = asyncio.create_task(m['responses_ws'].handle_responses_ws(ws))
+    try:
+        async with asyncio.timeout(3):
+            while not any(e.users == 2 for e in codex_identity._THREAD_LOCKS.values()):
+                assert not task.done() and not calls
+                await asyncio.sleep(.005)
+            await asyncio.sleep(.035)
+            if stop == 'disconnect':
+                ws._closed.set()
+            await task
+    finally:
+        codex_identity.release_request_turn_serialization(busy)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert not calls and not codex_identity.active_thread_turn_queue_count()
+    req_id, status = m['log_db']._get_conn().execute('SELECT request_id,http_status FROM request_log ORDER BY id DESC LIMIT 1').fetchone()
+    assert status == (499 if stop == 'disconnect' else 504)
+    attempt, = _retry_chain(m, req_id)
+    assert attempt['session_wait_ms'] >= 30 and attempt['dispatched_at'] is None
+    if stop == 'timeout':
+        assert any('session_queue_timeout' in frame for frame in ws.sent_texts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stop', ['timeout', 'disconnect', 'release'])
+async def test_reused_ws_queues_only_the_new_turn(m, monkeypatch, stop):
+    from src.tests.test_openai_responses_ws import FakeUpstreamWebSocket, _attempt_usage, _retry_chain
+    from src.tests.test_protocol_audit_ws_regressions import Client, create, terminal
+    cfg, ch = _prepare(m, monkeypatch, 'ws', 'none')
+    cfg['timeouts']['total'] = 1 if stop == 'timeout' else 30
+    anchor = uuid.uuid4().hex
+    meta = {'prompt_cache_key': anchor, 'client_metadata': {'session_id': anchor}}
+    busy = {**_body(anchor), **meta, '_api_key_name': 'ws-key', '_codex_turn_serialization_required': True,
+            '_client_body_fields': ['prompt_cache_key']}
+    ws = Client()
+    upstream = FakeUpstreamWebSocket([terminal('first'), terminal('second')])
+    connects = []
+
+    async def connect(*args, **kwargs):
+        connects.append(True)
+        return upstream
+
+    monkeypatch.setattr(m['responses_ws'], '_connect_upstream_ws', connect)
+    task = asyncio.create_task(m['responses_ws'].handle_responses_ws(ws))
+    try:
+        async with asyncio.timeout(4):
+            ws.send(create(text='first', **meta))
+            await ws.until(lambda event: event['type'] == 'response.completed')
+            await ch.build_upstream_request(busy, 'test-model', ingress_protocol='responses')
+            ws.send(create(text='second', **meta))
+            while not any(e.users == 2 for e in codex_identity._THREAD_LOCKS.values()):
+                assert not task.done() and len(upstream.sent) == 1
+                await asyncio.sleep(.005)
+            await asyncio.sleep(.035)
+            if stop == 'release':
+                codex_identity.release_request_turn_serialization(busy)
+                await ws.until(lambda event: event['type'] == 'response.completed')
+            elif stop == 'timeout':
+                await ws.until(lambda event: event['type'] == 'error')
+            ws.disconnect()
+            await task
+    finally:
+        codex_identity.release_request_turn_serialization(busy)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert not codex_identity.active_thread_turn_queue_count()
+    assert len(connects) == 1 and len(upstream.sent) == (2 if stop == 'release' else 1)
+    rows = m['log_db']._get_conn().execute('SELECT request_id,status,http_status FROM request_log ORDER BY id DESC LIMIT 2').fetchall()
+    req_id, status, http = rows[0]
+    assert req_id == rows[1][0] + ':ws:2' and rows[1][1] == 'success'
+    attempt, = _retry_chain(m, req_id)
+    assert attempt['session_wait_ms'] >= 30
+    if stop == 'release':
+        assert status == 'success' and attempt['total_ms'] < attempt['attempt_elapsed_ms']
+    else:
+        assert http == (499 if stop == 'disconnect' else 504)
+        assert not _attempt_usage(m, req_id) and attempt['dispatched_at'] is None
+
+
+@pytest.mark.asyncio
+async def test_http_disconnect_while_queued_at_responses_ingress(m, monkeypatch):
+    import server
+    from src.tests.test_openai_responses_ws import _attempt_usage, _retry_chain
+
+    cfg, ch = _prepare(m, monkeypatch, 'ws', 'none')
+    cfg['apiKeyConcurrency'] = {'enabled': True, 'defaultMaxConcurrent': 2}
+    anchor = uuid.uuid4().hex
+    body = _body(anchor, stream=True)
+    busy = {**body, '_api_key_name': 'ws-key', '_client_body_fields': sorted(body),
+            '_codex_turn_serialization_required': True}
+    await ch.build_upstream_request(busy, 'test-model', ingress_protocol='responses')
+    inbox = asyncio.Queue()
+    payload = json.dumps(body).encode()
+    inbox.put_nowait({'type': 'http.request', 'body': payload[:12], 'more_body': True})
+    inbox.put_nowait({'type': 'http.request', 'body': payload[12:]})
+    calls = []
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    async def connect(*args, **kwargs):
+        calls.append(True)
+        return FakeOAuthHttpWs(_events())
+
+    monkeypatch.setattr(m['failover'], '_connect_oauth_responses_ws', connect)
+    scope = {'type': 'http', 'http_version': '1.1', 'scheme': 'http', 'method': 'POST',
+             'path': '/v1/responses', 'query_string': b'', 'client': ('127.0.0.1', 12345),
+             'headers': [(b'authorization', b'Bearer sk-ws'), (b'content-type', b'application/json')]}
+    task = asyncio.create_task(server.app(scope, inbox.get, send))
+    try:
+        async with asyncio.timeout(3):
+            while not any(e.users == 2 for e in codex_identity._THREAD_LOCKS.values()):
+                assert not task.done() and not calls, sent
+                await asyncio.sleep(.005)
+            inbox.put_nowait({'type': 'http.disconnect'})
+            await task
+    finally:
+        codex_identity.release_request_turn_serialization(busy)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert not calls and not codex_identity.active_thread_turn_queue_count()
+    req_id, status = m['log_db']._get_conn().execute('SELECT request_id,http_status FROM request_log ORDER BY id DESC LIMIT 1').fetchone()
+    assert status == 499 and not _attempt_usage(m, req_id)
+    attempt, = _retry_chain(m, req_id)
+    assert attempt['session_wait_ms'] is not None and attempt['dispatched_at'] is None

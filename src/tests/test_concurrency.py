@@ -163,6 +163,45 @@ def test_global_disabled_bypass(m):
     asyncio.run(run())
 
 
+def test_toggle_does_not_steal_another_requests_slot(m):
+    concurrency, config = m["concurrency"], m["config"]
+    _reset_slots(concurrency)
+    _set_cfg(config, concurrency_cfg={"enabled": True, "defaultMaxConcurrent": 1})
+
+    async def run():
+        slot = "api:toggle"
+        assert await concurrency.try_acquire(slot)
+        try:
+            config.update(lambda c: c['concurrency'].update(enabled=False))
+            assert await concurrency.try_acquire(slot)
+            concurrency.release(slot)
+            config.update(lambda c: c['concurrency'].update(enabled=True))
+            assert concurrency.totals()['in_flight'] == 1
+            assert not await concurrency.try_acquire(slot)
+        finally:
+            concurrency.release(slot)
+
+    asyncio.run(run())
+
+
+def test_request_started_while_disabled_counts_after_reenable(m):
+    concurrency, config = m["concurrency"], m["config"]
+    _reset_slots(concurrency)
+    _set_cfg(config, concurrency_cfg={"enabled": True, "defaultMaxConcurrent": 1})
+
+    async def run():
+        config.update(lambda c: c['concurrency'].update(enabled=False))
+        slot = "api:toggle"
+        assert await concurrency.try_acquire(slot)
+        try:
+            config.update(lambda c: c['concurrency'].update(enabled=True))
+            assert concurrency.is_saturated(slot)
+        finally:
+            concurrency.release(slot)
+
+    asyncio.run(run())
+
+
 def test_default_max_concurrent(m):
     c = m["concurrency"]
     cfg = m["config"]

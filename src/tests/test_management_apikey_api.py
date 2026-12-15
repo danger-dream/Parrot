@@ -37,6 +37,7 @@ OPERATIONS = {
     "replaceApiKeySecret",
     "reorderApiKeys",
     "resetApiKeyLimiter",
+    "clearApiKeyProtection",
     "getApiKeyStats",
 }
 
@@ -143,7 +144,7 @@ def test_openapi_exact_operation_ids_typed_schemas_examples_and_write_only(tmp_p
         document = app.openapi()
         operations = operation_map(document)
         assert set(operations) == OPERATIONS
-        assert len(operations) == 11
+        assert len(operations) == 12
         for operation_id, (_, _, operation) in operations.items():
             assert operation["tags"] == ["api-keys"]
             assert operation.get("security") == [{"ManagementSession": []}]
@@ -176,6 +177,7 @@ _REQUESTS = [
     ("put", "/api/management/v1/api-keys/alpha/secret", {"customSecret": "replacement-secret"}, {"If-Match": '"ak-fake"'}),
     ("put", "/api/management/v1/api-keys/order", {"keyIds": ["alpha", "busy"]}, {"If-Match": '"aks-fake"'}),
     ("post", "/api/management/v1/api-keys/alpha/actions/reset-limiter", None, {}),
+    ("post", "/api/management/v1/api-keys/alpha/actions/clear-protection", {"restrictionId": "test"}, {"If-Match": '"ak-fake"'}),
     ("get", "/api/management/v1/api-keys/alpha/stats", None, {}),
 ]
 
@@ -211,7 +213,7 @@ def test_every_operation_requires_its_capability_and_never_calls_control(
         "list_api_keys", "create_api_key", "get_api_key", "update_api_key",
         "delete_api_key", "plan_regeneration", "regenerate_api_key",
         "replace_api_key_secret", "reorder_api_keys", "reset_api_key_limiter",
-        "get_api_key_stats",
+        "clear_api_key_protection", "get_api_key_stats",
     ]
     originals = {name: getattr(control, name) for name in names}
     for name, original in originals.items():
@@ -233,7 +235,7 @@ def test_all_operations_happy_path_call_control_once_with_authenticated_actor(tm
         "list_api_keys", "create_api_key", "get_api_key", "update_api_key",
         "delete_api_key", "plan_regeneration", "regenerate_api_key",
         "replace_api_key_secret", "reorder_api_keys", "reset_api_key_limiter",
-        "get_api_key_stats",
+        "clear_api_key_protection", "get_api_key_stats",
     ]
     for name in names:
         original = getattr(control, name)
@@ -474,6 +476,7 @@ def test_body_operations_reject_unknown_fields_with_structured_422(tmp_path):
         ("post", "/api/management/v1/api-keys/alpha/actions/generate-replacement", {"planId": "akplan_fake", "planToken": "fake-token", "unknown": 1}),
         ("put", "/api/management/v1/api-keys/alpha/secret", {"customSecret": "replacement-secret", "unknown": 1}),
         ("put", "/api/management/v1/api-keys/order", {"keyIds": ["alpha", "busy"], "unknown": 1}),
+        ("post", "/api/management/v1/api-keys/alpha/actions/clear-protection", {"restrictionId": "test", "unknown": 1}),
     ]
     try:
         for method, path, body in cases:
@@ -498,6 +501,7 @@ def test_resource_operations_return_404_for_missing_valid_id(tmp_path):
         ("post", "/api/management/v1/api-keys/missing/actions/generate-replacement", {"planId": "akplan_fake", "planToken": "fake-token"}, {}),
         ("put", "/api/management/v1/api-keys/missing/secret", {"customSecret": "replacement-secret"}, {"If-Match": '"ak-any"'}),
         ("post", "/api/management/v1/api-keys/missing/actions/reset-limiter", None, {}),
+        ("post", "/api/management/v1/api-keys/missing/actions/clear-protection", {"restrictionId": "test"}, {"If-Match": '"ak-any"'}),
         ("get", "/api/management/v1/api-keys/missing/stats", None, {}),
     ]
     try:
@@ -524,6 +528,7 @@ def test_all_key_id_routes_reject_invalid_path_with_structured_422(tmp_path):
         ("post", root + "/actions/generate-replacement", {"planId": "akplan_fake", "planToken": "fake-token"}),
         ("put", root + "/secret", {"customSecret": "replacement-secret"}),
         ("post", root + "/actions/reset-limiter", None),
+        ("post", root + "/actions/clear-protection", {"restrictionId": "test"}),
         ("get", root + "/stats", None),
     ]
     try:

@@ -9,6 +9,7 @@ import re
 import pytest
 
 from src.tests.tg_contract import assert_strict_equal, load_jsonl
+from src.tests.test_management_apikey_protection import PROTECTION_CALLBACKS, PROTECTION_STATES
 from src.tests.test_tg_contract_channels_support import SEGMENT, current_cases, run_menu_case
 
 
@@ -59,7 +60,9 @@ def test_apikey_callback_families_are_bidirectionally_complete_and_executed():
         for case in ALL_CASES if case["capabilityId"].startswith("TG-AK-")
         for family in case["entry"]["callbackFamilies"]
     }
-    assert manifest == _callback_families()
+    # The live guard trace in test_management_apikey_protection checks buttons
+    # with per-prompt nonces. Keep the archived callbacks independently covered.
+    assert manifest | PROTECTION_CALLBACKS == _callback_families()
     callbacks = [
         step["data"]
         for case in ALL_CASES if case["capabilityId"].startswith("TG-AK-")
@@ -82,7 +85,7 @@ def test_apikey_state_families_are_bidirectionally_complete():
         for case in ALL_CASES if case["capabilityId"].startswith("TG-AK-")
         for family in case["entry"]["stateFamilies"]
     }
-    assert literals == manifest
+    assert literals == manifest | PROTECTION_STATES
 
 
 def test_apikey_capability_branch_matrix_covers_normative_paths():

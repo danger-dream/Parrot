@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, MutableMapping
 
 from .. import state_db
-from . import codex_identity_projection as _projection
+from . import codex_identity_projection as _projection, turn_queue
 
 OWNER_KIND = "chatgpt-account-id"
 SCHEMA_VERSION = 1
@@ -313,7 +313,7 @@ async def acquire_thread_turn(
             _THREAD_LOCKS[key] = entry
         entry.users += 1
     try:
-        await entry.lock.acquire()
+        await turn_queue.acquire(entry.lock, contended=entry.users > 1)
     except BaseException:
         with _THREAD_LOCKS_GUARD:
             entry.users -= 1

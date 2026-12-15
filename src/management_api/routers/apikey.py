@@ -34,6 +34,7 @@ from ..dependencies import (
 from ..error_mapping import management_error_responses
 from ..response_helpers import response_meta as _meta
 from ..schemas.apikey import (
+    ApiKeyClearProtectionRequest,
     ApiKeyCreateRequest,
     ApiKeyData,
     ApiKeyEnvelope,
@@ -48,6 +49,7 @@ from ..schemas.apikey import (
     ApiKeyOrderData,
     ApiKeyOrderEnvelope,
     ApiKeyOrderRequest,
+    ApiKeyProtectionData,
     ApiKeyRegenerateRequest,
     ApiKeyReplaceSecretRequest,
     ApiKeyReplacementPlanData,
@@ -114,6 +116,7 @@ _KEY_EXAMPLE = {
     "allowedModels": [],
     "limitOverride": None,
     "limiter": _LIMITER_EXAMPLE,
+    "protection": None,
     "monthStats": _EMPTY_USAGE,
     "modelStats": [],
     "revision": '"ak-example"',
@@ -217,6 +220,7 @@ def _key(value: ApiKeyView) -> ApiKeyData:
             maxQueue=value.limit_override.max_queue,
             queueWaitSeconds=value.limit_override.queue_wait_seconds,
         )
+    protection = value.protection
     return ApiKeyData(
         keyId=value.key_id,
         name=value.name,
@@ -234,6 +238,11 @@ def _key(value: ApiKeyView) -> ApiKeyData:
         channelBindingEnabled=value.channel_binding_enabled,
         limitOverride=override,
         limiter=_limiter(value.limiter),
+        protection=ApiKeyProtectionData(
+            id=protection.id, level=protection.level, permanent=protection.permanent,
+            reason=protection.reason, triggeredAt=protection.triggered_at, until=protection.until,
+            rule=protection.rule, count=protection.count, total=protection.total,
+        ) if protection else None,
         monthStats=_usage(value.month_stats),
         modelStats=[_model_usage(item) for item in value.model_stats],
         revision=value.revision,
@@ -640,6 +649,35 @@ def reset_api_key_limiter(
     reject_unknown_query_parameters(request)
     result = control.reset_api_key_limiter(context, key_id)
     return ApiKeyLimiterEnvelope(data=_limiter(result), meta=_meta(request))
+
+
+@router.post(
+    "/api-keys/{keyId}/actions/clear-protection",
+    operation_id="clearApiKeyProtection",
+    response_model=ApiKeyEnvelope,
+    responses={
+        **_success(200, _KEY_EXAMPLE),
+        **_errors(
+            *_COMMON_WRITE_ERRORS,
+            ManagementErrorCode.CONFIRMATION_REQUIRED,
+            ManagementErrorCode.RESOURCE_NOT_FOUND,
+            ManagementErrorCode.STATE_CONFLICT,
+        ),
+    },
+)
+def clear_api_key_protection(
+    body: ApiKeyClearProtectionRequest,
+    request: Request,
+    key_id: Annotated[KeyId, Path(alias="keyId")],
+    context: Annotated[ManagementContext, Depends(require_capability(Capability.WRITE))],
+    control: Annotated[ApiKeyControl, Depends(get_api_key_control)],
+    if_match: Annotated[str | None, Header(alias="If-Match")] = None,
+) -> ApiKeyEnvelope:
+    reject_unknown_query_parameters(request)
+    result = control.clear_api_key_protection(
+        context, key_id, restriction_id=body.restrictionId, if_match=if_match,
+    )
+    return ApiKeyEnvelope(data=_key(result), meta=_meta(request))
 
 
 @router.get(

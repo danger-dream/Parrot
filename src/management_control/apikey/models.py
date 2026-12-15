@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
+from typing import Literal
 
 
 class ApiKeySource(str, Enum):
@@ -86,6 +87,21 @@ class ApiKeyLimitOverride:
 
 
 @dataclass(frozen=True, slots=True)
+class ApiKeyProtection:
+    """Current automatic restriction, separate from the manual switch and limiter."""
+
+    id: str
+    level: int
+    permanent: bool
+    reason: str
+    triggered_at: int  # Unix milliseconds
+    until: int | None
+    rule: Literal["continuous", "repeated"]
+    count: int
+    total: int
+
+
+@dataclass(frozen=True, slots=True)
 class ApiKeyView:
     key_id: str
     name: str
@@ -111,6 +127,7 @@ class ApiKeyView:
     model_blocks: tuple[dict, ...] = ()
     allowed_channels: tuple[str, ...] = ()
     channel_binding_enabled: bool = False
+    protection: ApiKeyProtection | None = None
 
 
 @dataclass(frozen=True, slots=True)

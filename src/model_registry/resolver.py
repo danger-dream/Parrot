@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Callable, Mapping
 
 from .names import EFFORTS, fold, nearest_effort, suffix_traits
-from .offers import Offer
+from .offers import Offer, can_disable_thinking
 from .pipeline import Registry
 
 DEFAULT_EFFORT = "high"
@@ -85,9 +85,7 @@ def _can_stop(offer: Offer) -> bool:
     fixed = _fixed_thinking(offer)
     if fixed:
         return fixed == "off"
-    # Codex lists off as an effort; other providers may expose a separate switch.
-    return (offer.thinking == "toggle" or offer.provider != "openai"
-            or not offer.efforts or "none" in offer.efforts)
+    return can_disable_thinking(offer.provider, offer.efforts, offer.thinking)
 
 
 def choose_in_source(offers: list[Offer], wanted: str, explicit: bool, think: str | None) -> Choice | None:
@@ -105,7 +103,11 @@ def choose_in_source(offers: list[Offer], wanted: str, explicit: bool, think: st
         return Choice(exact, wanted, think, explicit)
     if free:
         offer = next((o for o in free if explicit and wanted in o.efforts), free[0])
-        alias = wanted not in EFFORTS or (wanted == "ultra" and offer.provider == "openai")
+        # Binding metadata constrains explicit requests; an API proxy still
+        # owns its default when the caller did not specify an intensity.
+        if offer.provider == "api" and not explicit:
+            return Choice(offer, None, think)
+        alias = wanted not in EFFORTS or (wanted == "ultra" and offer.provider in {"openai", "api"})
         if not offer.efforts or (explicit and alias):
             return Choice(offer, wanted if explicit else None, think, explicit)
         # A positive intensity must never be rounded to off, or vice versa.

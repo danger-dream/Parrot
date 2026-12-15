@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
 from .names import EFFORTS, compare_key
-from .offers import Offer, collect, record_capabilities, with_legacy
+from .offers import Offer, api_offer, collect, record_capabilities, with_legacy
 from .pipeline import CatalogIndex, Registry, build
 from .resolver import DEFAULT_EFFORT, Choice, choose, choose_in_source, resolve
 
@@ -366,21 +366,31 @@ def unsupported_reasoning(offers: list[Offer], reasoning: Reasoning, traits: Map
 
 
 def legacy_choice(channel, wire: str, body: Mapping[str, Any], ingress: str) -> tuple[Choice | None, str | None]:
-    """Check declared OAuth capabilities without changing legacy naming or defaults."""
+    """Check explicit controls without changing legacy naming or defaults."""
     provider = getattr(channel, "provider", "")
-    if provider not in {"openai", "workbuddy", "zhipu"}:
+    is_api = getattr(channel, "type", "") == "api"
+    if not is_api and provider not in {"openai", "workbuddy", "zhipu"}:
         return None, None
     reasoning = request_reasoning(body, ingress)
     if not reasoning.effort and reasoning.thinking != "off":
         return None, None
-    record = getattr(channel, "_account_model_records", {}).get(wire)
-    if record is None:
-        catalog = (getattr(channel, "account", None) or {}).get("account_model_catalog") or {}
-        record = next((r for r in catalog.get("models") or [] if isinstance(r, dict) and r.get("id") == wire), None)
-    if not record:
-        return None, None
-    levels, thinking = record_capabilities(record)
-    offer = Offer(channel.key, provider, wire, wire, efforts=levels, thinking=thinking)
+    if is_api:
+        offer = api_offer(channel.key, wire, body.get("model") or wire, getattr(channel, "protocol", "anthropic"))
+        if not offer.efforts and not offer.thinking:
+            return None, None
+    else:
+        record = getattr(channel, "_account_model_records", {}).get(wire)
+        if record is None:
+            # Zhipu's stored catalog can still spell a canonical id in upper case.
+            from .. import model_names
+            catalog = (getattr(channel, "account", None) or {}).get("account_model_catalog") or {}
+            canonical = model_names.canonical_id(provider, wire)
+            record = next((r for r in catalog.get("models") or [] if isinstance(r, dict)
+                           and model_names.canonical_id(provider, str(r.get("id") or "")) == canonical), None)
+        if not record:
+            return None, None
+        levels, thinking = record_capabilities(record)
+        offer = Offer(channel.key, provider, wire, wire, efforts=levels, thinking=thinking)
     choice = choose_in_source([offer], reasoning.effort or "none", True, reasoning.thinking)
     return (choice, None) if choice else (None, unsupported_reasoning([offer], reasoning, {}))
 
@@ -424,6 +434,11 @@ def apply(body: dict, choice: Choice | None, ingress: str) -> dict:
         return body
     reasoning = request_reasoning(body, ingress)
     fixed = "effort" in choice.offer.traits
+    if choice.thinking == "off" and choice.offer.provider == "api" and "none" in choice.offer.efforts:
+        # Native API effort controls require the advertised spelling. For an
+        # Anthropic ingress the bridge reads output_config.effort; a disabled
+        # thinking switch alone would simply omit the upstream level.
+        return _write(body, ingress, "none", off=False)
     if choice.thinking == "off" and reasoning.thinking != "off" and reasoning.effort is None:
         return _write(body, ingress, None, off=True)
     if choice.adapted and choice.effort and reasoning.effort is not None:

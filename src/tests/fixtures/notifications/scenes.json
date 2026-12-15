@@ -127,6 +127,27 @@
       "✖ 关闭"
     ]
   },
+  "api_key.guard.warning": {
+    "text": "⚠️ <b>API Key 异常请求告警</b>\n来源 Key：fixture-key\n\n原因：请求参数错误\n连续错误：5 次\n\n本次仅告警，未限制调用。\n处理：请检查客户端请求，避免反复重试同一错误。\n触发时间（北京时间）：2026-10-16 08:00:00",
+    "actions": [
+      "🔑 Key：fixture-key",
+      "✖ 关闭"
+    ]
+  },
+  "api_key.guard.suspended": {
+    "text": "❌ <b>API Key 已暂停使用</b>\n来源 Key：fixture-key\n\n原因：模型不支持此推理设置\n重复错误：40 次请求中，20 次为同一模型的同类错误\n限制级别：1\n解禁时间（北京时间）：2026-10-16 08:05:00\n\n暂停期间，此 Key 的所有请求都会被拒绝。\n处理：请先修正客户端请求，暂停到期后自动解除。\n触发时间（北京时间）：2026-10-16 08:00:00",
+    "actions": [
+      "🔑 Key：fixture-key",
+      "✖ 关闭"
+    ]
+  },
+  "api_key.guard.permanent": {
+    "text": "🚨 <b>API Key 已永久禁用</b>\n来源 Key：fixture-key\n\n原因：模型不存在\n连续错误：10 次\n限制级别：4\n\n此 Key 不会自动恢复。\n处理：修正客户端请求后，请管理员手动解除限制。\n触发时间（北京时间）：2026-10-16 08:00:00",
+    "actions": [
+      "🔑 Key：fixture-key",
+      "✖ 关闭"
+    ]
+  },
   "error.rule.matched": {
     "text": "⚠️ <b>OpenAI · 错误处理规则已触发</b>\n账号：A&lt;b&gt;（same@example.test · 工作区 Team）\n\n命中规则：MiniMax Token Plan 用尽\n判定为：额度用尽\n模型：m\n重置时间：2027-01-01 08:00\n错误代码：2067\n\n已按规则处理这次上游错误。\n处理：在「错误处理」页面可以查看或调整这条规则。\n2026-10-16 08:00:00",
     "actions": [

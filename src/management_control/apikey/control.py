@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
-from src import apikey_limiter, config, log_db
+from src import apikey_guard, apikey_limiter, config, log_db
 from src.channel import registry
 from src.management_auth import (
     AuthMethod,
@@ -35,6 +35,7 @@ from .models import (
     ApiKeyLimiterSnapshot,
     ApiKeyModelUsage,
     ApiKeyPage,
+    ApiKeyProtection,
     ApiKeyProvenance,
     ApiKeyReplacementPlan,
     ApiKeySecretResult,
@@ -77,6 +78,7 @@ class ApiKeyControl:
         config_store: Any = config,
         provenance_store: ManagementStateStore | None = None,
         limiter: Any = apikey_limiter,
+        guard: Any = apikey_guard,
         statistics: Any = log_db,
         model_registry: Any = registry,
         audit_sink: AuditSink | None = None,
@@ -87,6 +89,7 @@ class ApiKeyControl:
         self._config = config_store
         self._provenance_store = provenance_store
         self._limiter = limiter
+        self._guard = guard
         self._stats = statistics
         self._models = model_registry
         self._audit = audit_sink
@@ -464,6 +467,8 @@ class ApiKeyControl:
         self._forget_provenance(key_id)
         self._limiter.forget_key(key_id)
         self._record(context, "apikey.delete", key_id)
+        # Rotation keeps the same logical Key. Only deletion discards its penalties.
+        self._guard.forget(key_id)
 
     def plan_regeneration(
         self, context: ManagementContext, key_id: str,
@@ -604,6 +609,28 @@ class ApiKeyControl:
         self._limiter.forget_key(key_id)
         self._record(context, "apikey.limiter.reset", key_id)
         return self._limiter_snapshot(key_id)
+
+    def clear_api_key_protection(
+        self,
+        context: ManagementContext,
+        key_id: str,
+        *,
+        restriction_id: str,
+        if_match: str | None,
+    ) -> ApiKeyView:
+        self._require(context, Capability.WRITE)
+        if not if_match or not restriction_id:
+            raise ManagementError(ManagementErrorCode.CONFIRMATION_REQUIRED, "Confirm the key and its restriction")
+        entry = self._raw_keys().get(key_id)
+        if entry is None:
+            raise self._not_found(key_id)
+        self._check_revision(key_id, entry, if_match)
+        # Restrictions can change without a config revision. Compare-and-clear
+        # the exact instance the operator saw; never clear a fresh punishment.
+        if not self._guard.clear(key_id, restriction_id):
+            raise ManagementError(ManagementErrorCode.STATE_CONFLICT, "API key restriction expired or changed")
+        self._record(context, "apikey.protection.clear", key_id)
+        return self._current_view(key_id)
 
     # ----- validators exposed for the Telegram adapter -------------------
 
@@ -748,6 +775,7 @@ class ApiKeyControl:
             channel_binding_enabled=entry.get("channelBindingEnabled", bool(entry.get("allowedChannels"))) is True,
             limit_override=override,
             limiter=self._limiter_snapshot(name),
+            protection=self._protection_snapshot(name),
             month_stats=self._usage(stats),
             model_stats=model_stats,
             revision=self._entry_revision(name, entry),
@@ -761,6 +789,16 @@ class ApiKeyControl:
             raise self._not_found(key_id)
         return self._view(
             key_id, raw, list(keys).index(key_id) + 1, None, (), include_secret,
+        )
+
+    def _protection_snapshot(self, key_id: str) -> ApiKeyProtection | None:
+        state = self._guard.status(key_id)
+        if state is None:
+            return None
+        return ApiKeyProtection(
+            id=state["id"], level=state["level"], permanent=state["permanent"],
+            reason=state["reason"], triggered_at=state["triggeredAt"], until=state["until"],
+            rule=state["rule"], count=state["count"], total=state["total"],
         )
 
     def _limiter_snapshot(self, key_id: str) -> ApiKeyLimiterSnapshot:

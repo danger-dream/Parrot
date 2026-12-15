@@ -17,7 +17,7 @@ from typing import Optional
 from starlette.requests import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from .. import auth, config
+from .. import apikey_guard, auth, config
 from . import policy
 
 # 管理端可读的运行时状态：端点、挂载信息与最近一次装配结果。
@@ -140,6 +140,13 @@ class MCPAuthGate:
             )
             return
 
+        block = apikey_guard.restriction(key_name)
+        if block:
+            response = apikey_guard.http_response(block)
+            response.headers["Cache-Control"] = "no-store"
+            await response(scope, receive, send)
+            return
+
         if not auth.mcp_allowed(key_name):
             # 认证通过但未获 MCP 授权：与认证失败区分，便于客户自查配置。
             await _send_json(send, 403, {
@@ -157,7 +164,42 @@ class MCPAuthGate:
         from mcp.server.transport_security import RequestBodyLimitMiddleware
 
         limit = int(policy.settings().get("maxRequestBodyBytes") or 33554432)
-        await RequestBodyLimitMiddleware(self.app, limit)(scope, receive, send)
+        app = RequestBodyLimitMiddleware(self.app, limit)
+        if scope["method"] != "POST":
+            await app(scope, receive, send)
+            return
+
+        # The stateless SDK rejects malformed JSON-RPC envelopes before any
+        # handler runs. Inspect only its local transport errors, never tool
+        # results (including isError) or the configured body limit (413).
+        from mcp_types import INVALID_PARAMS, INVALID_REQUEST, PARSE_ERROR
+
+        status = None
+
+        async def protocol_send(message: Message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif message["type"] == "http.response.body" and status in (400, 406, 415):
+                invalid_type = status == 400 and not (
+                    _header(scope, b"content-type") or ""
+                ).lower().startswith("application/json")
+                status = None
+                try:
+                    envelope = json.loads(message.get("body", b""))
+                except ValueError:
+                    envelope = None
+                # Modern transports can send HTTP 400 *with* a request id for
+                # invalid tool params. Those are already observed by the SDK hook.
+                if invalid_type or (
+                    isinstance(envelope, dict) and envelope.get("jsonrpc") == "2.0"
+                    and envelope.get("id") is None and isinstance(envelope.get("error"), dict)
+                    and envelope["error"].get("code") in (PARSE_ERROR, INVALID_PARAMS, INVALID_REQUEST)
+                ):
+                    await apikey_guard.failure(key_name, "format")
+            await send(message)
+
+        await app(scope, receive, protocol_send)
 
 
 class DisabledMCPApp:

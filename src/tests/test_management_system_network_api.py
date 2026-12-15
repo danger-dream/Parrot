@@ -32,6 +32,7 @@ PATCHES = {
     "/settings/cch": {"mode": "dynamic"},
     "/settings/concurrency": {"enabled": False, "queueWaitSeconds": 0, "defaultMaxConcurrent": 7},
     "/settings/api-key-concurrency": {"enabled": False, "defaultMaxConcurrent": 6, "defaultMaxQueue": 51, "defaultQueueWaitSeconds": 61},
+    "/settings/api-key-guard": {"enabled": False, "warn": 4, "stages": [10, 30]},
     "/settings/quota-monitor": {"enabled": True, "intervalSeconds": 120, "thresholdPercent": 91},
     "/settings/notifications": {"enabled": False, "events": {"networkMonitor": False}},
     "/settings/openai-websocket": {"responsesUpstreamWsForOAuth": True},
@@ -73,7 +74,7 @@ def test_p6_openapi_manifest_is_exact_unique_typed_and_secret_safe(tmp_path):
                 actual.append((method.upper(), path.removeprefix(PREFIX), operation_id))
             assert operation.get("tags"), operation_id
     assert actual == manifest()
-    assert len({row[2] for row in actual}) == 40
+    assert len({row[2] for row in actual}) == 42
     schemas = document["components"]["schemas"]
     assert schemas["Socks5TestRequest"]["properties"]["url"]["writeOnly"] is True
     encoded = json.dumps(document, ensure_ascii=False).lower()

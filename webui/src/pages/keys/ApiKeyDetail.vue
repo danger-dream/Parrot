@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Gauge, KeySquare, ListFilter, Pencil, RefreshCcw, RotateCcw, Trash2, TriangleAlert } from '@lucide/vue'
+import { Gauge, KeySquare, ListFilter, Pencil, RefreshCcw, RotateCcw, ShieldCheck, Trash2, TriangleAlert } from '@lucide/vue'
 import { api, ApiError, enc, type Schemas } from '@/api/client'
 import { onEvent } from '@/api/events'
 import { goLogs, openChannel, openModel } from '@/links'
@@ -28,7 +28,7 @@ import KeyModelBlocksModal from './KeyModelBlocksModal.vue'
 import KeyRegenModal from './KeyRegenModal.vue'
 import KeySecret from './KeySecret.vue'
 import SecretModal from './SecretModal.vue'
-import { MCP_TOOLS, SOURCE_LABEL, keySecret, notifyKeysChanged, sourceLabel, waitText, type ApiKey } from './meta'
+import { MCP_TOOLS, SOURCE_LABEL, keySecret, notifyKeysChanged, protectionInfo, sourceLabel, waitText, type ApiKey } from './meta'
 
 type Stats = Schemas['ApiKeyStatsData']
 
@@ -42,6 +42,7 @@ const busy = ref('')
 const modal = ref<'' | 'blocks' | 'models' | 'channels' | 'mcp' | 'limits' | 'regen' | 'custom'>('')
 const secret = ref<{ value: string; title: string } | null>(null)
 let timer: number | undefined
+let disposed = false
 
 async function load(): Promise<void> {
   try {
@@ -73,12 +74,14 @@ onMounted(() => {
   timer = window.setInterval(() => document.visibilityState === 'visible' && !modal.value && !busy.value && load(), 30_000)
 })
 onBeforeUnmount(() => {
+  disposed = true
   off()
   window.clearInterval(timer)
 })
 watch(() => props.id, load)
 
 const k = computed(() => data.value)
+const protection = computed(() => protectionInfo(data.value))
 const lim = computed(() => data.value?.limiter)
 const limited = computed(() => Boolean(lim.value && lim.value.enabled && !lim.value.unlimited && lim.value.maxConcurrent > 0))
 const byModel = computed(() => [...(stats.value?.byModel || data.value?.modelStats || [])].sort((a, b) => b.usage.total - a.usage.total))
@@ -136,6 +139,40 @@ async function patch(body: Schemas['ApiKeyUpdateRequest'], text: string): Promis
   }
 }
 
+async function clearProtection(): Promise<void> {
+  const d = data.value
+  const p = protection.value
+  if (!d?.protection || !p || busy.value) return
+  const effect = d.enabled ? '管理开关保持启用。' : '此 Key 仍将保持手动停用。'
+  const ok = await confirmAction({
+    title: `解除 API Key「${d.name}」的自动限制？`,
+    detail: `${p.text} · ${p.triggered} 触发（北京时间）\n${d.protection.reason}\n\n异常计数和处罚级别将清零，原有请求记录保留。${effect}`,
+    confirmText: '确认解除',
+  })
+  if (!ok || disposed || props.id !== d.keyId) return
+  // Never retarget an open confirmation when the background refresh runs.
+  if (data.value?.revision !== d.revision || data.value?.protection?.id !== d.protection.id) {
+    toast('Key 或限制已变更，请重新确认', 'error')
+    notifyKeysChanged()
+    return
+  }
+  busy.value = 'clear'
+  try {
+    const res = await api.post<ApiKey>(`/api-keys/${enc(d.keyId)}/actions/clear-protection`, {
+      restrictionId: d.protection.id,
+    } satisfies Schemas['ApiKeyClearProtectionRequest'], { ifMatch: d.revision })
+    if (!disposed && props.id === d.keyId) saved(res.data)
+    else notifyKeysChanged()
+    toast(`已解除 ${d.name} 的自动限制`, 'success', `异常计数和处罚级别已清零。${res.data.enabled ? '' : '此 Key 仍为手动停用。'}`)
+  } catch (err) {
+    toast(errorTitle(err), 'error', errorDetail(err), 7000)
+    notifyKeysChanged()
+    if (!disposed && props.id === d.keyId) load()
+  } finally {
+    busy.value = ''
+  }
+}
+
 async function resetLimiter(): Promise<void> {
   busy.value = 'reset'
   try {
@@ -181,7 +218,8 @@ async function remove(): Promise<void> {
 const statusInfo = computed(() => {
   const d = data.value
   if (!d) return { text: '', tone: 'gray' as const }
-  if (!d.enabled) return { text: '已停用', tone: 'red' as const }
+  if (protection.value) return protection.value
+  if (!d.enabled) return { text: '手动停用', tone: 'red' as const }
   if (d.limiter.inFlight || d.limiter.waiting) return { text: '使用中', tone: 'blue' as const }
   if (d.monthStats.total) return { text: '活跃', tone: 'green' as const }
   return { text: '闲置', tone: 'gray' as const }
@@ -208,16 +246,34 @@ const mcpText = computed(() => {
           <p class="name mono">{{ k.name }}</p>
           <span class="st" :class="`t-${statusInfo.tone}`">{{ statusInfo.text }}</span>
           <span class="grow" />
-          <Switch :model-value="k.enabled" :loading="busy === 'enabled'" label="启用 Key" @update:model-value="patch({ enabled: $event }, $event ? '已启用' : '已停用')" />
+          <Switch :model-value="k.enabled" :loading="busy === 'enabled'" label="启用 Key" @update:model-value="patch({ enabled: $event }, $event ? (protection ? '管理开关已启用，自动限制仍生效' : '已启用') : '已停用')" />
         </div>
         <KeySecret :secret="keySecret(k)" :masked="k.maskedHint" size="md" />
-        <p class="sub">{{ SOURCE_LABEL[k.source] || '来源未知' }} · 第 {{ k.order }} 位 · {{ k.enabled ? '持有这个 Key 的客户端可以正常调用' : '已停用，使用这个 Key 的请求会被拒绝' }}</p>
+        <p class="sub">
+          {{ SOURCE_LABEL[k.source] || '来源未知' }} · 第 {{ k.order }} 位 ·
+          <template v-if="protection">{{ k.enabled ? '管理开关已启用' : '管理开关已手动停用' }}，全部模型和接口受自动限制</template>
+          <template v-else>{{ k.enabled ? '持有这个 Key 的客户端可以正常调用' : '已停用，使用这个 Key 的请求会被拒绝' }}</template>
+        </p>
         <div class="actions">
           <Btn @click="goLogs({ apiKey: k.name })"><ListFilter /> 查看相关请求</Btn>
           <Btn @click="modal = 'regen'"><RefreshCcw /> 重新生成</Btn>
           <Btn @click="modal = 'custom'"><KeySquare /> 替换为自定义密钥</Btn>
         </div>
       </section>
+
+      <DetailSection v-if="protection && k.protection" title="异常请求保护" note="北京时间">
+        <template #actions>
+          <Btn size="sm" :loading="busy === 'clear'" :disabled="!!busy" @click="clearProtection"><ShieldCheck /> 解除限制</Btn>
+        </template>
+        <div class="rows">
+          <div class="row col">
+            <strong :class="`c-${protection.tone}`">{{ protection.rule }}</strong>
+            <p class="reason">{{ k.protection.reason }}</p>
+          </div>
+          <div class="row"><span>触发时间</span><span class="num">{{ protection.triggered }}</span></div>
+          <div class="row"><span>解禁时间</span><span class="num">{{ protection.until || '永久禁用，需管理员解除' }}</span></div>
+        </div>
+      </DetailSection>
 
       <DetailSection title="权限">
         <div class="rows">
@@ -585,6 +641,8 @@ const mcpText = computed(() => {
 .t-green { color: var(--green); }
 .t-blue { color: var(--blue); }
 .t-red { color: var(--red); }
+.t-orange { color: var(--text-orange); }
+.reason { overflow-wrap: anywhere; }
 .t-gray { color: var(--text-3); }
 .grow {
   flex: 1;

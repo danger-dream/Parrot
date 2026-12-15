@@ -13,6 +13,7 @@ import time
 from typing import Any
 
 from src import config, log_db
+from src.management_auth import Capability
 from src.mcp import catalog, mount, policy
 
 from .models.common import DomainControl, stable_revision
@@ -214,7 +215,7 @@ class MCPControl(DomainControl):
 
     def result_body(self, context, call_id):
         """某次调用留存的结果正文；未留存或已清理时返回 None。"""
-        self._read(context)
+        self._authorize(context, Capability.LOG_BODY_READ)
         row = log_db.mcp_call_detail(str(call_id or ""))
         if row is None:
             return None

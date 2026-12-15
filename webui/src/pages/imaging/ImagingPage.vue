@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 import { ImagePlay, RefreshCw } from '@lucide/vue'
 import { api } from '@/api/client'
+import { oauthBus } from '../oauth/oauthApi'
 import { goPage } from '@/links'
 import Page from '@/components/ui/Page.vue'
 import Btn from '@/components/ui/Btn.vue'
@@ -43,6 +44,7 @@ function onSourcesChanged(): void {
   vidSrc.value?.reload()
   accounts.value?.reload()
 }
+watch(() => oauthBus.version, onSourcesChanged)
 function refreshAll(): void {
   onModelsChanged()
   onSourcesChanged()

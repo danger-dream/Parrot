@@ -3,7 +3,7 @@
 设计要点：
 
 - **复用而非复制**：搜索调 ``search_service``，图片调 ``images_openapi_compat``，
-  视频调 ``xai.imagine`` —— 与 HTTP 入口共用同一条实现链路，因此权限、渠道选择、
+  视频生成调 ``xai.imagine`` —— 与 HTTP 入口共用同一条实现链路，因此权限、渠道选择、
   日志、缓存和媒体 URL 生成天然一致。
 - **按 Key 实时生成工具表**：``tools/list`` 每次按当前配置与该 Key 的授权计算，
   工具说明里的可选值随之更新（引擎/模型增删后无需重启）。
@@ -23,9 +23,10 @@ import mcp_types as types
 from mcp.server.lowlevel import Server
 from mcp.server.lowlevel.server import ServerRequestContext
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import ValidationError
 from starlette.responses import Response
 
-from .. import drain, apikey_limiter, auth, config, image_artifacts, log_db, search_service
+from .. import apikey_guard, apikey_limiter, auth, config, drain, image_artifacts, log_db, search_service
 from ..async_owned import await_owned
 from . import catalog, policy, request_adapter
 
@@ -240,12 +241,34 @@ def build_tool(tool_name: str, key_name: Optional[str] = None) -> types.Tool:
 # ── 工具实现 ────────────────────────────────────────────────────────────────
 
 
-def _pick_source(arguments: dict) -> Optional[str]:
-    """从统一参数里取出 source；auto/空 表示不指定。"""
-    value = str(arguments.get("source") or "").strip()
+def _pick_source(arguments: dict, field: str = "source") -> Optional[str]:
+    """从统一参数里取出 source（或旧 model）；auto/空 表示不指定。"""
+    value = str(arguments.get(field) or "").strip()
     if not value or value.lower() == catalog.AUTO:
         return None
     return value
+
+
+def _mark_media_source_error(kind: str, source: str, key_name: Optional[str]) -> None:
+    """Discovery hides disabled, unavailable and ungranted models alike."""
+    from .. import image_catalog, media_config, model_mapping, model_names, model_state
+    from ..xai import imagine
+
+    if not media_config.settings(kind).get("enabled", True):
+        return
+    target = model_mapping.get_global_map().get(source, source)
+    if not all(model_state.is_global_enabled(name) for name in {target, source}):
+        return
+    configured = image_catalog.models() if kind == "image" else imagine.video_models()
+    if target not in configured:
+        # A stale target of a configured alias is not a caller typo.
+        if configured and target == source:
+            apikey_guard.mark_error("unknown_model", source)
+        return
+    entry = auth.api_key_entry(key_name) or {}
+    allowed = model_names.expand_legacy_permissions(list(entry.get("allowedModels") or []))
+    if allowed and source not in allowed and target not in allowed:
+        apikey_guard.mark_error("forbidden_model", source)
 
 
 def _apply_source(arguments: dict, *, kind: str, tool_name: str = "web_search",
@@ -264,12 +287,15 @@ def _apply_source(arguments: dict, *, kind: str, tool_name: str = "web_search",
                 raise ToolError(
                     "X（Twitter）搜索当前不可用：需要至少一个已接入、启用且状态可用的 xAI OAuth 搜索账户。"
                 )
+            if available and not any(row.get("id") == source for row in search_service.backend_statuses()):
+                apikey_guard.mark_error("parameter")
             raise ToolError(
                 f"搜索引擎 {source!r} 当前不可用。当前可用：{', '.join(available) or '无'}。"
             )
         return source
     available = catalog.media_sources(kind, key_name)
     if source not in available:
+        _mark_media_source_error(kind, source, key_name)
         raise ToolError(
             f"模型 {source!r} 当前不可用。当前可用：{', '.join(available) or '无'}。"
         )
@@ -329,8 +355,8 @@ def _requested_model(arguments: dict, *, kind: str, key_name: Optional[str] = No
     source = _apply_source(arguments, kind=kind, key_name=key_name)
     if source:
         return source
-    legacy = str(arguments.get("model") or "").strip()
-    if legacy and legacy.lower() != catalog.AUTO:
+    legacy = _pick_source(arguments, "model")
+    if legacy:
         return legacy
     resolved = _auto_model(kind, key_name)
     if resolved:
@@ -348,9 +374,11 @@ def _timeout_override(arguments: dict) -> Optional[float]:
         if isinstance(value, bool):
             raise TypeError("boolean is not a timeout")
         seconds = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
+        apikey_guard.mark_error("parameter")
         raise ToolError("timeout_seconds 必须是数字。") from exc
     if not 0.1 <= seconds <= 600:
+        apikey_guard.mark_error("parameter")
         raise ToolError("timeout_seconds 须在 0.1 到 600 秒之间。")
     return seconds
 
@@ -370,9 +398,23 @@ def _extract_arguments(arguments: dict) -> dict:
     return {"url": arguments.get("url")}
 
 
+def _caller_search_error(exc: search_service.SearchError, tool_name: str, arguments: dict) -> bool:
+    if exc.response_status or exc.code not in ("invalid_search_input", "unsupported_search_parameter"):
+        return False
+    # Configurable query / URL limits share the input validator's error code.
+    # An empty query is always invalid, a short nonempty one depends on policy.
+    settings = search_service.settings()
+    if tool_name == "web_fetch":
+        url = str(arguments.get("url") or "").strip()
+        return len(url) <= int(settings["maxFetchUrlChars"])
+    query = str(arguments.get("query") or "").strip()
+    return not query or len(query) >= int(settings["minQueryChars"])
+
+
 def _fetch_max_chars(arguments: dict) -> Optional[int]:
     value = arguments.get("max_chars")
     if value is not None and (type(value) is not int or value < 1000):
+        apikey_guard.mark_error("parameter")
         raise ToolError("max_chars 必须是至少 1000 的整数。")
     return value
 
@@ -487,6 +529,7 @@ async def _run_image(tool_name: str, arguments: dict, *, key_name: Optional[str]
     if tool_name == "image_edit":
         images = arguments.get("images")
         if not isinstance(images, list) or not images:
+            apikey_guard.mark_error("parameter", payload["model"])
             raise ToolError("image_edit 需要 images 参数（至少一张图片）。")
         payload["image"] = images
         if arguments.get("mask"):
@@ -706,7 +749,7 @@ async def _on_call_tool(ctx: ServerRequestContext, params: types.CallToolRequest
         log_db.record_mcp_call,
         call_id=call_id, tool_name=tool_name, api_key_name=key_name,
         client_name=client_name, client_version=client_version,
-        protocol_version=protocol_version, params=arguments,
+        protocol_version=protocol_version, params=arguments if tool_name in catalog.TOOL_NAMES else {},
     ))
 
     async def finish(status: str, *, error_code: Optional[str] = None,
@@ -736,41 +779,62 @@ async def _on_call_tool(ctx: ServerRequestContext, params: types.CallToolRequest
             handle = await await_owned(record_task)
         except Exception:
             pass
+        if key_name and (block := apikey_guard.restriction(key_name)):
+            return await fail(block.message, status="denied", error_code="api_key_restricted")
         if tool_name not in catalog.TOOL_NAMES:
+            if key_name and policy.enabled() and auth.mcp_allowed(key_name):
+                await apikey_guard.failure(key_name, "parameter")
             return await fail(f"未知工具 {tool_name}。", status="denied", error_code="unknown_tool")
         if not policy.tool_allowed(key_name, tool_name):
             return await fail(policy.denial_reason(key_name, tool_name),
                               status="denied", error_code="tool_not_allowed")
 
         partial_error = None
+        lease = None
+        count_call = bool(key_name) and tool_name != "video_status"
         try:
-            async with asyncio.timeout(_timeout_override(arguments)):
-                # The SDK already consumed the body. Do not let a second receive
-                # watcher compete with its transport; task cancellation drops the waiter.
-                lease = await apikey_limiter.acquire(key_name)
-                try:
+            # One observation covers both tool validation and the synthesized
+            # media handler. Commit it before handing the slot to the next call.
+            with apikey_guard.observation() as outcome:
+                async with asyncio.timeout(_timeout_override(arguments)):
+                    # The SDK already consumed the body; do not compete with its receive watcher.
+                    lease = await apikey_limiter.acquire(key_name)
                     entry = auth.api_key_entry(key_name)
                     if not entry or entry.get("enabled") is False or not policy.tool_allowed(key_name, tool_name):
                         return await fail("当前 API Key 或工具授权已失效。", status="denied",
                                           error_code="tool_not_allowed")
+                    if block := apikey_guard.restriction(key_name):
+                        return await fail(block.message, status="denied", error_code="api_key_restricted")
                     result, extra = await _dispatch(
                         tool_name, arguments, key_name=key_name, base_url=base_url, request_id=call_id,
                     )
-                finally:
-                    await await_owned(lease.release())
         except _PartialToolResult as exc:
             result, extra, partial_error = exc.result, exc.extra, str(exc)
         except apikey_limiter.ApiKeyLimitError as exc:
             return await fail(exc.message, status="denied", error_code="api_key_limit_" + exc.reason)
         except ToolError as exc:
+            if count_call and outcome.kind:
+                model = outcome.model
+                if not model and tool_name in catalog.MEDIA_TOOL_REQUIREMENTS:
+                    # A deadline can fail before the media model is resolved.
+                    model = _pick_source(arguments) or _pick_source(arguments, "model") or ""
+                await apikey_guard.failure(key_name, outcome.kind, model)
             return await fail(str(exc), status="error", error_code="tool_error")
         except search_service.SearchError as exc:
+            if count_call and _caller_search_error(exc, tool_name, arguments):
+                await apikey_guard.failure(key_name, "parameter")
             return await fail(f"{exc.message}（{exc.code}）", status="error", error_code=exc.code)
         except asyncio.TimeoutError:
             return await fail("调用超时，请重试或缩小请求范围。", status="timeout", error_code="timeout")
         except Exception:
             return await fail("工具执行失败，请稍后重试或联系服务管理员。",
                               status="error", error_code="internal_error")
+        else:
+            if count_call:
+                await apikey_guard.success(key_name)
+        finally:
+            if lease is not None:
+                await await_owned(lease.release())
 
         text = json.dumps(result, ensure_ascii=False, default=str)
         extra = dict(extra or {})
@@ -805,14 +869,31 @@ async def _on_call_tool(ctx: ServerRequestContext, params: types.CallToolRequest
             raise
 
 
+async def _observe_tool_params(ctx: ServerRequestContext, call_next):
+    """The SDK validates the RPC params before entering on_call_tool."""
+    try:
+        return await call_next(ctx)
+    except ValidationError:
+        params = ctx.params or {}
+        if ctx.method == "tools/call" and params.get("name") != "video_status" and (key := _key_name(ctx)):
+            # A validation error *serializing a result* is not the caller's fault.
+            try:
+                types.CallToolRequestParams.model_validate(params, by_name=False)
+            except ValidationError:
+                await apikey_guard.failure(key, "format")
+        raise
+
+
 def build_server() -> Server:
     """构造 MCP 服务端（每次 tools/list 都按当前配置与该 Key 计算）。"""
     from .. import __version__
 
-    return Server(
+    server = Server(
         SERVER_NAME,
         version=__version__,
         instructions=SERVER_INSTRUCTIONS,
         on_list_tools=on_list_tools,
         on_call_tool=on_call_tool,
     )
+    server.middleware.append(_observe_tool_params)
+    return server

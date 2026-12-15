@@ -1,9 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted } from 'vue'
 import { Film, Image as ImageIcon } from '@lucide/vue'
-import { api, enc, type Schemas } from '@/api/client'
-import { toast } from '@/stores/ui'
-import { errorDetail, errorTitle } from '@/utils/errors'
+import type { Schemas } from '@/api/client'
+import { useMediaSources } from './useMediaSources'
 import { openChannel } from '@/links'
 import Badge from '@/components/ui/Badge.vue'
 import Card from '@/components/ui/Card.vue'
@@ -21,36 +20,10 @@ const props = defineProps<{ kind: 'image' | 'video' }>()
 const emit = defineEmits<{ changed: [] }>()
 const noun = computed(() => (props.kind === 'image' ? '图片' : '视频'))
 
-const items = ref<Source[] | null>(null)
-const error = ref('')
-const busy = ref('')
-const now = useNow()
-
-async function load(): Promise<void> {
-  try {
-    items.value = (await api.get<Schemas['MediaSourcesData']>(`/media/${props.kind}/sources`)).data.sources
-    error.value = ''
-  } catch (err) {
-    error.value = errorTitle(err)
-  }
-}
+const { items, error, busy, load, toggle } = useMediaSources(props.kind, () => emit('changed'))
 onMounted(load)
+const now = useNow()
 defineExpose({ reload: load })
-
-async function toggle(s: Source, v: boolean): Promise<void> {
-  busy.value = s.sourceId
-  try {
-    const r = await api.patch<Source>(`/media/${props.kind}/sources/${enc(s.sourceId)}`, { enabled: v }, { ifMatch: s.revision })
-    if (items.value) items.value = items.value.map((x) => (x.sourceId === s.sourceId ? r.data : x))
-    toast(v ? `已允许 ${s.label} 用于${noun.value}` : `已停止 ${s.label} 用于${noun.value}`, 'success')
-    emit('changed')
-  } catch (err) {
-    toast(errorTitle(err), 'error', errorDetail(err), 7000)
-    await load()
-  } finally {
-    busy.value = ''
-  }
-}
 
 function kindOf(id: string): string {
   return id.startsWith('api:') ? 'API 渠道' : 'OAuth 账号'
@@ -82,7 +55,7 @@ function pause(s: Source) {
         </div>
         <Switch
           :model-value="s.enabled"
-          :loading="busy === s.sourceId"
+          :loading="busy.has(s.sourceId)"
           :disabled="!s.enabled && !s.canEnable"
           :label="`${s.label} 用于${noun}`"
           :title="!s.enabled && !s.canEnable ? '账号状态异常，需先在账号管理中修复' : undefined"

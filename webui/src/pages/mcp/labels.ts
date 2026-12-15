@@ -42,11 +42,14 @@ const ERROR_LABEL: Record<string, string> = {
   search_upstream_error: '搜索上游返回错误',
   tool_error: '工具执行出错',
   tool_disabled: '工具已关闭',
+  tool_not_allowed: '工具未获授权',
+  api_key_restricted: 'Key 受限',
+  timeout: '调用超时',
+  cancelled: '调用已取消',
   mcp_not_allowed: '该 Key 未开启 MCP',
 }
-export function errorLabel(code: string | null | undefined): string {
-  if (!code) return ''
-  return ERROR_LABEL[code] || code
+export function errorLabel(code: string | null | undefined, fallback = code || ''): string {
+  return (code && ERROR_LABEL[code]) || fallback
 }
 
 /** The one input that tells what a call was about (query / URL / prompt / task id). */

@@ -69,6 +69,9 @@ def _retry_chain_label(outcome: str) -> str:
         "candidate_guard": "候选不兼容",
         "guard_error": "请求拦截",
         "request_invalid": "请求无效",
+        "queue_timeout": "排队超时",
+        "client_disconnected": "客户端断开",
+        "cancelled": "已取消",
     }
     return labels.get(outcome, outcome or "?")
 
@@ -898,6 +901,8 @@ def _render_detail(detail: dict) -> str:
         attempt_metrics = _detail_metric_line(c, first_applicable=final_mode != "http_non_stream")
         if attempt_metrics:
             lines.append(f"     · 终止轮摘要: {attempt_metrics}")
+        if c.get("session_wait_ms") is not None:
+            lines.append(f"     · 同会话排队: {ui.fmt_ms(c['session_wait_ms'])}（不计入上游耗时）")
         if c.get("attempt_elapsed_ms") is not None:
             lines.append(f"     · 渠道尝试全程（外层）: {ui.fmt_ms(c.get('attempt_elapsed_ms'))}")
         attempt_stages = _detail_stage_line(c)

@@ -34,7 +34,7 @@ from websockets.exceptions import InvalidStatus
 import threading
 
 from . import (
-    affinity, blacklist, channel_state, compact_rescue, concurrency, config, cooldown, error_rule_effects, error_rules,
+    affinity, apikey_guard, blacklist, channel_state, compact_rescue, concurrency, config, cooldown, error_rule_effects, error_rules,
     errors, fingerprint,
     local_web_tools, log_db, model_mapping, model_metadata, model_pricing, model_reroute, model_state, notifier, oauth_errors, oauth_manager, quota_errors, scorer, state_db,
     token_counter, upstream,
@@ -44,7 +44,7 @@ from .oauth import quota_recovery
 from .providers.workbuddy_errors import QUOTA_CODES as WORKBUDDY_QUOTA_CODES
 from .channel.openai_oauth_channel import OpenAIOAuthChannel
 from .transform import cc_account_isolation as cc_isolation, cc_mimicry
-from .openai import compaction_owner, deepseek_reasoning, reasoning_replay
+from .openai import compaction_owner, deepseek_reasoning, reasoning_replay, turn_queue
 from .openai.recovery import capture_error_advice, remaining_retry_delay, rebuild_full_request, WS_RESET_CODES
 from .openai.transform.guard import GuardError
 from .openai.codex_identity import (
@@ -2038,12 +2038,15 @@ def _anthropic_json_from_response(response: Response) -> tuple[dict | None, str 
         obj = json.loads(raw)
     except Exception as exc:
         return None, f"invalid compact rescue response json: {exc}"
-    if isinstance(obj, dict) and obj.get("type") == "error":
-        err = obj.get("error") if isinstance(obj.get("error"), dict) else obj
-        msg = err.get("message") if isinstance(err, dict) else None
-        return None, str(msg or "compact rescue upstream error")
     if not isinstance(obj, dict):
         return None, "compact rescue response is not an object"
+    if obj.get("type") == "error" or obj.get("error") is not None:
+        err = obj.get("error") if isinstance(obj.get("error"), dict) else obj
+        return None, str(err.get("message") or "compact rescue upstream error")
+    if not 200 <= response.status_code < 300:
+        return None, f"compact rescue upstream HTTP {response.status_code}"
+    if not isinstance(obj.get("content"), list):
+        return None, "invalid compact rescue message content"
     return obj, None
 
 
@@ -2222,7 +2225,7 @@ async def _run_compact_direct_rescue_with_compression_model(
         return None, f"compression model failed: {err}"
     text = compact_rescue.extract_anthropic_message_text(obj).strip()
     if not text:
-        return None, "compression model produced empty summary"
+        return None, f"compression model produced empty summary: {compact_rescue.empty_summary_diagnostics(obj)}"
     print(
         f"[compact-rescue] direct compression succeeded request={request_id} "
         f"summary_chars={len(text)}"
@@ -2363,12 +2366,12 @@ async def _run_compact_map_reduce_rescue(
         f"model={active_model or body.get('model')}"
     )
     try:
-        async def run_segment(idx: int, chunk: list[Any]) -> str:
+        async def run_segment(idx: int, count: int, key: str, chunk: list[Any]) -> tuple[str, str]:
             chunk_body = compact_rescue.build_segment_summary_body(
                 body,
                 chunk,
                 segment_index=idx,
-                segment_count=len(chunks),
+                segment_count=count,
             )
             if map_reduce_route is not None and map_reduce_model:
                 chunk_body["model"] = map_reduce_model
@@ -2378,7 +2381,7 @@ async def _run_compact_map_reduce_rescue(
                     int(chunk_body.get("max_tokens") or bound_output_limit),
                     bound_output_limit,
                 )
-            sub_id = f"{request_id}:compact:{idx}"
+            sub_id = f"{request_id}:compact:{key}"
             response = await run_failover(
                 active_schedule_result,
                 chunk_body,
@@ -2391,39 +2394,63 @@ async def _run_compact_map_reduce_rescue(
             )
             obj, err = _anthropic_json_from_response(response)
             if err or obj is None:
-                raise RuntimeError(f"segment {idx}/{len(chunks)} failed: {err}")
+                raise RuntimeError(err)
             text = compact_rescue.extract_anthropic_message_text(obj).strip()
             if not text:
-                raise RuntimeError(f"segment {idx}/{len(chunks)} produced empty summary")
-            print(f"[compact-rescue] segment {idx}/{len(chunks)} summary chars={len(text)}")
-            return text
+                details = compact_rescue.empty_summary_diagnostics(obj)
+                print(f"[compact-rescue] segment request={sub_id} produced empty summary: {details}")
+                return "", details
+            print(f"[compact-rescue] segment {idx}/{count} request={sub_id} summary chars={len(text)}")
+            return text, ""
 
         concurrency = compact_rescue.segment_concurrency()
         print(
             f"[compact-rescue] running {len(chunks)} segment summaries in parallel "
             f"concurrency={'unlimited' if concurrency <= 0 else concurrency}"
         )
-        if concurrency > 0:
-            sem = asyncio.Semaphore(concurrency)
+        slots = asyncio.Semaphore(concurrency) if concurrency > 0 else nullcontext()
 
-            async def run_segment_limited(idx: int, chunk: list[Any]) -> str:
-                async with sem:
-                    return await run_segment(idx, chunk)
+        async def run_batch(jobs: list[tuple[int, str, list[Any]]], count: int) -> list[tuple[str, str]]:
+            async def limited(idx: int, key: str, chunk: list[Any]) -> tuple[str, str]:
+                async with slots:
+                    return await run_segment(idx, count, key, chunk)
 
-            segment_results = await asyncio.gather(
-                *(run_segment_limited(idx, chunk) for idx, chunk in enumerate(chunks, start=1)),
-                return_exceptions=True,
-            )
-        else:
-            segment_results = await asyncio.gather(
-                *(run_segment(idx, chunk) for idx, chunk in enumerate(chunks, start=1)),
-                return_exceptions=True,
-            )
+            results = await asyncio.gather(*(limited(*job) for job in jobs), return_exceptions=True)
+            # A real error in any sibling must not be obscured by an empty summary.
+            completed = []
+            for (_, key, _), result in zip(jobs, results):
+                if isinstance(result, Exception):
+                    raise RuntimeError(f"segment {key}/{len(chunks)} failed: {result}") from result
+                if isinstance(result, BaseException):
+                    raise result
+                completed.append(result)
+            return completed
+
+        jobs = [(idx, str(idx), chunk) for idx, chunk in enumerate(chunks, start=1)]
+        results = await run_batch(jobs, len(chunks))
         summaries: list[str] = []
-        for idx, result in enumerate(segment_results, start=1):
-            if isinstance(result, Exception):
-                raise RuntimeError(f"segment {idx}/{len(chunks)} failed: {result}")
-            summaries.append(result)
+        retries = []
+        for (idx, key, chunk), (text, details) in zip(jobs, results):
+            if text:
+                summaries.append(text)
+                continue
+            halves = compact_rescue.bisect_compact_segment(chunk, model=active_model)
+            if not halves:
+                raise RuntimeError(f"segment {idx}/{len(chunks)} produced empty summary; no safe split: {details}")
+            # Reserve the two positions in chronology. The child call ids stay
+            # tied to their original segment even as the prompt indices change.
+            for part, half in enumerate(halves, start=1):
+                retries.append((len(summaries) + 1, f"{key}.{part}", half))
+                summaries.append("")
+
+        # Exactly one retry round, with the same slots and no replay of successes.
+        if retries:
+            print(f"[compact-rescue] split retry request={request_id} parts={len(retries)}")
+            retry_results = await run_batch(retries, len(summaries))
+            for (idx, key, _), (text, details) in zip(retries, retry_results):
+                if not text:
+                    raise RuntimeError(f"segment {key} produced empty summary after split retry: {details}")
+                summaries[idx - 1] = text
 
         reduce_body = compact_rescue.build_reduce_summary_body(body, summaries)
         if map_reduce_route is not None and map_reduce_model:
@@ -2449,13 +2476,13 @@ async def _run_compact_map_reduce_rescue(
             raise RuntimeError(f"reduce failed: {err}")
         text = compact_rescue.extract_anthropic_message_text(obj).strip()
         if not text:
-            raise RuntimeError("reduce produced empty summary")
+            raise RuntimeError(f"reduce produced empty summary: {compact_rescue.empty_summary_diagnostics(obj)}")
         await _finish_compact_success(
             request_id,
             body,
             final_response,
             start_monotonic,
-            retry_count=len(chunks),
+            retry_count=len(chunks) + len(retries),
             affinity_hit=affinity_hit,
         )
         if is_stream:
@@ -2602,6 +2629,20 @@ async def _finish_cancelled_failover_attempt(
         status="cancelled",
         **_request_stage_kwargs(result),
     )
+
+
+class _KeyRestricted(Exception):
+    outcome = "api_key_restricted"
+
+    def __init__(self, block: apikey_guard.Block):
+        super().__init__(block.message)
+        self.block = block
+        self.status = block.status
+
+
+def _check_queued_key(api_key_name: str | None) -> None:
+    if api_key_name and (block := apikey_guard.restriction(api_key_name)) is not None:
+        raise _KeyRestricted(block)
 
 
 async def run_failover(
@@ -2894,6 +2935,8 @@ async def run_failover(
             ch, ingress_protocol=ingress_protocol, cfg=cfg,
         )
         try:
+            _check_queued_key(api_key_name)
+
             async def _record_attempt() -> None:
                 nonlocal attempt_id
                 attempt_id = await asyncio.to_thread(
@@ -3063,6 +3106,18 @@ async def run_failover(
                     ))
                 raise
             slot_phase_complete = True
+        except (turn_queue.AdmissionStopped, _KeyRestricted) as exc:
+            await turn_queue.finish_stopped(
+                exc, request_id=request_id, attempt_id=attempt_id, channel=ch, model=resolved_model,
+                retry_count=retry_count, start_monotonic=start_monotonic,
+                attempt_start_monotonic=attempt_started_monotonic, affinity_hit=affinity_hit,
+                transport="ws" if use_responses_ws else "http",
+            )
+            if isinstance(exc, _KeyRestricted):
+                return apikey_guard.http_response(exc.block, anthropic=ingress_protocol == "anthropic")
+            return _json_error_for_ingress(
+                ingress_protocol, exc.status, errors.ErrType.TIMEOUT, str(exc), code=exc.code,
+            )
         except asyncio.CancelledError:
             if not attempt_handed_off:
                 await await_ws_owned(_finish_cancelled_failover_attempt(
@@ -4330,9 +4385,12 @@ async def _try_openai_oauth_responses_ws_channel(
         (
             ws_url, ws_headers, first_frame, translator_ctx, identity_state,
             dispatch_metadata,
-        ) = await _build_oauth_responses_ws_upstream_request(
-            ch, body, resolved_model, api_key_name=api_key_name,
+        ) = await turn_queue.prepare(
+            _build_oauth_responses_ws_upstream_request(ch, body, resolved_model, api_key_name=api_key_name),
+            retry_attempt_id, start_monotonic, float(timeouts.get("total", 600)),
         )
+    except turn_queue.AdmissionStopped:
+        raise
     except asyncio.CancelledError:
         await await_ws_owned(_finish_cancelled_failover_attempt(
             request_id=request_id,
@@ -4358,6 +4416,7 @@ async def _try_openai_oauth_responses_ws_channel(
             )
         return AttemptResult(outcome="transform_error", error_detail=f"transform error: {exc}")
 
+    _check_queued_key(api_key_name)
     round_timeouts = RoundTimeouts.from_config(timeouts)
     last_error: Optional[AttemptResult] = None
     proxy_attempt_order = 0
@@ -5564,9 +5623,9 @@ async def _try_channel(
             api_key_name=api_key_name,
         )
         body = _candidate_budget_body(ch, resolved_model, body)
-        upstream_req = await ch.build_upstream_request(
-            body, resolved_model, ingress_protocol=ingress_protocol,
-        )
+        build = ch.build_upstream_request(body, resolved_model, ingress_protocol=ingress_protocol)
+        upstream_req = (await turn_queue.prepare(build, retry_attempt_id, start_monotonic, total_timeout)
+                        if isinstance(ch, OpenAIOAuthChannel) else await build)
         if ingress_protocol == "anthropic" and getattr(ch, "protocol", "") == "anthropic":
             from .anthropic import continuation as claude_continuation
             body, rebuild_request = claude_continuation.bind_dispatch(
@@ -5606,6 +5665,8 @@ async def _try_channel(
             upstream_transport="http",
         ))
         raise
+    except turn_queue.AdmissionStopped:
+        raise
     except Exception as exc:
         # GuardError（OpenAI 跨变体死角）带 .status / .err_type / .message 属性；
         # scope=request 表示请求级 guard，可短路到客户端 4xx；scope=candidate
@@ -5625,6 +5686,7 @@ async def _try_channel(
             http_status=None,
         )
 
+    _check_queued_key(api_key_name)
     # Build/token lookup and its logging await can outlive another request's
     # restriction observation. Check again before entering the transport owner.
     paused_result = _workbuddy_account_pause_result(ch)

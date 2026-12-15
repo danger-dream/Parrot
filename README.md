@@ -569,6 +569,12 @@ API Key 还支持启用/停用与单 Key 请求限流：全局默认在「⚙ �
     "defaultMaxQueuedBodySpoolBytesPerKey": 536870912,
     "maxQueuedBodySpoolBytes": 2147483648
   },
+  "apiKeyGuard": {
+    "enabled": true,
+    "span": 1, "warn": 5, "stop": 10,
+    "window": 5, "hits": 20, "percent": 50,
+    "stages": [5, 30, 120], "reset": 24     // span、window、stages 单位为分钟；reset 单位为小时
+  },
   "concurrency":   { "enabled": true, "queueWaitSeconds": 30, "defaultMaxConcurrent": 0 },
   "errorWindows":  [1, 3, 5, 10, 15, 0],
   "oauthGraceCount": 3,

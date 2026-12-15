@@ -54,14 +54,29 @@ _DEFAULT = Adapter()
 
 
 def record_capabilities(record: Mapping[str, Any]) -> tuple[tuple[str, ...], str]:
-    raw = [str(item).strip().lower() for item in record.get("reasoningEfforts") or [] if str(item).strip()]
+    values = record.get("reasoningEfforts")
+    if not isinstance(values, (list, tuple, set)):
+        values = ()
+    raw = [item.strip().lower() for item in values if isinstance(item, str) and item.strip()]
     efforts = tuple(dict.fromkeys(item if item != "extra-high" else "xhigh" for item in raw if item in EFFORTS or item == "extra-high"))
+    # An explicit switch-only list is not unknown. Keep its tokens so that
+    # nearest_effort finds no positive level rather than passing one through.
+    if raw and set(raw) <= {"enabled", "disabled", "off"}:
+        efforts = tuple(raw)
     if (record.get("qoderAlwaysThinks") is True or record.get("onlyReasoning") is True
             or record.get("canDisableThinking") is False):
         return efforts, "always"
-    if {"enabled", "disabled"} & set(raw) or record.get("canDisableThinking") is True:
+    if {"disabled", "off"} & set(raw) or record.get("canDisableThinking") is True:
         return efforts, "toggle"
     return efforts, ""
+
+
+def can_disable_thinking(provider: str, efforts: tuple[str, ...], thinking: str) -> bool:
+    """An explicit switch wins. Only effort-controlled sources require an off level."""
+    if thinking == "always":
+        return False
+    return (thinking == "toggle" or not efforts or "none" in efforts
+            or provider not in {"openai", "zhipu", "api"})
 
 
 def _traits(adapter: Adapter, wire: str, name: str) -> dict[str, str]:
@@ -105,6 +120,18 @@ def account_offers(account: dict) -> list[Offer]:
     return result
 
 
+def api_offer(source: str, wire: str, alias: str, protocol: str) -> Offer:
+    """Use the serving binding, not the proxy's name or the requested model family."""
+    offer = Offer(source=source, provider="api", wire=wire, name=alias, basis="name")
+    # Native Anthropic APIs have a separate thinking switch. Their effort
+    # list does not constrain that switch.
+    if protocol not in {"openai-chat", "openai-responses"}:
+        return offer
+    from .capabilities import _metadata
+    efforts, thinking = record_capabilities(_metadata(alias, offer))
+    return replace(offer, efforts=efforts, thinking=thinking)
+
+
 def channel_offers(channel: dict) -> list[Offer]:
     """API channels: the configured public alias is the admin's own name for the model."""
     from ..image_catalog import is_image_name
@@ -117,7 +144,7 @@ def channel_offers(channel: dict) -> list[Offer]:
             wire = alias = str(item or "").strip()
         if not wire or not alias or is_image_name(wire):
             continue
-        result.append(Offer(source="api:" + name, provider="api", wire=wire, name=alias, basis="name"))
+        result.append(api_offer("api:" + name, wire, alias, channel.get("protocol", "anthropic")))
     return result
 
 

@@ -9,7 +9,7 @@ import uuid
 from urllib.parse import urlsplit
 import httpx
 from fastapi.responses import JSONResponse
-from .. import auth, channel_state, concurrency, config, cooldown, image_artifacts, image_catalog, load_balancing, media_cache, network, oauth_manager, scorer
+from .. import apikey_guard, auth, channel_state, concurrency, config, cooldown, image_artifacts, image_catalog, load_balancing, media_cache, network, oauth_manager, scorer
 from ..antigravity import DispatchGuardError, images as antigravity_images
 from ..oauth import quota_recovery
 from ..channel import registry
@@ -23,6 +23,11 @@ from ..providers.antigravity_errors import ImageResponseError, parse_antigravity
 
 SAFE_REJECTIONS = {401, 403, 404, 429}
 MAX_GENERATIONS = 10
+
+
+class _KeyRestricted(Exception):
+    def __init__(self, block: apikey_guard.Block):
+        self.block = block
 
 
 def _prompt(parsed) -> str:
@@ -172,6 +177,8 @@ async def _send(source, parsed, *, action: str, n: int, cfg: dict) -> httpx.Resp
                 files = await _prepare_api_edit_files(parsed)
     if not source.available_for(requested_model):
         raise ValueError('image model/source is disabled; enable it in model center')
+    if recheck := getattr(parsed, '_recheck_key', None):
+        recheck()
     if source.key.startswith('oauth:xai:'):
         return await imagine._request_upstream(channel, method='POST',
             path='/images/'+('generations' if action=='generate' else 'edits'), headers=headers,
@@ -202,21 +209,7 @@ def _ag_reply_base(response: httpx.Response) -> str | None:
     return str(url.copy_with(path=path, query=None, fragment=None)).rstrip("/") if marker else None
 
 
-async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> JSONResponse:
-    sources = [s for s in image_catalog.sources() if s.model == parsed.model and s.available_for(getattr(parsed, 'requested_model', None))
-               and auth.channel_allowed(key_name, s.key)
-               and (quota_recovery.route(s, s.upstream, manual_media=True)[0]
-                    if s.key.startswith('oauth:antigravity:')
-                    else not cooldown.is_blocked(channel_state.effect_key(s), s.upstream))]
-    if not sources:
-        return JSONResponse({'error': {'message': 'no available image source for this model', 'type':'model_not_available'}}, status_code=503)
-    pairs = [(registry.get_channel(s.key), s.upstream) for s in sources]
-    pairs = [(channel, model) for channel, model in pairs if channel is not None]
-    selection = str(config.get().get('channelSelection') or 'smart').lower()
-    if selection == 'smart': pairs = scorer.sort_by_score(pairs)
-    elif selection == 'priority': pairs = load_balancing.sort_candidates_by_priority(pairs, config.get(), requested_model=parsed.model)
-    order = {channel.key: i for i, (channel, _model) in enumerate(pairs)}
-    sources.sort(key=lambda source: order.get(source.key, len(order)))
+def _validate_options(parsed) -> None:
     if parsed.native_options.get('input_fidelity') not in (None, 'high', 'low'):
         raise ValueError('input_fidelity must be high or low')
     if parsed.native_options.get('background') not in (None, 'auto', 'opaque', 'transparent'):
@@ -234,6 +227,29 @@ async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> 
     compression = parsed.native_options.get('output_compression')
     if compression is not None and (not 0 <= compression <= 100 or fmt not in ('jpeg', 'jpg', 'webp')):
         raise ValueError('output_compression requires jpeg/webp and a value of 0..100')
+
+
+async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> JSONResponse:
+    sources = [s for s in image_catalog.sources() if s.model == parsed.model and s.available_for(getattr(parsed, 'requested_model', None))
+               and auth.channel_allowed(key_name, s.key)
+               and (quota_recovery.route(s, s.upstream, manual_media=True)[0]
+                    if s.key.startswith('oauth:antigravity:')
+                    else not cooldown.is_blocked(channel_state.effect_key(s), s.upstream))]
+    if not sources:
+        return JSONResponse({'error': {'message': 'no available image source for this model', 'type':'model_not_available'}}, status_code=503)
+    pairs = [(registry.get_channel(s.key), s.upstream) for s in sources]
+    pairs = [(channel, model) for channel, model in pairs if channel is not None]
+    selection = str(config.get().get('channelSelection') or 'smart').lower()
+    if selection == 'smart': pairs = scorer.sort_by_score(pairs)
+    elif selection == 'priority': pairs = load_balancing.sort_candidates_by_priority(pairs, config.get(), requested_model=parsed.model)
+    order = {channel.key: i for i, (channel, _model) in enumerate(pairs)}
+    sources.sort(key=lambda source: order.get(source.key, len(order)))
+    requested_model = getattr(parsed, 'requested_model', None) or parsed.model
+    try:
+        _validate_options(parsed)
+    except ValueError:
+        apikey_guard.mark_error('parameter', requested_model)
+        raise
     # Known source-specific constraints are checked before tokens, slots, logs
     # or paid POSTs. Incompatible sources do not consume attempts or suppress a
     # compatible API mapping for the same client-visible model.
@@ -297,6 +313,14 @@ async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> 
                 await image_artifacts.reference_bytes(mask_inputs.input_images[0]),
                 await image_artifacts.reference_bytes(mask_inputs.mask_url),
             )
+    except ValueError:
+        # A reference URL may have expired or failed remotely. Only attribute
+        # invalid bytes / mask geometry if all inputs were supplied inline.
+        if action == 'edit' and all(ref.startswith('data:') for ref in parsed.input_images) and (
+            not parsed.mask_url or parsed.mask_url.startswith('data:')
+        ):
+            apikey_guard.mark_error('parameter', requested_model)
+        raise
     except httpx.TimeoutException:
         # Input retrieval precedes any paid POST; do not label this an unknown
         # generation outcome or leak the reference URL from the transport error.
@@ -320,6 +344,12 @@ async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> 
     log_source = source  # Last actually attempted source, not a skipped candidate.
     max_calls = parsed.requested_n + len(sources) - 1
     image_trial = None  # Hold the normal slot through the validated image terminal.
+
+    def recheck_key():
+        # Input preparation, log writes and OAuth refresh can all wait. Once
+        # sent, the rest of this batch/failover belongs to the admitted call.
+        if calls == 1 and (block := apikey_guard.restriction(key_name)):
+            raise _KeyRestricted(block)
 
     def release_image_trial():
         nonlocal image_trial
@@ -356,6 +386,8 @@ async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> 
                         if antigravity_images.is_source(source) and ag_parsed is not None
                         else parsed
                     )
+                    recheck_key()
+                    attempt_parsed._recheck_key = recheck_key
                     with quota_recovery.bound(trial):
                         response = await _send(source, attempt_parsed, action=action, n=n, cfg=cfg)
                     if trial is not None:
@@ -521,6 +553,11 @@ async def execute(parsed, *, request, action: str, key_name: str, cfg: dict) -> 
             if quality and parsed.native_options.get('quality') and quality != parsed.native_options['quality']:
                 warnings.append(f'upstream reported quality={quality}, requested={parsed.native_options["quality"]}')
             if failure: break
+    except _KeyRestricted as exc:
+        await await_owned(imagine._finish_media_log(log_id, status='failed', http_status=exc.block.status,
+            duration_ms=int((time.monotonic()-started)*1000), image_count=0,
+            error_type='api_key_restricted', error_message=exc.block.message))
+        return apikey_guard.http_response(exc.block)
     except asyncio.CancelledError:
         if log_task.done() and not log_task.cancelled(): log_id = log_task.result()
         if cache_task is not None and cache_task.done() and not cache_task.cancelled():

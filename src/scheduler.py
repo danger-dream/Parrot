@@ -40,7 +40,8 @@ class ScheduleResult:
                  exclusions: Optional[list[dict]] = None,
                  bound_channel_key: Optional[str] = None,
                  encrypted_content_count: int = 0,
-                 call_choices: Optional[dict] = None):
+                 call_choices: Optional[dict] = None,
+                 reasoning_error: bool = False):
         self.candidates = candidates
         self.fp_query = fp_query         # 本次请求计算得到的查询指纹（可用于后续事件记录）
         self.affinity_hit = affinity_hit
@@ -63,6 +64,7 @@ class ScheduleResult:
         # (channel key, upstream id) -> model-registry choice: the effort and
         # thinking that candidate must be sent with. Empty when the registry is off.
         self.call_choices: dict = call_choices or {}
+        self.reasoning_error = reasoning_error
 
     def exclusion_summary(self, limit: int = 12) -> str:
         parts: list[str] = []
@@ -126,6 +128,18 @@ def route_failure(result: ScheduleResult, model: str, *, unknown: bool = False) 
             message += f" Earliest retry in {wait}s."
         return RouteFailure(503, "channel_cooldown", message, wait, notify=True)
     return RouteFailure(503, "upstream_unavailable", f"No available upstream channels for model: {model}", notify=True)
+
+
+def client_error_kind(result: ScheduleResult, body: dict, *, unknown: bool = False) -> str:
+    """Only local, unambiguous causes count; a channel outage is not a client error."""
+    reasons = {item.get("reason") for item in result.exclusions}
+    reasons.discard("api_key_channel_denied")
+    if result.guard_error:
+        if reasons <= {"reasoning_unsupported"} and (reasons or getattr(result, "reasoning_error", False)):
+            return "reasoning"
+    elif unknown and not reasons and not body.get("_parrot_model_alias"):
+        return "unknown_model"
+    return ""
 
 
 def skip_no_route_log(requested_model: str, result: ScheduleResult, *, model_never_supported: bool) -> bool:
@@ -502,6 +516,7 @@ def schedule(body: dict, api_key_name: str, client_ip: str,
         return ScheduleResult(
             [], fp_query, False,
             client_key=client_key,
+            reasoning_error=bool(model_plan and model_plan.model and model_plan.error),
             guard_errors=guard_errors,
             exclusions=exclusions,
             bound_channel_key=bound_channel_key,

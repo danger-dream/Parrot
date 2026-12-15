@@ -20,7 +20,7 @@ from fastapi.responses import Response
 from starlette.websockets import WebSocketState
 from websockets.exceptions import ConnectionClosed
 
-from .. import apikey_limiter, auth, channel_state, concurrency, config, errors, load_balancing, model_validation, network, oauth_manager, scorer
+from .. import apikey_guard, apikey_limiter, auth, channel_state, concurrency, config, errors, load_balancing, model_validation, network, oauth_manager, scorer
 from ..channel import registry
 from ..channel.openai_oauth_channel import OpenAIOAuthChannel
 from ..transports import WsProxyBytes, connect_upstream_ws, resolve_ws_route_chain
@@ -260,17 +260,21 @@ def _backend_call_model(body: bytes) -> tuple[str | None, str | None]:
     try:
         payload = json.loads(body)
     except (TypeError, ValueError, UnicodeDecodeError):
+        apikey_guard.mark_error("format")
         return None, "request body must be a valid JSON object"
     if not isinstance(payload, dict):
+        apikey_guard.mark_error("format")
         return None, "request body must be a JSON object"
     session = payload.get("session")
     if not isinstance(session, dict):
+        apikey_guard.mark_error("parameter")
         return None, "session must be a JSON object containing model"
     try:
         return model_validation.require_explicit_model(
             session, param="session.model",
         ), None
     except model_validation.ExplicitModelError as exc:
+        apikey_guard.mark_error("parameter")
         return None, exc.message
 
 
@@ -427,6 +431,9 @@ async def handle_realtime_ws(
         await _reject_ws(websocket, 4401, auth_error)
         return
     assert key_name is not None
+    from .responses_ws import reject_restricted_connection
+    if await reject_restricted_connection(websocket, key_name):
+        return
 
     query_call_id = str(websocket.query_params.get("call_id") or "").strip()
     call_id = str(live_call_id or query_call_id).strip()
@@ -447,9 +454,11 @@ async def handle_realtime_ws(
         selected_model = model or binding.model or None
     else:
         if not model:
+            await apikey_guard.failure(key_name, "parameter")
             await _reject_ws(websocket, 4400, "model is required")
             return
         if not _model_allowed(model, allowed_models):
+            await apikey_guard.failure(key_name, "forbidden_model", model)
             await _reject_ws(websocket, 4403, "model is not allowed for this API key")
             return
         candidates = _eligible_oauth_channels(model, api_key_name=key_name)
@@ -464,6 +473,8 @@ async def handle_realtime_ws(
             await _reject_ws(websocket, 4429, exc.message)
             return
 
+        if await reject_restricted_connection(websocket, key_name):
+            return
         if call_id:
             assert channel is not None
             channel_acquired = await concurrency.try_acquire(channel.key)
@@ -480,6 +491,8 @@ async def handle_realtime_ws(
         assert channel is not None
         headers = await _build_realtime_headers(channel, websocket.headers)
         upstream_url = _realtime_ws_url(path, _raw_query(websocket.scope))
+        if await reject_restricted_connection(websocket, key_name):
+            return
         try:
             upstream_ws = await _connect_realtime_upstream(
                 upstream_url,
@@ -496,6 +509,8 @@ async def handle_realtime_ws(
             return
 
         await websocket.accept()
+        # One realtime connection is one call; audio/control frames aren't requests.
+        await apikey_guard.success(key_name)
         await _relay_ws_session(websocket, upstream_ws)
         upstream_ws = None  # _relay_ws_session owns and closes it.
     finally:
@@ -550,6 +565,7 @@ async def handle_realtime_call(request: Request) -> Response:
             param="session.model",
         )
     if not _model_allowed(model, allowed_models):
+        apikey_guard.mark_error("forbidden_model", model)
         return errors.json_error_openai(
             403,
             errors.ErrTypeOpenAI.PERMISSION,
@@ -576,6 +592,11 @@ async def handle_realtime_call(request: Request) -> Response:
         upstream_url, headers = apply_codex_workspace_routing(
             upstream_url, headers, oauth_manager.get_account(account_key),
         )
+        # The middleware already checked admission. OAuth header preparation
+        # can itself wait for credentials before this call is sent.
+        block = apikey_guard.restriction(key_name)
+        if block is not None:
+            return apikey_guard.http_response(block)
         try:
             upstream_response = await _post_realtime_call(
                 upstream_url,

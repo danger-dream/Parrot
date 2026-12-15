@@ -6,6 +6,7 @@
 
 from .notifications.catalog import default_events as _notification_default_events
 from .antigravity import client_profile as _antigravity_client_profile
+from .apikey_guard_settings import DEFAULTS as _API_KEY_GUARD_DEFAULTS
 
 import copy
 import json
@@ -128,6 +129,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "defaultMaxQueuedBodySpoolBytesPerKey": 536870912,
         "maxQueuedBodySpoolBytes": 2147483648,
     },
+    "apiKeyGuard": copy.deepcopy(_API_KEY_GUARD_DEFAULTS),
     "oauthAccounts": [],
     # Provider-local request template adaptation, currently CN CLI only.
     "workbuddy": {"requestRewrite": copy.deepcopy(DEFAULT_REQUEST_REWRITE)},

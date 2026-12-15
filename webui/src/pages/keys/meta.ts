@@ -1,5 +1,6 @@
 import { reactive } from 'vue'
 import { api, type Schemas } from '@/api/client'
+import { fullTime } from '@/utils/format'
 
 export type ApiKey = Schemas['ApiKeyData']
 export type ApiKeyUsage = Schemas['ApiKeyUsageData']
@@ -93,6 +94,24 @@ export async function loadModelOptions(force = false): Promise<{ value: string; 
 /** Full key value: listApiKeys / getApiKey return it to admin sessions, null otherwise. */
 export function keySecret(k: ApiKey | null | undefined): string | null {
   return k?.secret || null
+}
+
+function protectionTime(ms: number): string {
+  return `${fullTime(ms)}:${String(new Date(ms).getUTCSeconds()).padStart(2, '0')}`
+}
+
+/** Automatic restrictions and the administrator's switch are independent. */
+export function protectionInfo(k: ApiKey | null) {
+  const p = k?.protection
+  if (!k || !p) return null
+  const text = p.permanent ? '永久禁用' : '自动暂停'
+  const tone = p.permanent ? 'red' as const : 'orange' as const
+  const rule = `第 ${p.level} 次处罚`
+  const triggered = protectionTime(p.triggeredAt)
+  // Match the downstream 429: round expiry up to the first usable second.
+  const until = p.until == null ? null : protectionTime(Math.ceil(p.until / 1000) * 1000)
+  const summary = `${k.enabled ? '' : '手动停用 · '}${rule} · ${p.reason} · 北京时间 ${triggered} 触发 · ${until ? `${until} 解禁` : '需管理员解除'}`
+  return { text, tone, rule, triggered, until, summary }
 }
 
 /** Limiter brief like the bot: "0/20 在途 · 0/50 排队 · 最长 30m", or "关闭". */

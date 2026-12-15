@@ -314,6 +314,14 @@ def _isolate_proxy_runtime(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_api_key_guard(monkeypatch):
+    """Independent protocol cases reuse synthetic key names, not their error windows."""
+    from src import apikey_guard
+
+    monkeypatch.setattr(apikey_guard, "_guard", None)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_job_telemetry():
     """Background-loop telemetry is process-global; start every test empty."""
     from src import job_telemetry

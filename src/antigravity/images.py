@@ -424,6 +424,8 @@ async def request(
     from . import quota as ag_quota
     ag_quota.guard_account_validation(account_id)
     headers = await channel.build_media_headers()
+    if recheck := getattr(parsed, '_recheck_key', None):
+        recheck()
     ag_quota.guard_account_validation(account_id)
     # A refresh may replace the persisted account generation. Revalidate before I/O.
     current_id, _account = image_catalog.current_oauth_account(source)

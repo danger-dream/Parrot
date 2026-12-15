@@ -82,6 +82,31 @@ class ChatToolNames:
         return self.translator.close()
 
 
+def _public_stream_details(details, code, message):
+    """Only project Parrot's single committed attempt, not vendor diagnostics."""
+    if not isinstance(details, dict):
+        return None
+    attempts = details.get("attempts")
+    if not isinstance(attempts, list) or len(attempts) != 1:
+        return None
+    root, attempt = details.get("root_cause"), attempts[0]
+    fields = ("status", "classification", "code", "message", "retryable", "retry_scope")
+    for item in (root, attempt):
+        if (not isinstance(item, dict) or item.get("code") != code or item.get("message") != message
+                or not isinstance(item.get("classification"), str) or not item["classification"].isidentifier()
+                or (item.get("status") is not None and type(item["status"]) is not int)
+                or not isinstance(item.get("retryable"), bool)
+                or item.get("retry_scope") not in ("none", "request", "same_candidate", "next_candidate")):
+            return None
+    status = f" {root['status']}" if root.get("status") is not None else ""
+    summary = f"Upstream{status} {root['classification']}: {message}"
+    if details.get("summary") != summary or attempt.get("attempt") != 1:
+        return None
+    return {"summary": summary, "root_cause": {k: root.get(k) for k in fields},
+            "attempts": [{**{k: attempt.get(k) for k in fields}, "attempt": 1,
+                          "openai_oauth_html_403": attempt.get("openai_oauth_html_403") is True}]}
+
+
 class Projection:
     def __init__(self, body, protocol, emit):
         self.body, self.protocol, self.emit = body, protocol, emit
@@ -160,6 +185,39 @@ class Projection:
         return (item.get("type") in ("function_call", "tool_use") and
                 (str(item.get("namespace") or ""), str(item.get("name") or "")) in self.plan)
 
+    def _stream_error(self, data):
+        for error in (data.get("error"), self.failure_response.get("error")):
+            if isinstance(error, dict) and error:
+                return error
+
+        # Responses encodes the public error directly on the SSE envelope.
+        # Only project its error fields, not the event type, sequence or provider extras.
+        code = data.get("code")
+        if type(code) is not int and not (isinstance(code, str) and code.strip()):
+            code = None
+        message = data.get("message")
+        if not isinstance(message, str) or not message.strip():
+            message = None
+        if code is not None or message:
+            kind = data.get("error_type")
+            error = {"type": kind if isinstance(kind, str) and kind else "api_error",
+                     "message": message or str(code)}
+            if "code" in data:
+                error["code"] = code
+            if "param" in data and (data["param"] is None or isinstance(data["param"], str)):
+                error["param"] = data["param"]
+            if details := _public_stream_details(data.get("details"), code, message):
+                error["details"] = details
+            return error
+
+        details = self.failure_response.get("incomplete_details")
+        if self.failure_type == "response.incomplete" and isinstance(details, dict):
+            reason = details.get("reason")
+            if isinstance(reason, str) and reason.strip():
+                return {"type": "api_error", "code": "response_incomplete",
+                        "message": f"upstream response incomplete: {reason}"}
+        return {"type": "api_error", "message": "upstream response incomplete", "code": "stream_incomplete"}
+
     async def consume(self, response, branch_index=None):
         """Read one real stream; closing/cancelling always closes its owner."""
         self.round = Round(self, branch_index)
@@ -200,10 +258,7 @@ class Projection:
                                 {"error": dict(self.workbuddy_stream_error["error"])},
                                 status_code=self.workbuddy_stream_error["http_status"],
                             )
-                        error = data.get("error") or (data.get("response") or {}).get("error") or {
-                            "type": "api_error", "message": "upstream response incomplete",
-                            "code": "stream_incomplete"}
-                        return JSONResponse({"error": error}, status_code=502)
+                        return JSONResponse({"error": self._stream_error(data)}, status_code=502)
                     await current.feed(event, data)
             if self.protocol == "chat" and current.chat and all(b._finish_reason for b in current.chat.values()):
                 # Existing Chat transports also accept EOF after finish_reason;

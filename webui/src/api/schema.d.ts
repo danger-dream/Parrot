@@ -1346,6 +1346,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/management/v1/api-keys/{keyId}/actions/clear-protection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Clear Api Key Protection */
+        post: operations["clearApiKeyProtection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/management/v1/api-keys/{keyId}/stats": {
         parameters: {
             query?: never;
@@ -3102,6 +3119,24 @@ export interface paths {
         patch: operations["updateApiKeyConcurrencySettings"];
         trace?: never;
     };
+    "/api/management/v1/settings/api-key-guard": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Api Key Guard Settings */
+        get: operations["getApiKeyGuardSettings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update Api Key Guard Settings */
+        patch: operations["updateApiKeyGuardSettings"];
+        trace?: never;
+    };
     "/api/management/v1/settings/quota-monitor": {
         parameters: {
             query?: never;
@@ -4263,6 +4298,11 @@ export interface components {
             /** Actions */
             actions: components["schemas"]["AntigravityActionData"][];
         };
+        /** ApiKeyClearProtectionRequest */
+        ApiKeyClearProtectionRequest: {
+            /** Restrictionid */
+            restrictionId: string;
+        };
         /** ApiKeyConcurrencyRowData */
         ApiKeyConcurrencyRowData: {
             /** Keyname */
@@ -4361,6 +4401,7 @@ export interface components {
             channelBindingEnabled: boolean;
             limitOverride: components["schemas"]["ApiKeyLimitOverrideData"] | null;
             limiter: components["schemas"]["ApiKeyLimiterData"];
+            protection?: components["schemas"]["ApiKeyProtectionData"] | null;
             monthStats: components["schemas"]["ApiKeyUsageData"];
             /** Modelstats */
             modelStats: components["schemas"]["ApiKeyModelUsageData"][];
@@ -4380,6 +4421,50 @@ export interface components {
         ApiKeyEnvelope: {
             data: components["schemas"]["ApiKeyData"];
             meta: components["schemas"]["ResponseMeta"];
+        };
+        /** ApiKeyGuardSettingsData */
+        ApiKeyGuardSettingsData: {
+            /** Enabled */
+            enabled: boolean;
+            /** Span */
+            span: number;
+            /** Warn */
+            warn: number;
+            /** Stop */
+            stop: number;
+            /** Window */
+            window: number;
+            /** Hits */
+            hits: number;
+            /** Percent */
+            percent: number;
+            /** Stages */
+            stages: number[];
+            /** Reset */
+            reset: number;
+            /** Revision */
+            revision: string;
+        };
+        /** ApiKeyGuardSettingsPatch */
+        ApiKeyGuardSettingsPatch: {
+            /** Enabled */
+            enabled?: boolean | null;
+            /** Span */
+            span?: number | null;
+            /** Warn */
+            warn?: number | null;
+            /** Stop */
+            stop?: number | null;
+            /** Window */
+            window?: number | null;
+            /** Hits */
+            hits?: number | null;
+            /** Percent */
+            percent?: number | null;
+            /** Stages */
+            stages?: number[] | null;
+            /** Reset */
+            reset?: number | null;
         };
         /** ApiKeyLimitOverrideData */
         ApiKeyLimitOverrideData: {
@@ -4538,6 +4623,36 @@ export interface components {
         ApiKeyOrderRequest: {
             /** Keyids */
             keyIds: string[];
+        };
+        /** ApiKeyProtectionData */
+        ApiKeyProtectionData: {
+            /** Id */
+            id: string;
+            /** Level */
+            level: number;
+            /** Permanent */
+            permanent: boolean;
+            /** Reason */
+            reason: string;
+            /**
+             * Triggeredat
+             * @description Trigger time in Unix milliseconds
+             */
+            triggeredAt: number;
+            /**
+             * Until
+             * @description Expiry in Unix milliseconds; null for permanent restrictions
+             */
+            until: number | null;
+            /**
+             * Rule
+             * @enum {string}
+             */
+            rule: "continuous" | "repeated";
+            /** Count */
+            count: number;
+            /** Total */
+            total: number;
         };
         /**
          * ApiKeyProvenance
@@ -5783,6 +5898,11 @@ export interface components {
         /** DataEnvelope[ApiKeyConcurrencySettingsData] */
         DataEnvelope_ApiKeyConcurrencySettingsData_: {
             data: components["schemas"]["ApiKeyConcurrencySettingsData"];
+            meta: components["schemas"]["ResponseMeta"];
+        };
+        /** DataEnvelope[ApiKeyGuardSettingsData] */
+        DataEnvelope_ApiKeyGuardSettingsData_: {
+            data: components["schemas"]["ApiKeyGuardSettingsData"];
             meta: components["schemas"]["ResponseMeta"];
         };
         /** DataEnvelope[CchSettingsData] */
@@ -9002,6 +9122,12 @@ export interface components {
             requestModelConflict: boolean;
             /** Requestuploadlarge */
             requestUploadLarge: boolean;
+            /** Apikeyguardwarning */
+            apiKeyGuardWarning: boolean;
+            /** Apikeyguardsuspended */
+            apiKeyGuardSuspended: boolean;
+            /** Apikeyguardpermanent */
+            apiKeyGuardPermanent: boolean;
             /** Errorrulematched */
             errorRuleMatched: boolean;
             /** Channelmodelfrozen */
@@ -9089,6 +9215,12 @@ export interface components {
             requestModelConflict?: boolean | null;
             /** Requestuploadlarge */
             requestUploadLarge?: boolean | null;
+            /** Apikeyguardwarning */
+            apiKeyGuardWarning?: boolean | null;
+            /** Apikeyguardsuspended */
+            apiKeyGuardSuspended?: boolean | null;
+            /** Apikeyguardpermanent */
+            apiKeyGuardPermanent?: boolean | null;
             /** Errorrulematched */
             errorRuleMatched?: boolean | null;
             /** Channelmodelfrozen */
@@ -22957,6 +23089,147 @@ export interface operations {
             };
         };
     };
+    clearApiKeyProtection: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path: {
+                keyId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApiKeyClearProtectionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "data": {
+                     *         "keyId": "console-client",
+                     *         "name": "console-client",
+                     *         "order": 1,
+                     *         "enabled": true,
+                     *         "source": "generated",
+                     *         "maskedHint": "ccp-…19af",
+                     *         "allowImages": false,
+                     *         "allowVideos": false,
+                     *         "allowMcp": false,
+                     *         "mcpTools": [],
+                     *         "allowedModels": [],
+                     *         "limiter": {
+                     *           "enabled": true,
+                     *           "inFlight": 0,
+                     *           "maxConcurrent": 5,
+                     *           "maxQueue": 50,
+                     *           "queueWaitSeconds": 1800,
+                     *           "waiting": 0,
+                     *           "oldestWaitSeconds": 0,
+                     *           "unlimited": false,
+                     *           "enabledSource": "global",
+                     *           "maxConcurrentSource": "global",
+                     *           "maxQueueSource": "global",
+                     *           "queueWaitSource": "global"
+                     *         },
+                     *         "monthStats": {
+                     *           "total": 0,
+                     *           "successCount": 0,
+                     *           "errorCount": 0,
+                     *           "inputTokens": 0,
+                     *           "outputTokens": 0,
+                     *           "cacheCreationTokens": 0,
+                     *           "cacheReadTokens": 0,
+                     *           "costTicks": 0,
+                     *           "actualCostTicks": 0,
+                     *           "estimatedCostTicks": 0,
+                     *           "costedSuccess": 0,
+                     *           "unpricedSuccess": 0
+                     *         },
+                     *         "modelStats": [],
+                     *         "revision": "\"ak-example\""
+                     *       },
+                     *       "meta": {
+                     *         "requestId": "request-example"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["ApiKeyEnvelope"];
+                };
+            };
+            /** @description Management API error: CONFIRMATION_REQUIRED */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: SESSION_REQUIRED, SESSION_EXPIRED */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: CAPABILITY_DENIED, ORIGIN_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: RESOURCE_NOT_FOUND */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: REVISION_CONFLICT, STATE_CONFLICT */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: VALIDATION_FAILED */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: DEPENDENCY_UNAVAILABLE, SERVICE_NOT_READY */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     getApiKeyStats: {
         parameters: {
             query?: never;
@@ -35848,6 +36121,188 @@ export interface operations {
                      *     }
                      */
                     "application/json": components["schemas"]["DataEnvelope_ApiKeyConcurrencySettingsData_"];
+                };
+            };
+            /** @description Management API error: SESSION_REQUIRED, SESSION_EXPIRED */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: ORIGIN_DENIED, CAPABILITY_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: REVISION_CONFLICT */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: VALIDATION_FAILED */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: DEPENDENCY_UNAVAILABLE, SERVICE_NOT_READY */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getApiKeyGuardSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "data": {
+                     *         "enabled": true,
+                     *         "span": 1,
+                     *         "warn": 5,
+                     *         "stop": 10,
+                     *         "window": 5,
+                     *         "hits": 20,
+                     *         "percent": 50,
+                     *         "stages": [
+                     *           5,
+                     *           30,
+                     *           120
+                     *         ],
+                     *         "reset": 24,
+                     *         "revision": "rev_example"
+                     *       },
+                     *       "meta": {
+                     *         "requestId": "request-example"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DataEnvelope_ApiKeyGuardSettingsData_"];
+                };
+            };
+            /** @description Management API error: SESSION_REQUIRED, SESSION_EXPIRED */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: ORIGIN_DENIED, CAPABILITY_DENIED */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: REVISION_CONFLICT */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: VALIDATION_FAILED */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Management API error: DEPENDENCY_UNAVAILABLE, SERVICE_NOT_READY */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    updateApiKeyGuardSettings: {
+        parameters: {
+            query?: never;
+            header?: {
+                "If-Match"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApiKeyGuardSettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    /**
+                     * @example {
+                     *       "data": {
+                     *         "enabled": true,
+                     *         "span": 1,
+                     *         "warn": 5,
+                     *         "stop": 10,
+                     *         "window": 5,
+                     *         "hits": 20,
+                     *         "percent": 50,
+                     *         "stages": [
+                     *           5,
+                     *           30,
+                     *           120
+                     *         ],
+                     *         "reset": 24,
+                     *         "revision": "rev_example"
+                     *       },
+                     *       "meta": {
+                     *         "requestId": "request-example"
+                     *       }
+                     *     }
+                     */
+                    "application/json": components["schemas"]["DataEnvelope_ApiKeyGuardSettingsData_"];
                 };
             };
             /** @description Management API error: SESSION_REQUIRED, SESSION_EXPIRED */

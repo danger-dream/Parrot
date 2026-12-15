@@ -14,6 +14,8 @@ GET	/settings/concurrency	getConcurrencySettings
 PATCH	/settings/concurrency	updateConcurrencySettings
 GET	/settings/api-key-concurrency	getApiKeyConcurrencySettings
 PATCH	/settings/api-key-concurrency	updateApiKeyConcurrencySettings
+GET	/settings/api-key-guard	getApiKeyGuardSettings
+PATCH	/settings/api-key-guard	updateApiKeyGuardSettings
 GET	/settings/quota-monitor	getQuotaMonitorSettings
 PATCH	/settings/quota-monitor	updateQuotaMonitorSettings
 GET	/settings/notifications	getNotificationSettings
