@@ -513,11 +513,13 @@ def schedule(body: dict, api_key_name: str, client_ip: str,
         }
 
     if not candidates and not saturated:
+        # A planned route passed all protocol checks before the cooldown check.
+        # Other channels' guard failures are diagnostics, not a client error.
         return ScheduleResult(
             [], fp_query, False,
             client_key=client_key,
             reasoning_error=bool(model_plan and model_plan.model and model_plan.error),
-            guard_errors=guard_errors,
+            guard_errors=[] if route_plans else guard_errors,
             exclusions=exclusions,
             bound_channel_key=bound_channel_key,
             encrypted_content_count=encrypted_content_count,

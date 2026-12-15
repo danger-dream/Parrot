@@ -13,6 +13,7 @@ content prefixes never select the public protocol.
 
 from __future__ import annotations
 
+import base64
 import codecs
 import copy
 import hashlib
@@ -26,6 +27,7 @@ from typing import Any, Iterator
 from ..oauth import antigravity as ag_provider
 from ..antigravity.request_context import RequestIdentity
 from ..antigravity.opaque_replay import ReplayScope
+from ..protocols.audio import gemini_audio_source
 from . import antigravity_schema
 
 
@@ -267,6 +269,23 @@ def _inline_data_from_url(url: str) -> dict[str, str] | None:
     if not match:
         return None
     return {"mimeType": match.group(1).strip() or "application/octet-stream", "data": match.group(2).strip()}
+
+
+def _gemini_audio_part(item: dict) -> dict:
+    from ..openai.transform.guard import GuardError
+
+    source = gemini_audio_source(item)
+    if source is None:
+        raise GuardError(400, "invalid_request_error", "Gemini requires supported inline audio data",
+                         param="input", scope="candidate", code="gemini_unsupported_input")
+    mime, raw, offset = source
+    data = raw[offset:]
+    try:
+        base64.b64decode(data, validate=True)
+    except ValueError as exc:
+        raise GuardError(400, "invalid_request_error", "Invalid base64 input_audio data",
+                         param="input", scope="candidate", code="gemini_unsupported_input") from exc
+    return {"inlineData": {"mimeType": mime, "data": data}}
 
 
 def _part_from_content_item(item: Any) -> dict[str, Any] | None:
@@ -640,6 +659,8 @@ def prepare_responses_request(
         if not isinstance(item, dict):
             fail("Gemini input items must be objects", "input", code=f"{code_prefix}_unsupported_input")
         typ = item.get("type") or ("message" if item.get("role") else "")
+        if typ == "input_audio" and code_prefix == "gemini":
+            continue
         if typ not in {"message", "reasoning", "function_call", "function_call_output"}:
             fail(
                 f"{provider_label} cannot replay OpenAI input type {typ!r} as Gemini content",
@@ -887,6 +908,21 @@ def responses_to_gemini(payload: dict, *, antigravity_policy: bool = True,
         if not typ and role:
             typ = "message"
 
+        if typ == "input_audio" and not antigravity_policy:
+            contents.append({"role": "user", "parts": [_gemini_audio_part(item)]})
+            continue
+
+        # Stored history is expanded after route selection. Never flatten audio
+        # to tool JSON or discard it while extracting system instructions.
+        if antigravity_policy or typ != "message" or role != "user":
+            blocks = item.get("output" if typ == "function_call_output" else "content")
+            if isinstance(blocks, list) and any(
+                isinstance(b, dict) and b.get("type") == "input_audio" for b in blocks
+            ):
+                from ..openai.transform.guard import GuardError
+                raise GuardError(400, "invalid_request_error", "Unsupported input_audio position for this route",
+                                 param="input", scope="candidate")
+
         if typ == "message":
             if role in {"system", "developer"}:
                 text = _text_from_content(item.get("content"))
@@ -897,6 +933,9 @@ def responses_to_gemini(payload: dict, *, antigravity_policy: bool = True,
             content = item.get("content")
             if isinstance(content, list):
                 for piece in content:
+                    if isinstance(piece, dict) and piece.get("type") == "input_audio":
+                        parts.append(_gemini_audio_part(piece))
+                        continue
                     part = _part_from_content_item(piece)
                     if part:
                         parts.append(part)

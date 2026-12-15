@@ -42,6 +42,7 @@ import json
 import uuid
 from typing import Any
 
+from ...protocols.audio import AUDIO_MIME_ALIASES, canonical_audio_mime
 from ..codex_constants import codex_model_uses_responses_lite
 from .guard import GuardError
 
@@ -494,43 +495,6 @@ def _stringify_codex_content_text(value: Any) -> str:
         return str(value)
 
 
-_CODEX_AUDIO_FORMAT_MIME = {
-    "wav": "audio/wav",
-    "x-wav": "audio/wav",
-    "wave": "audio/wav",
-    "vnd.wave": "audio/wav",
-    "mp3": "audio/mpeg",
-    "mpeg": "audio/mpeg",
-    "m4a": "audio/mp4",
-    "x-m4a": "audio/mp4",
-    "mp4": "audio/mp4",
-    "webm": "audio/webm",
-    "ogg": "audio/ogg",
-    "opus": "audio/ogg",
-    "flac": "audio/flac",
-    "aac": "audio/aac",
-    "pcm": "audio/pcm",
-    "pcm16": "audio/pcm",
-}
-_CODEX_AUDIO_MIME_ALIASES = {
-    "audio/x-wav": "audio/wav",
-    "audio/wave": "audio/wav",
-    "audio/vnd.wave": "audio/wav",
-    "audio/mp3": "audio/mpeg",
-    "audio/m4a": "audio/mp4",
-    "audio/x-m4a": "audio/mp4",
-}
-
-
-def _canonical_codex_audio_mime(raw_format: Any) -> str:
-    fmt = str(raw_format or "").strip().lower()
-    if not fmt:
-        return "audio/wav"
-    if fmt.startswith("audio/"):
-        return _CODEX_AUDIO_MIME_ALIASES.get(fmt, fmt)
-    return _CODEX_AUDIO_FORMAT_MIME.get(fmt, f"audio/{fmt}")
-
-
 def _canonical_codex_audio_data_url(audio_url: str) -> str:
     text = audio_url.strip()
     if text[:5].lower() != "data:":
@@ -539,7 +503,7 @@ def _canonical_codex_audio_data_url(audio_url: str) -> str:
     if not sep:
         return text
     mime, semi, rest = header.partition(";")
-    canonical = _CODEX_AUDIO_MIME_ALIASES.get(mime.strip().lower())
+    canonical = AUDIO_MIME_ALIASES.get(mime.strip().lower())
     if not canonical:
         return text
     return f"data:{canonical}{semi}{rest},{payload}"
@@ -567,7 +531,7 @@ def _normalize_codex_audio_part(part: dict[str, Any]) -> tuple[dict[str, Any], b
         if raw_data[:5].lower() == "data:":
             url = _canonical_codex_audio_data_url(raw_data)
         else:
-            mime = _canonical_codex_audio_mime(source.get("format") or source.get("mime_type") or source.get("mimeType"))
+            mime = canonical_audio_mime(source.get("format") or source.get("mime_type") or source.get("mimeType"))
             url = f"data:{mime};base64,{raw_data}"
         return {"type": "input_audio", "audio_url": url}, True
 

@@ -13,6 +13,7 @@ from typing import Any
 
 from .. import config
 from ..search_xai import is_x_search_call_item
+from .audio import gemini_audio_source
 
 
 # Kept in sync with src.openai.transform.guard. Duplicating the small sets here
@@ -99,6 +100,7 @@ class RequestFeatures:
     has_reasoning: bool = False
     has_images: bool = False
     has_audio: bool = False
+    gemini_audio_unsupported_label: str | None = None
     chat_audio_output_label: str | None = None
     chat_audio_history_label: str | None = None
     wants_background: bool = False
@@ -802,6 +804,7 @@ def extract_request_features(ingress_protocol: str, body: dict | None) -> Reques
     chat_audio_output_label: str | None = None
     chat_audio_history_label: str | None = None
     has_audio = False
+    gemini_audio_unsupported_label = None
     if ingress_protocol == "chat":
         modalities = body.get("modalities")
         if body.get("audio") is not None:
@@ -910,6 +913,8 @@ def extract_request_features(ingress_protocol: str, body: dict | None) -> Reques
             typ = item.get("type")
             if ingress_protocol == "responses" and typ == "input_audio":
                 has_audio = True
+                if gemini_audio_source(item) is None:
+                    gemini_audio_unsupported_label = "input_audio"
                 stateful_file_reference_label = (
                     stateful_file_reference_label
                     or _file_reference_label(ingress_protocol, item)
@@ -955,6 +960,7 @@ def extract_request_features(ingress_protocol: str, body: dict | None) -> Reques
                                 )
                     elif optyp == "input_audio":
                         has_audio = True
+                        gemini_audio_unsupported_label = f"{output_label}:input_audio"
                         if op.get("file_id") is not None or (
                             isinstance(op.get("input_audio"), dict)
                             and op["input_audio"].get("file_id") is not None
@@ -1021,8 +1027,6 @@ def extract_request_features(ingress_protocol: str, body: dict | None) -> Reques
             parts = content if isinstance(content, list) else []
             if any(isinstance(p, dict) and p.get("type") == "image_url" for p in parts):
                 has_images = True
-            if any(isinstance(p, dict) and p.get("type") == "input_audio" for p in parts):
-                has_audio = True
             for p in parts:
                 if ingress_protocol == "chat":
                     chat_content_responses_unsupported_label = (
@@ -1037,6 +1041,9 @@ def extract_request_features(ingress_protocol: str, body: dict | None) -> Reques
                     continue
                 ptyp = p.get("type")
                 if ptyp == "input_audio":
+                    has_audio = True
+                    if role != "user" or typ not in (None, "message") or gemini_audio_source(p) is None:
+                        gemini_audio_unsupported_label = f"{role or 'unknown'}:input_audio"
                     stateful_file_reference_label = (
                         stateful_file_reference_label
                         or _file_reference_label(ingress_protocol, p)
@@ -1099,6 +1106,7 @@ def extract_request_features(ingress_protocol: str, body: dict | None) -> Reques
         has_reasoning=has_reasoning,
         has_images=has_images,
         has_audio=has_audio,
+        gemini_audio_unsupported_label=gemini_audio_unsupported_label,
         chat_audio_output_label=chat_audio_output_label,
         chat_audio_history_label=chat_audio_history_label,
         wants_background=wants_background,
@@ -1146,7 +1154,7 @@ def capabilities_for_channel(channel) -> ChannelCapabilities:
         return ChannelCapabilities(
             protocol=protocol,
             transports=frozenset(transports),
-            native_state=frozenset({"thought_signature_replay"}),
+            native_state=frozenset({"thought_signature_replay", "audio"}),
             translated_state=frozenset({
                 "previous_response_id", "item_reference", "namespace",
                 "encrypted_reasoning_replay", "prompt_cache_key",
@@ -1313,7 +1321,7 @@ def _default_capabilities_for_protocol(protocol: str) -> ChannelCapabilities:
         return ChannelCapabilities(
             protocol=protocol,
             transports=frozenset({"http-sse", "http-json"}),
-            native_state=frozenset({"thought_signature_replay"}),
+            native_state=frozenset({"thought_signature_replay", "audio"}),
             translated_state=frozenset({
                 "previous_response_id", "item_reference", "namespace",
                 "encrypted_reasoning_replay", "prompt_cache_key",
@@ -1353,6 +1361,10 @@ class ProtocolMatrix:
         ingress = canonical_ingress_protocol(ingress_protocol)
         raw_upstream = upstream_protocol or "anthropic"
         capabilities = capabilities or _default_capabilities_for_protocol(raw_upstream)
+        if raw_upstream == "gemini" and features and features.gemini_audio_unsupported_label:
+            raise ProtocolGuardError(
+                "Gemini requires inline audio in user input" + _label_suffix(features.gemini_audio_unsupported_label)
+            )
         upstream = "openai-responses" if raw_upstream == "gemini" else raw_upstream
         plan = self._plan_canonical(ingress, upstream, features=features, capabilities=capabilities)
         if raw_upstream == "gemini":

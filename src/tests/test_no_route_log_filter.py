@@ -295,6 +295,71 @@ async def test_route_errors_are_distinct_and_private(route_env, monkeypatch, ing
     assert tuple(row) == (status, error['message'])
 
 
+@pytest.mark.asyncio
+async def test_paused_responses_route_falls_back_to_native_gemini_with_tool_media(route_env, monkeypatch):
+    cfg, _ = route_env
+    cfg['channels'][1]['protocol'] = 'gemini'
+    registry.rebuild_from_config()
+    monkeypatch.setattr(scheduler.cooldown, 'is_blocked', lambda key, model: key == 'api:A')
+    monkeypatch.setattr(scheduler.cooldown, 'get_state', lambda *args: {'cooldown_until': int(time.time()*1000) + 60000})
+    body = {'model': 'test-model', 'stream': True, 'input': [
+        {'role': 'user', 'content': 'Listen to the recording.'},
+        {'type': 'function_call', 'call_id': 'c1', 'name': 'Read', 'arguments': '{}'},
+        {'type': 'function_call_output', 'call_id': 'c1', 'output': 'audio/wav'},
+        {'role': 'user', 'content': [
+            {'type': 'input_text', 'text': 'Tool media:'},
+            {'type': 'input_audio', 'input_audio': {'format': 'wav', 'data': 'UklGRg=='}},
+        ]},
+    ]}
+    route = scheduler.schedule(body, 'client', '127.0.0.1', ingress_protocol='responses')
+    assert [ch.key for ch, _ in route.candidates] == ['api:B']
+    channel, model = route.candidates[0]
+    req = await channel.build_upstream_request(body, model)
+    parts = json.loads(req.body)['contents'][-1]['parts']
+    assert parts[0]['functionResponse']['name'] == 'Read'
+    assert parts[1:] == [{'text': 'Tool media:'}, {'inlineData': {'mimeType': 'audio/wav', 'data': 'UklGRg=='}}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ingress', ['responses', 'chat', 'responses_ws'])
+@pytest.mark.parametrize('availability,status', [('cooldown', 503), ('quota', 429), ('unsupported', 400)])
+async def test_audio_routing_distinguishes_paused_from_incompatible(route_env, monkeypatch, ingress, availability, status):
+    cfg, notices = route_env
+    cfg['channels'][0]['protocol'] = 'anthropic'
+    cfg['channels'][1]['protocol'] = 'anthropic' if availability == 'unsupported' else 'gemini'
+    registry.rebuild_from_config()
+    until = int(time.time() * 1000) + 60000
+    monkeypatch.setattr(scheduler.cooldown, 'is_blocked', lambda key, model: key == 'api:B')
+    monkeypatch.setattr(scheduler.cooldown, 'get_state', lambda *args: {
+        'cooldown_until': until,
+        'rule_id': 'preset.zhipu-usage-window' if availability == 'quota' else None,
+    })
+    messages = [{'role': 'user', 'content': [
+        {'type': 'input_audio', 'input_audio': {'data': 'UklGRg==', 'format': 'wav'}},
+    ]}]
+    body = {'model': 'test-model', 'messages' if ingress == 'chat' else 'input': messages}
+    if ingress == 'responses_ws':
+        ws = ws_tests.FakeWebSocket({'type': 'response.create', **body})
+        await responses_ws.handle_responses_ws(ws)
+        assert ws.close_calls[-1][0] == status + 4000
+        event = json.loads(ws.sent_texts[-1])
+        error = event['error']
+        wait = event.get('retry_after')
+    else:
+        response = await handler.handle(_request(body), ingress_protocol=ingress)
+        assert response.status_code == status
+        error = json.loads(response.body)['error']
+        wait = response.headers.get('retry-after')
+    assert 'api:A' not in str(error) and 'api:B' not in str(error)
+    if status == 400:
+        assert 'audio' in error['message'] and not wait
+    else:
+        assert error['code'] == ('channel_cooldown' if status == 503 else 'quota_exhausted')
+        assert 50 < int(wait) <= 60
+        if status == 503:
+            assert {e['reason'] for e in notices[-1]['exclusions']} == {'protocol_guard', 'cooldown'}
+
+
 def _reasoning_catalog(monkeypatch):
     from src.model_registry import pipeline, runtime
     from src.model_registry.offers import Offer
