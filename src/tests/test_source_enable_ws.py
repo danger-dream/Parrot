@@ -87,7 +87,7 @@ async def test_codex_sse_continuation_uses_same_source_checks(ws_runtime, monkey
             model_state.set_global_enabled_in_config(cfg, [revoke], False)
         return runtime._WsAttemptResult(ok=True, outcome='success', request_finalized=True)
     async def receive(*a, **kw): return queued.pop(0)
-    async def capacity(*a, **kw): return True
+    async def capacity(*a, **kw): return None
     monkeypatch.setattr(runtime, '_run_codex_sse_turn', turn)
     monkeypatch.setattr(runtime, '_receive_next_response_create', receive)
     ws = ws_test.FakeWebSocket({})

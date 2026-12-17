@@ -512,7 +512,7 @@ async def test_openai_no_candidates_total_uses_monotonic(monkeypatch, m):
         captured.update(kwargs)
         return original_finish_error(*args, **kwargs)
 
-    async def no_notify(*args, **kwargs):
+    def no_notify(*args, **kwargs):
         return None
 
     empty_result = m["scheduler"].ScheduleResult(
@@ -524,7 +524,7 @@ async def test_openai_no_candidates_total_uses_monotonic(monkeypatch, m):
     monkeypatch.setattr(m["openai_handler"], "time", clock)
     monkeypatch.setattr(m["log_db"], "finish_error", capture_finish_error)
     monkeypatch.setattr(
-        m["openai_handler"].notifier, "throttled_notify_event", no_notify
+        m["openai_handler"].notifications, "routing_unavailable", no_notify
     )
 
     router = MockRouter()

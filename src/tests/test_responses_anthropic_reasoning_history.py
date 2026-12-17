@@ -101,7 +101,7 @@ async def test_zhipu_channel_enables_typed_reasoning_replay(monkeypatch, recover
     from src.oauth.zhipu import auth, runtime, signing
 
     account = auth.normalize_credential({"provider": "zhipu", "credential_mode": "api_key", "site": "bigmodel", "model_key": "fixture-key"})
-    monkeypatch.setattr(oauth_manager, "account_model_selection", lambda a: {"effective_models": ["glm-5.3"]})
+    account["models"] = ["glm-5.3"]
     monkeypatch.setattr(oauth_manager, "account_model_records", lambda a: [{"id": "glm-5.3", "reasoningEfforts": ["high"]}])
     monkeypatch.setattr(oauth_manager, "get_account", lambda key: account)
     monkeypatch.setattr(oauth_manager, "ensure_channel_token", AsyncMock(return_value="fixture-key"))

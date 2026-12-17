@@ -6,7 +6,11 @@ from typing import Annotated, Literal
 
 from pydantic import ConfigDict, Field
 
-from src import apikey_guard_settings as guard_settings
+from src.management_control.system.settings import (
+    API_KEY_GUARD_INTEGER_RANGES,
+    API_KEY_GUARD_MAX_STAGE_MINUTES,
+    API_KEY_GUARD_MAX_STAGES,
+)
 
 from .base import StrictSchema
 
@@ -177,7 +181,7 @@ class ApiKeyGuardSettingsData(StrictSchema):
 
 
 def _guard_integer(key: str):
-    low, high = guard_settings.INTEGER_RANGES[key]
+    low, high = API_KEY_GUARD_INTEGER_RANGES[key]
     return Field(default=None, ge=low, le=high)
 
 
@@ -189,8 +193,8 @@ class ApiKeyGuardSettingsPatch(StrictRequestSchema):
     window: int | None = _guard_integer("window")
     hits: int | None = _guard_integer("hits")
     percent: int | None = _guard_integer("percent")
-    stages: list[Annotated[int, Field(ge=1, le=guard_settings.MAX_STAGE_MINUTES)]] | None = Field(
-        default=None, min_length=1, max_length=guard_settings.MAX_STAGES,
+    stages: list[Annotated[int, Field(ge=1, le=API_KEY_GUARD_MAX_STAGE_MINUTES)]] | None = Field(
+        default=None, min_length=1, max_length=API_KEY_GUARD_MAX_STAGES,
     )
     reset: int | None = _guard_integer("reset")
 

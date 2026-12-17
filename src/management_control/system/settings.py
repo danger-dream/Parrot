@@ -80,6 +80,12 @@ def _with_revision(cls, **values):
     return cls(**values, revision=stable_revision(values))
 
 
+API_KEY_GUARD_DEFAULTS = guard_settings.DEFAULTS
+API_KEY_GUARD_INTEGER_RANGES = guard_settings.INTEGER_RANGES
+API_KEY_GUARD_MAX_STAGES = guard_settings.MAX_STAGES
+API_KEY_GUARD_MAX_STAGE_MINUTES = guard_settings.MAX_STAGE_MINUTES
+
+
 class SettingsControl(DomainControl):
     """One authoritative sparse-patch boundary over the serialized config store."""
 

@@ -35,16 +35,15 @@ from .models import (
     ApiKeyLimiterSnapshot,
     ApiKeyModelUsage,
     ApiKeyPage,
-    ApiKeyProtection,
     ApiKeyProvenance,
     ApiKeyReplacementPlan,
     ApiKeySecretResult,
     ApiKeySort,
     ApiKeySource,
     ApiKeyStats,
-    ApiKeyUsage,
     ApiKeyView,
 )
+from .snapshots import limiter_snapshot, protection_snapshot, usage_snapshot
 
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -199,7 +198,7 @@ class ApiKeyControl:
             raise self._not_found(key_id)
         since_ts = self._month_start_ts()
         try:
-            overall = self._usage((source := self._stats_source(context)).tokens_for_apikey(key_id, since_ts))
+            overall = usage_snapshot((source := self._stats_source(context)).tokens_for_apikey(key_id, since_ts))
             models = self._model_stats(key_id, since_ts=since_ts, stats=source)
         except ManagementError:
             raise
@@ -223,7 +222,7 @@ class ApiKeyControl:
         self._require(context, Capability.READ)
         if key_id not in self._raw_keys():
             raise self._not_found(key_id)
-        return self._limiter_snapshot(key_id)
+        return limiter_snapshot(self._limiter.key_snapshot(key_id))
 
     @classmethod
     def _configured_image_models(cls, cfg: dict) -> tuple[str, ...]:
@@ -608,7 +607,7 @@ class ApiKeyControl:
             raise self._not_found(key_id)
         self._limiter.forget_key(key_id)
         self._record(context, "apikey.limiter.reset", key_id)
-        return self._limiter_snapshot(key_id)
+        return limiter_snapshot(self._limiter.key_snapshot(key_id))
 
     def clear_api_key_protection(
         self,
@@ -732,7 +731,7 @@ class ApiKeyControl:
                 retryable=True,
             ) from exc
         return tuple(
-            ApiKeyModelUsage(model=str(row.get("final_model") or "?"), usage=self._usage(row))
+            ApiKeyModelUsage(model=str(row.get("final_model") or "?"), usage=usage_snapshot(row))
             for row in rows
         )
 
@@ -774,9 +773,9 @@ class ApiKeyControl:
             allowed_channels=tuple(entry.get("allowedChannels") or ()),
             channel_binding_enabled=entry.get("channelBindingEnabled", bool(entry.get("allowedChannels"))) is True,
             limit_override=override,
-            limiter=self._limiter_snapshot(name),
-            protection=self._protection_snapshot(name),
-            month_stats=self._usage(stats),
+            limiter=limiter_snapshot(self._limiter.key_snapshot(name)),
+            protection=protection_snapshot(self._guard.status(name)),
+            month_stats=usage_snapshot(stats),
             model_stats=model_stats,
             revision=self._entry_revision(name, entry),
             secret=secret if include_secret else None,
@@ -789,54 +788,6 @@ class ApiKeyControl:
             raise self._not_found(key_id)
         return self._view(
             key_id, raw, list(keys).index(key_id) + 1, None, (), include_secret,
-        )
-
-    def _protection_snapshot(self, key_id: str) -> ApiKeyProtection | None:
-        state = self._guard.status(key_id)
-        if state is None:
-            return None
-        return ApiKeyProtection(
-            id=state["id"], level=state["level"], permanent=state["permanent"],
-            reason=state["reason"], triggered_at=state["triggeredAt"], until=state["until"],
-            rule=state["rule"], count=state["count"], total=state["total"],
-        )
-
-    def _limiter_snapshot(self, key_id: str) -> ApiKeyLimiterSnapshot:
-        raw = self._limiter.key_snapshot(key_id)
-        return ApiKeyLimiterSnapshot(
-            enabled=bool(raw.get("enabled", True)),
-            in_flight=int(raw.get("in_flight") or 0),
-            max_concurrent=int(raw.get("max_concurrent") or 0),
-            max_queue=int(raw.get("max_queue") or 0),
-            queue_wait_seconds=int(raw.get("queue_wait_seconds") or 0),
-            waiting=int(raw.get("waiting") or 0),
-            oldest_wait_seconds=int(raw.get("oldest_wait_seconds") or 0),
-            unlimited=bool(raw.get("unlimited")),
-            enabled_source=str(raw.get("enabled_source") or "global"),
-            max_concurrent_source=str(raw.get("max_concurrent_source") or "global"),
-            max_queue_source=str(raw.get("max_queue_source") or "global"),
-            queue_wait_source=str(raw.get("queue_wait_source") or "global"),
-        )
-
-    @staticmethod
-    def _usage(raw: Mapping[str, Any] | None) -> ApiKeyUsage:
-        row = raw or {}
-        return ApiKeyUsage(
-            total=int(row.get("total") or 0),
-            success_count=int(row.get("success_count") or 0),
-            error_count=int(row.get("error_count") or 0),
-            input_tokens=int(row.get("input") or 0),
-            output_tokens=int(row.get("output") or 0),
-            cache_creation_tokens=int(row.get("cache_creation") or 0),
-            cache_read_tokens=int(row.get("cache_read") or 0),
-            avg_tps=row.get("avg_tps"),
-            max_tps=row.get("max_tps"),
-            min_tps=row.get("min_tps"),
-            cost_ticks=int(row.get("cost_ticks") or 0),
-            actual_cost_ticks=int(row.get("actual_cost_ticks") or 0),
-            estimated_cost_ticks=int(row.get("estimated_cost_ticks") or 0),
-            costed_success=int(row.get("costed_success") or 0),
-            unpriced_success=int(row.get("unpriced_success") or 0),
         )
 
     def _raw_keys(self) -> dict[str, dict]:

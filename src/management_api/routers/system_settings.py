@@ -7,9 +7,9 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Request
 
-from src.apikey_guard_settings import DEFAULTS as GUARD_DEFAULTS
 from src.management_auth import Capability
 from src.management_control import ManagementContext, ManagementErrorCode
+from src.management_control.system.settings import API_KEY_GUARD_DEFAULTS
 
 from ..dependencies import require_capability
 from ..error_mapping import management_error_responses
@@ -73,7 +73,7 @@ _AFFINITY = {"ttlMinutes": 30, "revision": "rev_example"}
 _CCH = {"mode": "disabled", "revision": "rev_example"}
 _CONCURRENCY = {"enabled": True, "queueWaitSeconds": 30, "defaultMaxConcurrent": 0, "revision": "rev_example"}
 _AK_CONCURRENCY = {"enabled": True, "defaultMaxConcurrent": 5, "defaultMaxQueue": 50, "defaultQueueWaitSeconds": 1800, "revision": "rev_example"}
-_AK_GUARD = {**GUARD_DEFAULTS, "revision": "rev_example"}
+_AK_GUARD = {**API_KEY_GUARD_DEFAULTS, "revision": "rev_example"}
 _QUOTA = {"enabled": False, "intervalSeconds": 60, "thresholdPercent": 95, "revision": "rev_example"}
 _NOTIFICATIONS = {"enabled": True, "events": {"channelPermanent": True, "channelRecovered": True, "quotaDisabled": True, "quotaResumed": True, "quotaCooldown": True, "oauthRefreshed": True, "oauthRefreshFailed": True, "noChannels": True, "openaiStoreSaveFailed": True, "statusAlert": True, "appUpdate": True, "networkMonitor": True}, "revision": "rev_example"}
 _WS = {"responsesUpstreamWsForOAuth": False, "revision": "rev_example"}
