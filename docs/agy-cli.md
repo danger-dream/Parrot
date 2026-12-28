@@ -1,5 +1,7 @@
 # AGY CLI 渠道（实验性）
 
+AGY CLI 的 `promptRules.match.providers` 使用 `antigravity-cli`，原生渠道仍用 `antigravity`。全局规则和匹配两者的通配规则仍然生效。OAuth 账号继续使用 `antigravity`。
+
 在管理页的「AGY 渠道」里选择已有的 Antigravity OAuth 账号，设置模型和独立别名，保存后用别名请求。账号邮箱应唯一，模型须在该账号当前端点的目录中。原生 Antigravity 渠道仍可使用。这个后端直接请求上游，不会运行本地 CLI 或执行工具。
 
 也可以在 `channels` 数组添加一项：

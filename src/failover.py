@@ -4297,6 +4297,8 @@ def _apply_candidate_prompt_rules(
     from . import prompt_rules
     ch_key = str(getattr(ch, "key", "") or "")
     provider = str(getattr(ch, "provider", "") or getattr(ch, "provider_id", "") or "")
+    if getattr(ch, "custom_backend", "") == "agy-acp-cli":
+        provider = "antigravity-cli"
     if not provider and ch_key.startswith("oauth:"):
         parts = ch_key.split(":")
         if len(parts) >= 2:
