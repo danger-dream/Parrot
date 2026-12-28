@@ -285,7 +285,14 @@ def _filter_candidates(requested_model: str,
                 continue
             if choice and call_choices is not None:
                 call_choices[(ch.key, resolved)] = choice
-        blocked = cooldown.is_blocked(ch.key, resolved)
+        cooldown_key = ch.key
+        if getattr(ch, "custom_backend", "") == "agy-acp-cli":
+            if not ch.account_available(resolved):
+                excluded.append({"channel": ch.key, "reason": "disabled_reason", "detail": "Bound OAuth account or model unavailable"})
+                continue
+            if cooldown.is_blocked(ch.state_key, resolved):
+                cooldown_key = ch.state_key
+        blocked = cooldown.is_blocked(cooldown_key, resolved)
         trial = None
         if (not ch.enabled or ch.disabled_reason or blocked) and request_body.get("generate") is not False:
             _, trial = quota_recovery.route(ch, resolved)
@@ -325,7 +332,7 @@ def _filter_candidates(requested_model: str,
             continue
         route_plans[(ch.key, resolved)] = route_plan
         if blocked and trial is None:
-            state = cooldown.get_state(ch.key, resolved) or {}
+            state = cooldown.get_state(cooldown_key, resolved) or {}
             until = state.get("cooldown_until")
             if until == -1:
                 detail = "permanent"

@@ -3313,7 +3313,7 @@ async def run_failover(
                 used_credits=_antigravity_credits_used(retried_with_antigravity_credits, ag_credits_key, result),
                 http_status=ag_signal["diagnostic"].get("http_status"),
             )
-            if credit_retry_available(ag_raw, **ag_kwargs) and apply_request_429(
+            if not (getattr(ch, "custom_backend", "") == "agy-acp-cli") and credit_retry_available(ag_raw, **ag_kwargs) and apply_request_429(
                 channel_state.effect_key(ch), resolved_model, ag_raw,
                 retry_after=result.retry_after_seconds, base_url=getattr(ch, "base_url", None), **ag_kwargs,
             ):
@@ -3386,6 +3386,7 @@ async def run_failover(
             and ch.type == "oauth"
             and getattr(ch, "provider", "") != "zhipu"
             and result.http_status in (401, 403)
+            and not (getattr(ch, "custom_backend", "") == "agy-acp-cli" and result.http_status == 403)
             and (getattr(ch, "provider", "") not in {"workbuddy", "qoder"} or result.http_status == 401)
             and not result.openai_oauth_html_403
             and quota_exhaustion is None
@@ -3631,6 +3632,7 @@ async def run_failover(
             should_retry_credits = apply_request_429(
                 channel_state.effect_key(ch), resolved_model,
                 ag_raw,
+                allow_credit_retry=not (getattr(ch, "custom_backend", "") == "agy-acp-cli"),
                 account_key=ch.account_key,
                 expected_state_key=getattr(ch, "state_key", None),
                 retry_after=result.retry_after_seconds,
@@ -6238,7 +6240,7 @@ async def _consume_non_stream(
     # 跨变体：把上游 JSON 反向成 ingress 期望的格式；同协议 translator_ctx=None 即原样
     _maybe_cache_deepseek_reasoning(ch, resolved_model, obj)
     _maybe_cache_codex_reasoning_replay(translator_ctx, obj)
-    if ingress_protocol == "responses" and getattr(ch, "protocol", "") == "openai-responses":
+    if ingress_protocol == "responses" and getattr(ch, "protocol", "") == "openai-responses" and not (getattr(ch, "custom_backend", "") == "agy-acp-cli"):
         _maybe_save_native_responses_store(
             obj,
             body=body,
@@ -6392,7 +6394,7 @@ async def _consume_stream_as_non_stream(
     # 6) 走跨变体 translator（如果 ingress 是 chat，上游 responses JSON 要翻译成 chat.completion JSON）
     _maybe_cache_deepseek_reasoning(ch, resolved_model, obj)
     _maybe_cache_codex_reasoning_replay(translator_ctx, obj)
-    if ingress_protocol == "responses" and getattr(ch, "protocol", "") == "openai-responses":
+    if ingress_protocol == "responses" and getattr(ch, "protocol", "") == "openai-responses" and not (getattr(ch, "custom_backend", "") == "agy-acp-cli"):
         _maybe_save_native_responses_store(
             obj,
             body=body,
@@ -6696,7 +6698,7 @@ async def _consume_stream(
                 )
                 _maybe_cache_deepseek_reasoning(ch, resolved_model, native_response_obj)
                 _maybe_cache_codex_reasoning_replay(translator_ctx, native_response_obj)
-                if ingress_protocol == "responses" and upstream_protocol == "openai-responses":
+                if ingress_protocol == "responses" and upstream_protocol == "openai-responses" and not (getattr(ch, "custom_backend", "") == "agy-acp-cli"):
                     _maybe_save_native_responses_store(
                         native_response_obj,
                         body=body,

@@ -11,7 +11,7 @@ const outDir = fileURLToPath(new URL('../src/webui', import.meta.url))
 
 // Must stay identical to src/tests/test_webui_bundle.py::source_digest.
 const SOURCE_FILES = ['index.html', 'package.json', 'pnpm-lock.yaml', 'tsconfig.json', 'vite.config.ts']
-const SOURCE_DIRS = ['src']
+const SOURCE_DIRS = ['src', 'public']
 
 function walk(dir: string): string[] {
   return readdirSync(dir).flatMap((name) => {

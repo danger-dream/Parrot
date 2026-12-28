@@ -1,0 +1,51 @@
+#agy-launch, #agy-panel button {
+  font: 600 14px var(--font-sans); color: var(--text); cursor:pointer;
+  min-height:34px; padding:6px 12px; border-radius:var(--radius-sm);
+  border:1px solid var(--border-strong); background:var(--surface);
+}
+#agy-launch:hover, #agy-panel button:hover {background:var(--surface-hover); border-color:var(--accent)}
+#agy-panel {
+  margin:auto; padding:0; width:min(720px,96vw); max-height:92dvh;
+  background:var(--surface-solid); border:1px solid var(--border-strong); color:var(--text);
+  font:14px/1.55 var(--font-sans); font-variant-numeric:tabular-nums;
+  border-radius:var(--radius-xl); overflow:hidden; overflow-wrap:anywhere;
+}
+#agy-panel[open] {display:flex;flex-direction:column}
+#agy-panel::backdrop {background:var(--overlay)}
+#agy-panel :is(header,footer,.line,.quota,.actions) {display:flex; align-items:center; flex-wrap:wrap; gap:8px}
+#agy-panel header {padding:16px 22px;border-bottom:1px solid var(--border)}
+#agy-panel :is(h2,h3,footer label) {margin:0 auto 0 0;font-weight:600}
+#agy-panel h2 {font:600 19px var(--font-display)}
+#agy-panel h3 {font-size:16px}
+#agy-panel button.primary {background:var(--accent);color:var(--text-inverse);border-color:transparent}
+#agy-panel button:disabled {opacity:.6;cursor:wait}
+#agy-panel .content {overflow:auto;overscroll-behavior:contain;padding:16px 22px 22px}
+#agy-panel p:not(:empty) {margin:4px 0}
+#agy-panel .hint {font-size:13px;color:var(--text-2)}
+#agy-panel .warn, #agy-panel [role=alert] {color:light-dark(#9b4600,#ffc373)}
+#agy-panel :is(.on,[role=status]) {color:light-dark(#146650,#6ddabb)}
+#agy-panel section {border-top:1px solid var(--border);margin-top:16px;padding-top:16px}
+#agy-panel .stats {padding:8px 0;font-weight:600}
+#agy-panel .quota {gap:10px;margin:5px 0}
+#agy-panel meter {height:14px;width:100px}
+#agy-panel .pair, #agy-panel .mapping {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:center}
+#agy-panel .mapping {grid-template-columns:1fr auto 1fr auto;gap:8px;margin:8px 0}
+#agy-panel :is(aside,.mappings,.pair) {margin-bottom:16px}
+#agy-panel .pair:not(:first-child) {margin-top:14px}
+#agy-panel :is(input:not([type=checkbox]),select) {
+  display:block; width:100%;min-width:0;min-height:38px; padding:6px 8px; color:inherit;
+  font:inherit;background:var(--surface-sunken);border:1px solid var(--border-strong);border-radius:var(--radius-sm);
+}
+#agy-panel label :is(select,input:not([type=checkbox])) {margin-top:5px}
+#agy-panel input[type=checkbox] {margin-right:8px;accent-color:var(--accent)}
+#agy-panel footer {border-top:1px solid var(--border);padding-top:16px}
+#agy-panel :focus-visible, #agy-launch:focus-visible {outline:2px solid var(--accent);outline-offset:2px}
+@media(max-width:560px){
+  #agy-panel .pair {grid-template-columns:1fr}
+  #agy-panel .mapping {grid-template-columns:1fr auto}
+  #agy-panel .mapping span {display:none}
+  #agy-panel .mapping button {grid-column:2;grid-row:1/3}
+  #agy-panel .mapping input {grid-column:1}
+  #agy-panel header,#agy-panel .content {padding:12px}
+  #agy-panel :is(input,select) {font-size:16px}
+}

@@ -716,6 +716,9 @@ app = FastAPI(lifespan=lifespan)
 app.state.management_runtime = None
 app.state.management_controls = None
 app.state.management_controls_runtime = None
+from src.management_api.routers.agy_panel import router as agy_panel_router
+from src.management_api.router import register_management_router
+register_management_router(agy_panel_router)
 install_management_routers(app)
 install_management_error_handlers(app)
 # Browser WebUI static build under /ui/ (gated per request by management.webUi.enabled).
@@ -729,6 +732,8 @@ app.add_middleware(
 )
 # Gzip only for /api/management/ and /ui/ (see src/management_compression.py).
 app.add_middleware(ManagementCompressionMiddleware)
+from src.channel.middleware import AgyAcpHarnessUAMiddleware as _AgyAcpHarnessUAMiddleware
+app.add_middleware(_AgyAcpHarnessUAMiddleware)
 
 
 def _install_mcp(app: FastAPI) -> None:

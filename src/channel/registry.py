@@ -107,6 +107,22 @@ def _rebuild_from_config_locked() -> None:
             print(f"[registry] skip invalid OAuth account (provider={provider}): {exc}")
 
     for entry in cfg.get("channels", []):
+        if isinstance(entry, dict) and entry.get("customBackend") == "agy-acp-cli":
+            try:
+                from .agy_acp_cli_channel import AgyAcpCliChannel
+                ch = AgyAcpCliChannel(entry)
+                if not ch.state_key:
+                    ch.state_key = ch.key
+                if channel_state.is_retired_source(ch.key):
+                    print(f"[registry] skip reused retired channel key: {ch.key}")
+                    continue
+                if not ch.account_email:
+                    print(f"[registry] skip agy-acp channel {ch.key}: missing accountEmail")
+                    continue
+                new[ch.key] = ch
+            except Exception as exc:
+                print(f"[registry] skip agy-acp channel entry (name={entry.get('name')}): {exc}")
+            continue
         proto = entry.get("protocol", "anthropic")
         cls = _channel_factories.get(proto, ApiChannel)
         try:

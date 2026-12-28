@@ -11,7 +11,7 @@ SOURCE = ROOT / "webui"
 BUNDLE = ROOT / "src" / "webui"
 # Must stay identical to webui/vite.config.ts::sourceDigest.
 SOURCE_FILES = ("index.html", "package.json", "pnpm-lock.yaml", "tsconfig.json", "vite.config.ts")
-SOURCE_DIRS = ("src",)
+SOURCE_DIRS = ("src", "public")
 
 
 def source_digest() -> str:

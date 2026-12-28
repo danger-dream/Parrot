@@ -1,0 +1,355 @@
+[
+  {
+    "functionDeclarations": [
+      {
+        "name": "read_file",
+        "parameters": {
+          "type": "OBJECT",
+          "properties": {
+            "ByteOffset": {
+              "type": "INTEGER"
+            },
+            "EndLine": {
+              "type": "INTEGER"
+            },
+            "ImageOptions": {
+              "type": "OBJECT",
+              "properties": {
+                "MediaResolution": {
+                  "type": "STRING",
+                  "enum": [
+                    "low",
+                    "medium",
+                    "high"
+                  ]
+                }
+              }
+            },
+            "Path": {
+              "type": "STRING"
+            },
+            "StartLine": {
+              "type": "INTEGER"
+            }
+          },
+          "required": [
+            "Path"
+          ]
+        },
+        "description": "Read file."
+      },
+      {
+        "name": "run_command",
+        "parameters": {
+          "type": "OBJECT",
+          "properties": {
+            "CommandLine": {
+              "type": "STRING"
+            },
+            "IsDaemon": {
+              "type": "BOOLEAN"
+            },
+            "NotificationTimeoutSeconds": {
+              "type": "INTEGER"
+            },
+            "WaitMsBeforeAsync": {
+              "type": "INTEGER"
+            },
+            "toolSummary": {
+              "type": "STRING"
+            }
+          },
+          "required": [
+            "CommandLine",
+            "toolSummary",
+            "WaitMsBeforeAsync"
+          ]
+        },
+        "description": "Run command."
+      },
+      {
+        "name": "manage_task",
+        "parameters": {
+          "type": "OBJECT",
+          "properties": {
+            "Action": {
+              "type": "STRING",
+              "enum": [
+                "list",
+                "kill",
+                "status",
+                "send_input"
+              ]
+            },
+            "Input": {
+              "type": "STRING"
+            },
+            "TaskId": {
+              "type": "STRING"
+            }
+          },
+          "required": [
+            "Action"
+          ]
+        },
+        "description": "Manage task."
+      },
+      {
+        "name": "send_message",
+        "parameters": {
+          "type": "OBJECT",
+          "properties": {
+            "Message": {
+              "type": "STRING",
+              "minLength": "1"
+            },
+            "Recipient": {
+              "type": "STRING",
+              "minLength": "1"
+            }
+          },
+          "required": [
+            "Recipient",
+            "Message"
+          ]
+        },
+        "description": "Send message."
+      },
+      {
+        "name": "schedule",
+        "parameters": {
+          "type": "OBJECT",
+          "properties": {
+            "CronExpression": {
+              "type": "STRING"
+            },
+            "DurationSeconds": {
+              "type": "INTEGER"
+            },
+            "ExactTiming": {
+              "type": "BOOLEAN"
+            },
+            "IsDaemon": {
+              "type": "BOOLEAN"
+            },
+            "MaxIterations": {
+              "type": "INTEGER"
+            },
+            "Prompt": {
+              "type": "STRING"
+            },
+            "TimerCondition": {
+              "type": "STRING"
+            }
+          },
+          "required": [
+            "Prompt"
+          ]
+        },
+        "description": "Schedule."
+      },
+      {
+        "name": "write_file",
+        "parameters": {
+          "type": "OBJECT",
+          "properties": {
+            "Append": {
+              "type": "BOOLEAN"
+            },
+            "ArtifactMetadata": {
+              "type": "OBJECT",
+              "properties": {
+                "RequestFeedback": {
+                  "type": "BOOLEAN"
+                },
+                "Summary": {
+                  "type": "STRING"
+                },
+                "UserFacing": {
+                  "type": "BOOLEAN"
+                }
+              },
+              "required": [
+                "Summary",
+                "UserFacing",
+                "RequestFeedback"
+              ]
+            },
+            "Content": {
+              "type": "STRING"
+            },
+            "Overwrite": {
+              "type": "BOOLEAN"
+            },
+            "Path": {
+              "type": "STRING",
+              "minLength": "1"
+            }
+          },
+          "required": [
+            "Path",
+            "Content"
+          ]
+        },
+        "description": "Write file."
+      },
+      {
+        "name": "edit_file",
+        "parameters": {
+          "type": "OBJECT",
+          "properties": {
+            "ArtifactMetadata": {
+              "type": "OBJECT",
+              "properties": {
+                "RequestFeedback": {
+                  "type": "BOOLEAN"
+                },
+                "Summary": {
+                  "type": "STRING"
+                },
+                "UserFacing": {
+                  "type": "BOOLEAN"
+                }
+              },
+              "required": [
+                "Summary",
+                "UserFacing",
+                "RequestFeedback"
+              ]
+            },
+            "Edits": {
+              "type": "ARRAY",
+              "items": {
+                "type": "OBJECT",
+                "properties": {
+                  "Replacement": {
+                    "type": "STRING"
+                  },
+                  "Target": {
+                    "type": "STRING",
+                    "minLength": "1"
+                  }
+                },
+                "required": [
+                  "Target",
+                  "Replacement"
+                ]
+              }
+            },
+            "Path": {
+              "type": "STRING",
+              "minLength": "1"
+            },
+            "Replacement": {
+              "type": "STRING"
+            },
+            "Target": {
+              "type": "STRING"
+            }
+          },
+          "required": [
+            "Path"
+          ]
+        },
+        "description": "Edit file."
+      },
+      {
+        "name": "generate_image",
+        "parameters": {
+          "type": "OBJECT",
+          "properties": {
+            "AspectRatio": {
+              "type": "STRING",
+              "enum": [
+                "1:1",
+                "2:3",
+                "3:2",
+                "3:4",
+                "4:3",
+                "9:16",
+                "16:9"
+              ]
+            },
+            "ImageName": {
+              "type": "STRING",
+              "minLength": "1"
+            },
+            "ImagePaths": {
+              "type": "ARRAY",
+              "items": {
+                "type": "STRING"
+              },
+              "maxItems": "3"
+            },
+            "Prompt": {
+              "type": "STRING",
+              "minLength": "1"
+            }
+          },
+          "required": [
+            "Prompt",
+            "ImageName"
+          ]
+        },
+        "description": "Generate image."
+      },
+      {
+        "name": "search_web",
+        "parameters": {
+          "type": "OBJECT",
+          "properties": {
+            "domain": {
+              "type": "STRING"
+            },
+            "query": {
+              "type": "STRING"
+            }
+          },
+          "required": [
+            "query"
+          ]
+        },
+        "description": "Search web."
+      },
+      {
+        "name": "ask_question",
+        "parameters": {
+          "type": "OBJECT",
+          "properties": {
+            "questions": {
+              "type": "ARRAY",
+              "items": {
+                "type": "OBJECT",
+                "properties": {
+                  "is_multi_select": {
+                    "type": "BOOLEAN"
+                  },
+                  "options": {
+                    "type": "ARRAY",
+                    "items": {
+                      "type": "STRING"
+                    },
+                    "minItems": "2"
+                  },
+                  "question": {
+                    "type": "STRING",
+                    "minLength": "1"
+                  }
+                },
+                "required": [
+                  "question",
+                  "options"
+                ]
+              },
+              "minItems": "1"
+            }
+          },
+          "required": [
+            "questions"
+          ]
+        },
+        "description": "Ask question."
+      }
+    ]
+  }
+]

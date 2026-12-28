@@ -26,6 +26,11 @@ RUN python /app/scripts/sync_go_tls_vendor.py --check \
     && /opt/venv/bin/pip install -r requirements.txt \
     && /opt/venv/bin/python /app/scripts/check_go_tls.py --load
 
+FROM golang:1.27-alpine AS agy-builder
+WORKDIR /build
+COPY cmd/agytransport/ ./
+RUN CGO_ENABLED=0 go build -trimpath -o /agytransport .
+
 # ─── Stage 2: runtime ──────────────────────────────────────────
 FROM python:3.11-slim AS runtime
 
@@ -46,6 +51,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN groupadd -g 1000 app && useradd -u 1000 -g app -m -s /bin/bash app
 
 COPY --from=builder /opt/venv /opt/venv
+COPY --from=agy-builder /agytransport /opt/agy-cli-fp/agytransport
 
 WORKDIR /app
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
